@@ -190,13 +190,18 @@ controller's own environment on a host whose isolation the registry attests.
     does, and writes a binding marker with the attempt, step, role, prompt digest, and the
     child's process group.
   - argv = `[...command, ...args, promptFile, candidateDir]`. The prompt file holds the
-    effective prompt including any rework appendix. `candidateDir` is a fresh attempt directory
+    task prompt of the step's bound `pi.agent.v1` handler (`purpose: task`) plus any rework
+    appendix. An `exec` role binds to that handler exactly as a `delegated` role does; dispatch is
+    decided by the role profile's `adapter: exec`, never by the handler implementation.
+    `candidateDir` is a fresh attempt directory
     with its read-only context files.
   - Environment is an allowlist: `PATH` fixed to `/usr/local/bin:/usr/bin:/bin`, `HOME` and
     `TMPDIR` (the attempt scratch directory), `LANG`, `TERM`, the configured `env`, the bound
     credentials, and `LOOPWRIGHT_RUN_ID`, `LOOPWRIGHT_STEP_ID`, `LOOPWRIGHT_ROLE_ID`,
     `LOOPWRIGHT_ATTEMPT_ID`, `LOOPWRIGHT_SCOPE_WRITABLE` (colon-separated globs),
-    `LOOPWRIGHT_ALLOWED_TOOLS`, `LOOPWRIGHT_CONTEXT_FILES`. The controller never passes its
+    `LOOPWRIGHT_ALLOWED_TOOLS`, `LOOPWRIGHT_CONTEXT_FILES`, and `LOOPWRIGHT_USAGE_OUT` (a file
+    path inside the attempt scratch directory; the controller sets it because the command cannot
+    know that path, reads the file after exit, and scrubs it). The controller never passes its
     own `process.env`.
   - `cwd` is `candidateDir`. `stdin` is closed. `stdout` and `stderr` are captured up to
     `captureBytes` (default 65536, 1024..1048576), scrubbed, and attached to the attempt record.
@@ -226,9 +231,11 @@ controller's own environment on a host whose isolation the registry attests.
   refuses `exec` plans. Consequence: in a Pod without Docker, no reviewer step exists in this
   version; the measured check is the reviewer.
 - **Budgets and usage.** `wallTime`, `modelCalls` (one per dispatch), and `concurrency` enforce
-  as hard admission; admission is per dispatch and happens before the spawn. Provider calls made
-  inside one dispatch are the command's responsibility. Optional usage file: if
-  `LOOPWRIGHT_USAGE_OUT` names a file the command wrote, the controller reads
+  as hard admission; admission is per dispatch and happens before the spawn. `check` refuses an
+  `exec` `timeoutMs` that cannot fit between `controls.drainReserveMs` and `budgets.wallTimeMs`,
+  the same rule as `command.v1` `timeoutMs`. Provider calls made inside one dispatch are the
+  command's responsibility. Optional usage file: the controller sets `LOOPWRIGHT_USAGE_OUT` to a
+  path inside the attempt scratch directory; if the command wrote that file, the controller reads
   `{ requests: [{ requestId, inputTokens, outputTokens, costMicrousd }] }` (bounded, scrubbed)
   into the usage ledger with `provenance: 'reported'`; without the file, usage records
   `provenance: 'unknown'`, never zero ([usage.ts](../packages/core/src/usage.ts)).
@@ -505,8 +512,8 @@ export interface LocalCheckOutcome {
 
 ### Implementation Plan
 
-Phase 1 is T1 to T8 and ships what the first consumer needs. Phase 2 is T9 to T12. T1, T2, T5,
-T9, and T11 have disjoint `Owns:` and start together.
+Phase 1 is T1 to T8 and ships what the first consumer needs. Phase 2 is T9 to T12. T1, T2, T9,
+and T11 have disjoint `Owns:` and start together; T5 follows T2.
 
 - [ ] **T1 · Prefactor: shared candidate workspace helpers**
       Blocked by: None
@@ -517,7 +524,7 @@ T9, and T11 have disjoint `Owns:` and start together.
 - [ ] **T2 · Schema tracer: `command.v1`, `host.localChecks`, `exec` profiles, `consumer: exec`, `host_execution`**
       Blocked by: None
       Owns: `packages/core/src/contracts.ts`, `packages/core/src/limits.ts`, `packages/controller/src/types.ts`, `packages/controller/src/registry.ts`, `packages/controller/src/config.ts`, `packages/controller/test/registry-command-v1.test.ts`, `packages/controller/test/exec-profile.test.ts`, `packages/controller/test/config-local-checks.test.ts`, `packages/core/test/contracts.test.ts`
-      Acceptance: `validateRegistry` accepts a `command.v1` handler with the F1 parameters and `host.localChecks.backend: direct`, and an `exec` profile with the F2 keys; it refuses the F1 and F2 refusal cases with the codes named there. `loadConfiguration` refuses a registry with a `command.v1` handler but no `host.localChecks`, any backend other than `direct`, and a `timeoutMs` that cannot fit between `drainReserveMs` and `wallTimeMs`. `host_execution` is accepted as an evidence level and a capability, and `RoleAdapterKind` includes `'exec'`.
+      Acceptance: `validateRegistry` accepts a `command.v1` handler with the F1 parameters and `host.localChecks.backend: direct`, and an `exec` profile with the F2 keys beside a `pi.agent.v1` agent handler; it refuses the F1 and F2 refusal cases with the codes named there. `loadConfiguration` refuses a registry with a `command.v1` handler but no `host.localChecks`, any backend other than `direct`, and a `command.v1` or `exec` `timeoutMs` that cannot fit between `drainReserveMs` and `wallTimeMs`. `host_execution` is accepted as an evidence level and a capability, and `RoleAdapterKind` includes `'exec'`.
       Verify: `node scripts/run-tests.mjs --pkg controller && node scripts/run-tests.mjs --pkg core`
 - [ ] **T3 · `LocalCheck` module: contract, executor, and authority**
       Blocked by: T1, T2
@@ -535,18 +542,18 @@ T9, and T11 have disjoint `Owns:` and start together.
       Blocked by: T2
       Owns: `packages/controller/src/exec-role.ts`, `packages/controller/test/exec-role.test.ts`, `packages/controller/test/exec-role-fixtures.ts`
       Gate: review
-      Acceptance: `runExecRole(spec, context)` validates an absolute `command[0]`, spawns `[...command, ...args, promptFile, candidateDir]` in its own process group with `cwd = candidateDir` and closed stdin, builds the F2 environment from an allowlist plus the configured `env` and the credentials supplied through a `SecretResolver` interface, captures stdout and stderr up to `captureBytes` and scrubs them, maps exit `0`, `3`, other, and timeout as F2 says, kills the group on timeout, and reads the optional usage file into request records. Tests cover each mapping, an environment diff against the allowlist, scrubbing, and process-group cleanup.
+      Acceptance: `runExecRole(spec, context)` validates an absolute `command[0]`, spawns `[...command, ...args, promptFile, candidateDir]` in its own process group with `cwd = candidateDir` and closed stdin, builds the F2 environment from an allowlist plus the configured `env` and the credentials supplied through a `SecretResolver` interface, captures stdout and stderr up to `captureBytes` and scrubs them, maps exit `0`, `3`, other, and timeout as F2 says, kills the group on timeout, exports the usage-file path from its context as `LOOPWRIGHT_USAGE_OUT`, and reads that file after exit into scrubbed request records. Tests cover each mapping, an environment diff against the allowlist, scrubbing, and process-group cleanup.
       Verify: `node scripts/run-tests.mjs --pkg controller`
 - [ ] **T6 · `exec` controller integration**
       Blocked by: T4, T5
       Owns: `packages/controller/src/controller.ts`, `packages/controller/src/compile.ts`, `packages/controller/src/step.ts`, `packages/controller/src/credentials.ts`, `packages/controller/src/budget-observations.ts`, `packages/controller/src/recovery.ts`, `packages/controller/src/capture.ts`, `packages/controller/test/delegated-compile.test.ts`, `packages/controller/test/exec-role-integration.test.ts`, `packages/controller/test/recovery-owner.test.ts`
       Gate: review
-      Acceptance: compile branches on `exec` (no runtime profile, provider credential, or context guard; the F2 `policy`; credentials equal the named refs); `role()` records the intent and binding marker, runs the T5 runner, synthesizes the submission as `step submit` does, captures through `adoptRoleCapture`, and never enters format repair; recovery settles an `exec` operation without a proof marker as `RECOVERY_REQUIRED`, kills the recorded group, and discards the attempt directory; `run` and `resume` admit all-`exec` plans and refuse mixes with `pi` or `delegated`; `step next` refuses `exec` plans; `consumer: exec` bindings resolve through the vault. Tests: in-scope write settles `completed` with the file exported; out-of-scope write fails `scope.v1`; exit `3` settles `blocked`; free-text stdout never repairs; a mid-exec kill resumes as `RECOVERY_REQUIRED` without re-dispatch; a bound credential appears in no `inspect` output.
+      Acceptance: compile branches on `exec` (no runtime profile, provider credential, or context guard; the F2 `policy`; credentials equal the named refs); `role()` records the intent and binding marker, takes the task prompt from the bound `pi.agent.v1` handler, sets `LOOPWRIGHT_USAGE_OUT` to a path inside the attempt scratch directory, runs the T5 runner, synthesizes the submission as `step submit` does, captures through `adoptRoleCapture`, and never enters format repair; recovery settles an `exec` operation without a proof marker as `RECOVERY_REQUIRED`, kills the recorded group, and discards the attempt directory; `run` and `resume` admit all-`exec` plans and refuse mixes with `pi` or `delegated`; `step next` refuses `exec` plans; `consumer: exec` bindings resolve through the vault. Tests: in-scope write settles `completed` with the file exported; out-of-scope write fails `scope.v1`; exit `3` settles `blocked`; free-text stdout never repairs; a mid-exec kill resumes as `RECOVERY_REQUIRED` without re-dispatch; a bound credential appears in no `inspect` output.
       Verify: `node scripts/run-tests.mjs --pkg controller`
 - [ ] **T7 · `exec` budgets and usage ledger**
       Blocked by: T6
       Owns: `packages/controller/src/budget-observations.ts`, `packages/controller/src/controller.ts`, `packages/core/src/usage.ts`, `packages/core/test/usage.test.ts`, `packages/controller/test/exec-usage.test.ts`
-      Acceptance: each `exec` dispatch charges one model call under `maxModelCalls` hard admission before the spawn; the optional usage file lands in the ledger as request records with `provenance: 'reported'`; without it, usage records `provenance: 'unknown'`; `usage.json` exports both.
+      Acceptance: each `exec` dispatch charges one model call under `maxModelCalls` hard admission before the spawn; the usage file named by the controller-set `LOOPWRIGHT_USAGE_OUT` lands in the ledger as request records with `provenance: 'reported'`; without it, usage records `provenance: 'unknown'`; `usage.json` exports both.
       Verify: `node scripts/run-tests.mjs --pkg controller && node scripts/run-tests.mjs --pkg core`
 - [ ] **T8 · Closure matrix, ADR, and documentation**
       Blocked by: T4, T6, T7
