@@ -1,6 +1,6 @@
 # Spec: Managed Controller in-process execution: `command.v1` checks, exec roles, and portable campaign state
 
-Status: Planned
+Status: Building
 Type: Feature
 
 ## Summary
@@ -284,7 +284,8 @@ controller's own environment on a host whose isolation the registry attests.
   `campaign-snapshot.v1`: `manifest.json` (`campaignId`, generation range, `parentDigest` when
   the campaign was imported, member digests and lengths), `individuals.jsonl` (one record per
   evaluated candidate, passed or not, with CAS digests for code and evidence and the receipt
-  digest when one exists), `lineage.jsonl`, `islands.json`, `bandit.json`, `scratchpad/`,
+  digest when one exists), `campaign.json` (the campaign row without its civil timestamps),
+  `lineage.jsonl`, `islands.json`, `bandit.json`, `scratchpad.jsonl` (the scratchpad index), `scratchpad/`,
   `team_configs.jsonl`, `blobs/sha256/<hex>`, and `receipts/<id>.verdict.json` for every
   individual that has an approved receipt. A receipt is verified fail-closed as
   [bundle.ts](../packages/evolution/src/bundle.ts) verifies it; `synthetic_fixture` receipts are
@@ -324,6 +325,11 @@ controller's own environment on a host whose isolation the registry attests.
 - `loopwright runner inline --config worker.yaml` serves the relay and one worker in one process
   on loopback, for a controller whose `gateEndpoints` entry points at it. The two-stage
   isolation (Stage A without held-out workloads, Stage B read-only with them) is unchanged.
+  The relay keeps its HMAC and bearer authentication unchanged; the worker configuration gains an
+  optional `relay:` block and the inline runner prints the bound loopback URL. No in-process
+  identity shortcut exists (Open Question 3, resolved). When the bwrap probe fails, sandbox
+  negotiation falls back to `linux-landlock` today; this version does not route `deviceOwnership:
+  host` through that fallback, so a negative probe stops the feature.
 - Acceptance: a loopback end-to-end test runs `benchmark-gate.v1` through the inline runner on
   `synthetic_fixture`; the receipt records `isolation`; `evolve export` refuses a
   `host_attested` receipt without the flag; the closure row stays `blocked_external` until a
@@ -566,20 +572,20 @@ and T11 have disjoint `Owns:` and start together; T5 follows T2.
       Owns: `packages/cli/src/closure.ts`, `packages/cli/src/failure-matrix.ts`, `packages/cli/test/closure-and-failure-matrix.test.ts`, `docs/contribute/closure-matrix.md`, `docs/configuration/controller-and-registry.md`, `docs/operations/cli.md`, `docs/operations/coding-agents.md`, `docs/configuration/task-contract.md`, `docs/walkthroughs/managed-controller-in-isolated-host.md`, `docs/contribute/adr/0003-linux-sqlite-profiles.md`, `docs/README.md`, `site/data/navigation.yaml`, `scripts/check-docs.mjs`
       Acceptance: the ledger has 26 rows (two `closed_local`, one `blocked_external`) with the tests named; `closure` reports the split and `--verify-failures` passes; ADR 0003 supersedes the profile sentence of ADR 0001 with the CI evidence and the Linux `fullfsync` semantics; the handler table, the registry fields, the role profiles, the credential consumers, the evidence level, the CLI pages, the ADR table, the new walkthrough, and this spec are linked from `docs/README.md`; the walkthrough is in the site navigation and the public site paths.
       Verify: `npm run lint:docs && npm run site && node packages/cli/dist/main.js closure --verify-failures`
-- [ ] **T9 · Campaign snapshot module (phase 2)**
+- [x] **T9 · Campaign snapshot module (phase 2)**
       Blocked by: None
-      Owns: `packages/evolution/src/snapshot.ts`, `packages/evolution/src/index.ts`, `packages/evolution/src/store.ts`, `packages/evolution/src/bundle.ts`, `packages/evolution/src/schema.ts`, `packages/core/src/evidence.ts`, `packages/evolution/test/snapshot.test.ts`
+      Owns: `packages/evolution/src/snapshot.ts`, `packages/evolution/src/index.ts`, `packages/evolution/src/store.ts`, `packages/evolution/src/bundle.ts`, `packages/evolution/src/schema.ts`, `packages/evolution/src/bundle-fs.ts`, `packages/core/src/evidence.ts`, `packages/evolution/test/snapshot.test.ts`
       Gate: review
       Acceptance: `writeCampaignSnapshot(store, outDir, { parentDigest })` writes the F4 members, includes every individual with its status and `receipt: null` when no approved receipt exists, verifies receipts fail-closed, and refuses `synthetic_fixture` without the flag; `verifyCampaignSnapshot(bundleDir, { receiptSecret })` validates offline; `importCampaignSnapshot(bundleDir, stateDir, { receiptSecret })` refuses a non-empty state directory, creates a fresh `campaign_meta` and a `snapshot_provenance` row, copies the search tables verbatim, and never copies clock or fence columns. `HardwareProvenance` gains the optional `isolation` field in core and in the evolution parser; `exportEvolutionBundle` refuses `host_attested` receipts without the flag and accepts them with it. Land that field edit first: T11 produces it.
       Verify: `node scripts/run-tests.mjs --pkg evolution --concurrency 1`
 - [ ] **T10 · Snapshot CLI and documentation (phase 2)**
       Blocked by: T8, T9
-      Owns: `packages/cli/src/evolve.ts`, `packages/cli/src/main.ts`, `packages/cli/src/arguments.ts`, `packages/cli/test/evolve-snapshot.test.ts`, `docs/configuration/campaign-snapshots.md`, `docs/operations/cli.md`, `docs/README.md`, `site/data/navigation.yaml`
-      Acceptance: `evolve export --snapshot`, `evolve check --bundle`, and `evolve import` exist with `--receipt-secret-env` and exit codes consistent with the other `evolve` commands; `docs/README.md` and the site navigation index the new page; `lint:docs` and `site` pass.
+      Owns: `packages/cli/src/evolve.ts`, `packages/cli/src/main.ts`, `packages/cli/src/arguments.ts`, `packages/cli/test/evolve-snapshot.test.ts`, `docs/configuration/campaign-snapshots.md`, `docs/contribute/internals.md`, `docs/operations/cli.md`, `docs/README.md`, `site/data/navigation.yaml`
+      Acceptance: `evolve export --snapshot`, `evolve check --bundle`, and `evolve import` exist with `--receipt-secret-env`, `--allow-synthetic-probe`, and `--allow-host-attested`, and exit codes consistent with the other `evolve` commands; `evolve-snapshot.test.ts` asserts the real `evolve run` continuation on a host with a lower monotonic clock; `docs/contribute/internals.md` lists the `snapshot_provenance` table; `docs/README.md` and the site navigation index the new page; `lint:docs` and `site` pass.
       Verify: `node scripts/run-tests.mjs --pkg cli && npm run lint:docs && npm run site`
 - [ ] **T11 · In-process benchmark gate, feasibility first (phase 2)**
       Blocked by: None
-      Owns: `packages/hardware-runner/src/config.ts`, `packages/hardware-runner/src/worker.ts`, `packages/hardware-runner/src/evaluator.ts`, `packages/hardware-runner/src/provenance.ts`, `packages/hardware-runner/src/relay-server.ts`, `packages/hardware-runner/src/index.ts`, `packages/hardware-runner/test/**`, `packages/cli/src/main.ts`, `packages/cli/src/arguments.ts`, `packages/cli/test/runner-inline.test.ts`
+      Owns: `packages/hardware-runner/src/config.ts`, `packages/hardware-runner/src/worker.ts`, `packages/hardware-runner/src/evaluator.ts`, `packages/hardware-runner/src/provenance.ts`, `packages/hardware-runner/src/relay-server.ts`, `packages/hardware-runner/src/index.ts`, `packages/hardware-runner/src/types.ts`, `packages/controller/src/benchmark-gate.ts`, `packages/hardware-runner/test/**`, `packages/cli/src/main.ts`, `packages/cli/src/arguments.ts`, `packages/cli/test/runner-inline.test.ts`, `packages/cli/test/runner-cli.test.ts`
       Gate: review
       Acceptance: first, a recorded probe decides whether `native_os` can create its namespaces under the target Pod profile (RuntimeDefault seccomp, all capabilities dropped); if it cannot, the task reports that and stops before any feature code. Then `deviceOwnership: host` permits `sandboxBackend: native_os` with `probeMode: physical`, `hardwareProvenance.isolation` (the optional T9 field) records `docker` or `host_attested`, and `loopwright runner inline --config worker.yaml` serves relay and worker in one process on loopback; a loopback end-to-end test runs `benchmark-gate.v1` through the inline runner on `synthetic_fixture`; the physical evidence row stays `blocked_external`.
       Verify: `node scripts/run-tests.mjs --pkg hardware-runner && node scripts/run-tests.mjs --pkg cli`
@@ -688,6 +694,9 @@ with the exact error code asserted.
   the fence (ADR 0001). Portable snapshots give cross-host continuity without a service.
 - **A `docker` backend for Managed Controller checks.** Useful on shared hosts; not needed by the
   first consumer. Deferred; the `runtimeProfiles` docker settings are the natural home.
+- **Binding controller and worker identities in-process for the inline runner, without HMAC.**
+  Rejected: a second trust path that exists in one mode only. The relay's HMAC and bearer
+  authentication stay unchanged.
 
 ## Open Questions
 
@@ -696,7 +705,7 @@ with the exact error code asserted.
 2. Is the usage file the right shape for `exec` token accounting, or should `exec` report usage
    on stdout as a trailing JSON line?
 3. Does the inline runner (F5) need its own relay authentication, or may it bind the controller
-   and worker identities in-process without HMAC?
+   and worker identities in-process without HMAC? Resolved: unchanged HMAC and bearer, see F5.
 4. Can `native_os` create its namespaces under the target Pod profile at all? T11's probe
    answers this before any feature code.
 5. Which analytics export format (Parquet or JSONL) would operators read, and is it worth a

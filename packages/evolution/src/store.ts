@@ -205,6 +205,13 @@ CREATE INDEX IF NOT EXISTS idx_team_configs_island
   ON team_configs(campaign_id, island_id, status);
 CREATE INDEX IF NOT EXISTS idx_scratchpads_campaign_gen
   ON scratchpad_snapshots(campaign_id, generation DESC);
+
+CREATE TABLE IF NOT EXISTS snapshot_provenance (
+  campaign_id TEXT PRIMARY KEY,
+  snapshot_digest_hex TEXT NOT NULL,
+  imported_wall_ms INTEGER NOT NULL CHECK (imported_wall_ms >= 0),
+  FOREIGN KEY (campaign_id) REFERENCES campaigns(campaign_id) ON DELETE RESTRICT
+) STRICT;
 `;
 
 type SqlRow = Record<string, SQLOutputValue>;
@@ -232,6 +239,15 @@ function assertSafeId(value: string, label: string): void {
 function assertDigest(digest: Digest, label: string): void {
   if (!digest || digest.algorithm !== 'sha256' || !SHA256_HEX_RE.test(digest.hex)) {
     throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', `invalid ${label} digest`, `/${label}`);
+  }
+}
+
+function assertDriverConstraint(driverConstraint: string | null, path: string): void {
+  if (
+    driverConstraint !== null
+    && (driverConstraint.length < 1 || driverConstraint.length > 128 || !/^[\x20-\x7E]+$/.test(driverConstraint))
+  ) {
+    throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'invalid driverConstraint', path);
   }
 }
 
@@ -478,6 +494,39 @@ export interface CampaignStorePragmasSnapshot {
   readonly tables: readonly string[];
 }
 
+interface ValidatedIndividualColumns {
+  readonly outputArtifactsJson: string;
+  readonly metricsJson: string;
+  readonly bucketMetricsJson: string | null;
+  readonly hardwareDiagnosticsJson: string | null;
+  readonly hardwareProvenanceJson: string | null;
+  readonly findingsJson: string | null;
+  readonly crowdingCol: number | null;
+  readonly crowdingBoundaryCol: number;
+}
+
+/** The `snapshot_provenance` row that names the `campaign-snapshot.v1` a campaign was imported from. */
+export interface CampaignSnapshotProvenanceRecord {
+  readonly campaignId: string;
+  readonly snapshotDigest: Digest;
+  readonly importedWallMs: number;
+}
+
+/**
+ * Search state of one campaign as `importCampaignState` writes it. Every record is copied verbatim
+ * except the civil `createdAtWallMs` / `updatedAtWallMs` columns, which the import re-stamps.
+ */
+export interface ImportCampaignStateInput {
+  readonly campaign: Omit<CampaignRecord, 'createdAtWallMs' | 'updatedAtWallMs'>;
+  readonly islands: readonly IslandRecord[];
+  readonly teamConfigs: readonly TeamConfigRecord[];
+  readonly individuals: readonly Omit<IndividualRecord, 'createdAtWallMs'>[];
+  readonly lineageEdges: readonly LineageEdgeRecord[];
+  readonly modelBanditArms: readonly ModelBanditArmRecord[];
+  readonly scratchpadSnapshots: readonly Omit<ScratchpadSnapshotRecord, 'createdAtWallMs' | 'casRelPath'>[];
+  readonly snapshotDigest: Digest;
+}
+
 /**
  * Single-writer fenced SQLite store for `@loopwright/evolution` (`<campaignRoot>/campaign.sqlite`),
  * completely isolated from per-run `@loopwright/state` `LocalRunStore`.
@@ -594,6 +643,25 @@ export class EvolutionCampaignStore {
           db.exec('BEGIN IMMEDIATE;');
           try {
             db.exec('ALTER TABLE campaigns ADD COLUMN driver_constraint TEXT;');
+            db.exec('COMMIT;');
+          } catch (err) {
+            if (db.isTransaction) db.exec('ROLLBACK;');
+            throw err;
+          }
+        }
+        // Stores created before campaign snapshots have no provenance table; add it idempotently.
+        const tableRows = db
+          .prepare("SELECT name FROM pragma_table_list WHERE schema = 'main' AND name = 'snapshot_provenance';")
+          .all() as SqlRow[];
+        if (tableRows.length === 0) {
+          db.exec('BEGIN IMMEDIATE;');
+          try {
+            db.exec(`CREATE TABLE snapshot_provenance (
+  campaign_id TEXT PRIMARY KEY,
+  snapshot_digest_hex TEXT NOT NULL,
+  imported_wall_ms INTEGER NOT NULL CHECK (imported_wall_ms >= 0),
+  FOREIGN KEY (campaign_id) REFERENCES campaigns(campaign_id) ON DELETE RESTRICT
+) STRICT;`);
             db.exec('COMMIT;');
           } catch (err) {
             if (db.isTransaction) db.exec('ROLLBACK;');
@@ -1004,12 +1072,7 @@ export class EvolutionCampaignStore {
         }
 
         const driverConstraint = input.driverConstraint ?? null;
-        if (
-          driverConstraint !== null
-          && (driverConstraint.length < 1 || driverConstraint.length > 128 || !/^[\x20-\x7E]+$/.test(driverConstraint))
-        ) {
-          throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'invalid driverConstraint', '/driverConstraint');
-        }
+        assertDriverConstraint(driverConstraint, '/driverConstraint');
 
         const manifestJson = canonicalizeJson(validatedManifest);
         this.#db
@@ -1116,12 +1179,7 @@ export class EvolutionCampaignStore {
           : (existing['driver_constraint'] === null || existing['driver_constraint'] === undefined
             ? null
             : String(existing['driver_constraint']));
-        if (
-          nextDriverConstraint !== null
-          && (nextDriverConstraint.length < 1 || nextDriverConstraint.length > 128 || !/^[\x20-\x7E]+$/.test(nextDriverConstraint))
-        ) {
-          throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'invalid driverConstraint', '/driverConstraint');
-        }
+        assertDriverConstraint(nextDriverConstraint, '/driverConstraint');
         const nextGen = input.currentGeneration ?? Number(existing['current_generation']);
 
         this.#db
@@ -1390,46 +1448,110 @@ export class EvolutionCampaignStore {
     });
   }
 
+  #validateIndividualColumns(input: RecordIndividualInput): ValidatedIndividualColumns {
+    assertSafeId(input.individualId, 'individualId');
+    assertSafeId(input.campaignId, 'campaignId');
+    assertSafeId(input.teamConfigId, 'teamConfigId');
+    if (input.codeSliceCasDigest !== null) assertDigest(input.codeSliceCasDigest, 'codeSliceCasDigest');
+    if (input.evidenceDigest !== null) assertDigest(input.evidenceDigest, 'evidenceDigest');
+    if (input.verdictReceiptCasDigest !== null) assertDigest(input.verdictReceiptCasDigest, 'verdictReceiptCasDigest');
+
+    const validatedMetrics = parseMetricsRecordJson(input.metrics, '/metrics');
+    const validatedArtifacts = parseArtifactRefsJson(input.outputArtifacts, '/outputArtifacts');
+    const validatedBuckets = input.bucketMetrics !== undefined
+      ? parseBucketMetricsJson(input.bucketMetrics)
+      : undefined;
+    const validatedDiagnostics = input.hardwareDiagnostics !== undefined
+      ? parseHardwareDiagnosticsJson(input.hardwareDiagnostics)
+      : undefined;
+    const validatedProvenance = input.hardwareProvenance !== undefined
+      ? parseHardwareProvenanceJson(input.hardwareProvenance)
+      : undefined;
+    const validatedFindings = input.findings !== undefined
+      ? parseStructuredFindingsJson(input.findings)
+      : undefined;
+
+    let crowdingCol: number | null = null;
+    let crowdingBoundaryCol = 0;
+    if (input.crowdingDistance !== null) {
+      if (input.crowdingDistance === Number.POSITIVE_INFINITY) {
+        crowdingBoundaryCol = 1;
+        crowdingCol = null;
+      } else if (!Number.isFinite(input.crowdingDistance) || Object.is(input.crowdingDistance, -0) || input.crowdingDistance < 0) {
+        throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'crowdingDistance must be >= 0 or +Infinity');
+      } else {
+        crowdingCol = input.crowdingDistance;
+      }
+    }
+
+    if (input.scalarFitness !== null && (!Number.isFinite(input.scalarFitness) || Object.is(input.scalarFitness, -0))) {
+      throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'scalarFitness must be a finite non-negative-zero number');
+    }
+
+    return {
+      outputArtifactsJson: canonicalizeJson(validatedArtifacts),
+      metricsJson: canonicalizeJson(validatedMetrics),
+      bucketMetricsJson: validatedBuckets !== undefined ? canonicalizeJson(validatedBuckets) : null,
+      hardwareDiagnosticsJson: validatedDiagnostics !== undefined ? canonicalizeJson(validatedDiagnostics) : null,
+      hardwareProvenanceJson: validatedProvenance !== undefined ? canonicalizeJson(validatedProvenance) : null,
+      findingsJson: validatedFindings !== undefined ? canonicalizeJson(validatedFindings) : null,
+      crowdingCol,
+      crowdingBoundaryCol,
+    };
+  }
+
+  #insertIndividualSync(
+    input: RecordIndividualInput & { readonly offspringCount: number },
+    columns: ValidatedIndividualColumns,
+    createdAtWallMs: number,
+  ): void {
+    this.#db
+      .prepare(
+        `INSERT INTO individuals (
+          individual_id, campaign_id, island_id, generation, bucket_id,
+          team_config_id, model_id, track_id, mutation_kind, status,
+          failure_reason, niche_key, pareto_rank, crowding_distance, crowding_is_boundary,
+          scalar_fitness, offspring_count, code_slice_cas_digest_hex,
+          evidence_digest_hex, verdict_receipt_cas_digest_hex,
+          output_artifacts_json, metrics_json, bucket_metrics_json,
+          hardware_diagnostics_json, hardware_provenance_json, findings_json,
+          created_at_wall_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+      )
+      .run(
+        input.individualId,
+        input.campaignId,
+        input.islandId,
+        input.generation,
+        input.bucketId,
+        input.teamConfigId,
+        input.modelId,
+        input.trackId,
+        input.mutationKind,
+        input.status,
+        input.failureReason,
+        input.nicheKey,
+        input.paretoRank,
+        columns.crowdingCol,
+        columns.crowdingBoundaryCol,
+        input.scalarFitness,
+        input.offspringCount,
+        input.codeSliceCasDigest?.hex ?? null,
+        input.evidenceDigest?.hex ?? null,
+        input.verdictReceiptCasDigest?.hex ?? null,
+        columns.outputArtifactsJson,
+        columns.metricsJson,
+        columns.bucketMetricsJson,
+        columns.hardwareDiagnosticsJson,
+        columns.hardwareProvenanceJson,
+        columns.findingsJson,
+        createdAtWallMs,
+      );
+  }
+
   recordIndividual(lease: CampaignLease, input: RecordIndividualInput): Promise<IndividualRecord> {
     return this.enqueue(() => {
-      assertSafeId(input.individualId, 'individualId');
-      assertSafeId(input.campaignId, 'campaignId');
-      assertSafeId(input.teamConfigId, 'teamConfigId');
-      if (input.codeSliceCasDigest !== null) assertDigest(input.codeSliceCasDigest, 'codeSliceCasDigest');
-      if (input.evidenceDigest !== null) assertDigest(input.evidenceDigest, 'evidenceDigest');
-      if (input.verdictReceiptCasDigest !== null) assertDigest(input.verdictReceiptCasDigest, 'verdictReceiptCasDigest');
-
-      const validatedMetrics = parseMetricsRecordJson(input.metrics, '/metrics');
-      const validatedArtifacts = parseArtifactRefsJson(input.outputArtifacts, '/outputArtifacts');
-      const validatedBuckets = input.bucketMetrics !== undefined
-        ? parseBucketMetricsJson(input.bucketMetrics)
-        : undefined;
-      const validatedDiagnostics = input.hardwareDiagnostics !== undefined
-        ? parseHardwareDiagnosticsJson(input.hardwareDiagnostics)
-        : undefined;
-      const validatedProvenance = input.hardwareProvenance !== undefined
-        ? parseHardwareProvenanceJson(input.hardwareProvenance)
-        : undefined;
-      const validatedFindings = input.findings !== undefined
-        ? parseStructuredFindingsJson(input.findings)
-        : undefined;
-
-      let crowdingCol: number | null = null;
-      let crowdingBoundaryCol = 0;
-      if (input.crowdingDistance !== null) {
-        if (input.crowdingDistance === Number.POSITIVE_INFINITY) {
-          crowdingBoundaryCol = 1;
-          crowdingCol = null;
-        } else if (!Number.isFinite(input.crowdingDistance) || Object.is(input.crowdingDistance, -0) || input.crowdingDistance < 0) {
-          throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'crowdingDistance must be >= 0 or +Infinity');
-        } else {
-          crowdingCol = input.crowdingDistance;
-        }
-      }
-
-      if (input.scalarFitness !== null && (!Number.isFinite(input.scalarFitness) || Object.is(input.scalarFitness, -0))) {
-        throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'scalarFitness must be a finite non-negative-zero number');
-      }
+      const columns = this.#validateIndividualColumns(input);
 
       return this.#inWriteTransaction(lease, now => {
         const campaignRow = this.#db
@@ -1466,48 +1588,7 @@ export class EvolutionCampaignStore {
           }
         }
 
-        this.#db
-          .prepare(
-            `INSERT INTO individuals (
-              individual_id, campaign_id, island_id, generation, bucket_id,
-              team_config_id, model_id, track_id, mutation_kind, status,
-              failure_reason, niche_key, pareto_rank, crowding_distance, crowding_is_boundary,
-              scalar_fitness, offspring_count, code_slice_cas_digest_hex,
-              evidence_digest_hex, verdict_receipt_cas_digest_hex,
-              output_artifacts_json, metrics_json, bucket_metrics_json,
-              hardware_diagnostics_json, hardware_provenance_json, findings_json,
-              created_at_wall_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
-          )
-          .run(
-            input.individualId,
-            input.campaignId,
-            input.islandId,
-            input.generation,
-            input.bucketId,
-            input.teamConfigId,
-            input.modelId,
-            input.trackId,
-            input.mutationKind,
-            input.status,
-            input.failureReason,
-            input.nicheKey,
-            input.paretoRank,
-            crowdingCol,
-            crowdingBoundaryCol,
-            input.scalarFitness,
-            input.offspringCount ?? 0,
-            input.codeSliceCasDigest?.hex ?? null,
-            input.evidenceDigest?.hex ?? null,
-            input.verdictReceiptCasDigest?.hex ?? null,
-            canonicalizeJson(validatedArtifacts),
-            canonicalizeJson(validatedMetrics),
-            validatedBuckets !== undefined ? canonicalizeJson(validatedBuckets) : null,
-            validatedDiagnostics !== undefined ? canonicalizeJson(validatedDiagnostics) : null,
-            validatedProvenance !== undefined ? canonicalizeJson(validatedProvenance) : null,
-            validatedFindings !== undefined ? canonicalizeJson(validatedFindings) : null,
-            now.wallMs,
-          );
+        this.#insertIndividualSync({ ...input, offspringCount: input.offspringCount ?? 0 }, columns, now.wallMs);
 
         if (input.lineageEdges !== undefined && input.lineageEdges.length > 0) {
           this.#insertLineageEdgesSync(input.lineageEdges);
@@ -2055,6 +2136,221 @@ export class EvolutionCampaignStore {
         )
         .all(campaignId) as SqlRow[];
       return rows.map(r => this.#hydrateScratchpadRow(r));
+    });
+  }
+
+  getSnapshotProvenance(campaignId: string): Promise<CampaignSnapshotProvenanceRecord | null> {
+    return this.enqueue(() => {
+      const row = this.#db
+        .prepare('SELECT * FROM snapshot_provenance WHERE campaign_id = ?;')
+        .get(campaignId) as SqlRow | undefined;
+      if (!row) return null;
+      const out = createNullRecord<{
+        campaignId: string;
+        snapshotDigest: Digest;
+        importedWallMs: number;
+      }>();
+      out.campaignId = String(row['campaign_id']);
+      out.snapshotDigest = digestFromHex(String(row['snapshot_digest_hex']));
+      out.importedWallMs = Number(row['imported_wall_ms']);
+      return out;
+    });
+  }
+
+  /**
+   * Restore one campaign from a verified `campaign-snapshot.v1` in a single fenced transaction.
+   * Search state is written verbatim; this file's `campaign_meta` stays the authority, and every
+   * civil `created_at_wall_ms` / `updated_at_wall_ms` column is re-stamped from the import clock.
+   * Never copies lease, fence, or monotonic clock state.
+   */
+  importCampaignState(lease: CampaignLease, input: ImportCampaignStateInput): Promise<CampaignRecord> {
+    return this.enqueue(() => {
+      const campaign = input.campaign;
+      assertSafeId(campaign.campaignId, 'campaignId');
+      assertDigest(campaign.manifestDigest, 'manifestDigest');
+      assertDigest(campaign.lockHash, 'lockHash');
+      assertDigest(input.snapshotDigest, 'snapshotDigest');
+      assertDriverConstraint(campaign.driverConstraint, '/driverConstraint');
+      const manifest = parseEvolutionCampaignDocument(campaign.manifest);
+
+      const teamConfigRows = [...input.teamConfigs]
+        .sort((a, b) => a.createdGeneration - b.createdGeneration || (a.teamConfigId < b.teamConfigId ? -1 : 1))
+        .map(tc => {
+          assertSafeId(tc.teamConfigId, 'teamConfigId');
+          if (tc.parentTeamConfigId !== null) assertSafeId(tc.parentTeamConfigId, 'parentTeamConfigId');
+          if (tc.patchCasDigest !== null) assertDigest(tc.patchCasDigest, 'patchCasDigest');
+          const diagnosisJson = tc.diagnosis === null
+            ? null
+            : canonicalizeJson(parseTeamDiagnosisValue(
+              sanitizeUntrustedValue(tc.diagnosis, { maxBytes: 4_096, path: '/diagnosis' }),
+              '/diagnosis',
+            ));
+          return { tc, diagnosisJson };
+        });
+
+      const individualRows = [...input.individuals]
+        .sort((a, b) => a.generation - b.generation || (a.individualId < b.individualId ? -1 : 1))
+        .map(ind => ({
+          ind: { ...ind, offspringCount: ind.offspringCount },
+          columns: this.#validateIndividualColumns({ ...ind, offspringCount: ind.offspringCount }),
+        }));
+
+      for (const edge of input.lineageEdges) {
+        assertSafeId(edge.childIndividualId, 'childIndividualId');
+        assertSafeId(edge.parentIndividualId, 'parentIndividualId');
+      }
+
+      for (const arm of input.modelBanditArms) {
+        for (const [label, value] of [
+          ['pullCount', arm.pullCount],
+          ['totalReward', arm.totalReward],
+          ['meanReward', arm.meanReward],
+        ] as const) {
+          if (!Number.isFinite(value) || Object.is(value, -0) || value < 0) {
+            throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', `bandit ${label} must be finite >= 0`, `/${label}`);
+          }
+        }
+      }
+
+      for (const snap of input.scratchpadSnapshots) {
+        assertSafeId(snap.snapshotId, 'snapshotId');
+        assertDigest(snap.casDigest, 'casDigest');
+        if (!Number.isSafeInteger(snap.byteLength) || snap.byteLength < 0 || snap.byteLength > 16_384) {
+          throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'byteLength must be within 0..16384', '/byteLength');
+        }
+      }
+
+      return this.#inWriteTransaction(lease, now => {
+        const existing = this.#db.prepare('SELECT COUNT(*) AS n FROM campaigns;').get() as SqlRow;
+        if (Number(existing['n']) !== 0) {
+          throw new EvolutionError(
+            'EVOLUTION_CONFLICT',
+            'campaign store already holds a campaign; import requires an empty state directory',
+            '/stateDir',
+          );
+        }
+
+        this.#db
+          .prepare(
+            `INSERT INTO campaigns (
+              campaign_id, name, status, stage_phase, active_bucket_id,
+              manifest_json, manifest_digest_hex, base_revision, lock_hash_hex, driver_constraint,
+              current_generation, evaluations_used, preemptions_count,
+              created_at_wall_ms, updated_at_wall_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+          )
+          .run(
+            campaign.campaignId,
+            manifest.metadata.name,
+            campaign.status,
+            campaign.stagePhase,
+            campaign.activeBucketId,
+            canonicalizeJson(manifest),
+            campaign.manifestDigest.hex,
+            campaign.baseRevision,
+            campaign.lockHash.hex,
+            campaign.driverConstraint,
+            campaign.currentGeneration,
+            campaign.evaluationsUsed,
+            campaign.preemptionsCount,
+            now.wallMs,
+            now.wallMs,
+          );
+
+        const islandStmt = this.#db.prepare(
+          `INSERT INTO islands (
+            campaign_id, island_id, active_team_config_id, current_generation,
+            consecutive_no_gain_generations, consecutive_pathology_runs,
+            last_hypervolume, best_roofline_headroom
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+        );
+        for (const island of input.islands) {
+          islandStmt.run(
+            island.campaignId,
+            island.islandId,
+            island.activeTeamConfigId,
+            island.currentGeneration,
+            island.consecutiveNoGainGenerations,
+            island.consecutivePathologyRuns,
+            island.lastHypervolume,
+            island.bestRooflineHeadroom,
+          );
+        }
+
+        const teamStmt = this.#db.prepare(
+          `INSERT INTO team_configs (
+            team_config_id, campaign_id, island_id, parent_team_config_id,
+            created_generation, status, trial_budget_generations, trial_used_generations,
+            diagnosis_json, patch_cas_digest_hex, pareto_advances, niche_discoveries
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        );
+        for (const { tc, diagnosisJson } of teamConfigRows) {
+          teamStmt.run(
+            tc.teamConfigId,
+            tc.campaignId,
+            tc.islandId,
+            tc.parentTeamConfigId,
+            tc.createdGeneration,
+            tc.status,
+            tc.trialBudgetGenerations,
+            tc.trialUsedGenerations,
+            diagnosisJson,
+            tc.patchCasDigest?.hex ?? null,
+            tc.paretoAdvances,
+            tc.nicheDiscoveries,
+          );
+        }
+
+        for (const { ind, columns } of individualRows) {
+          this.#insertIndividualSync(ind, columns, now.wallMs);
+        }
+        this.#insertLineageEdgesSync(input.lineageEdges);
+
+        const banditStmt = this.#db.prepare(
+          `INSERT INTO model_bandit_arms (
+            campaign_id, model_id, pull_count, total_reward, mean_reward, last_pulled_generation
+          ) VALUES (?, ?, ?, ?, ?, ?);`,
+        );
+        for (const arm of input.modelBanditArms) {
+          banditStmt.run(
+            arm.campaignId,
+            arm.modelId,
+            arm.pullCount,
+            arm.totalReward,
+            arm.meanReward,
+            arm.lastPulledGeneration,
+          );
+        }
+
+        const scratchpadStmt = this.#db.prepare(
+          `INSERT INTO scratchpad_snapshots (
+            snapshot_id, campaign_id, generation, cas_digest_hex, byte_length,
+            cas_rel_path, top_gains_count, failure_patterns_count, created_at_wall_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        );
+        for (const snap of input.scratchpadSnapshots) {
+          scratchpadStmt.run(
+            snap.snapshotId,
+            snap.campaignId,
+            snap.generation,
+            snap.casDigest.hex,
+            snap.byteLength,
+            `cas/sha256/${snap.casDigest.hex}`,
+            snap.topGainsCount,
+            snap.failurePatternsCount,
+            now.wallMs,
+          );
+        }
+
+        this.#db
+          .prepare('INSERT INTO snapshot_provenance (campaign_id, snapshot_digest_hex, imported_wall_ms) VALUES (?, ?, ?);')
+          .run(campaign.campaignId, input.snapshotDigest.hex, now.wallMs);
+
+        const row = this.#db
+          .prepare('SELECT * FROM campaigns WHERE campaign_id = ?;')
+          .get(campaign.campaignId) as SqlRow;
+        return this.#hydrateCampaignRow(row);
+      });
     });
   }
 

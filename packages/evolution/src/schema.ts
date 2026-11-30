@@ -1903,6 +1903,7 @@ const HARDWARE_PROVENANCE_KEYS = new Set([
   'topology',
   'workloadDigest',
   'clockLockMode',
+  'isolation',
 ]);
 
 export function parseHardwareProvenanceJson(rawJson: string | HardwareProvenance, path = '/hardwareProvenance'): HardwareProvenance {
@@ -1940,6 +1941,7 @@ export function parseHardwareProvenanceJson(rawJson: string | HardwareProvenance
     topology?: string;
     workloadDigest: Digest;
     clockLockMode: 'locked' | 'unlocked' | 'unknown';
+    isolation?: 'docker' | 'host_attested';
   }>();
   prov.targetCellId = expectIdentifier(obj['targetCellId'], `${path}/targetCellId`);
   prov.probeKind = expectEnum(obj['probeKind'], ['physical', 'synthetic_fixture'] as const, `${path}/probeKind`);
@@ -1955,6 +1957,9 @@ export function parseHardwareProvenanceJson(rawJson: string | HardwareProvenance
   }
   prov.workloadDigest = expectDigest(obj['workloadDigest'], `${path}/workloadDigest`);
   prov.clockLockMode = expectEnum(obj['clockLockMode'], ['locked', 'unlocked', 'unknown'] as const, `${path}/clockLockMode`);
+  if (Object.hasOwn(obj, 'isolation') && obj['isolation'] !== undefined) {
+    prov.isolation = expectEnum(obj['isolation'], ['docker', 'host_attested'] as const, `${path}/isolation`);
+  }
   return prov as HardwareProvenance;
 }
 

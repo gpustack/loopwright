@@ -29,6 +29,8 @@ export interface HardwareProvenance {
   readonly topology?: string;
   readonly workloadDigest: Digest;
   readonly clockLockMode: 'locked' | 'unlocked' | 'unknown';
+  /** Absent on receipts that predate the field; only the docker backend can produce such receipts. */
+  readonly isolation?: 'docker' | 'host_attested';
 }
 
 const hardwareProvenanceSchema: Schema<HardwareProvenance> = record({
@@ -44,6 +46,7 @@ const hardwareProvenanceSchema: Schema<HardwareProvenance> = record({
   topology: optional(printableText(1, 128)),
   workloadDigest: digestSchema,
   clockLockMode: enumeration('locked', 'unlocked', 'unknown'),
+  isolation: optional(enumeration('docker', 'host_attested')),
 });
 
 export type BucketDimensionValue = number | string;
