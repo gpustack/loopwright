@@ -489,7 +489,7 @@ function createMockRolePort(options: {
   };
 }
 
-function startMockGateServer(script: (attempt: number) => { readonly status: 'approved' | 'denied'; readonly reason: string | null }) {
+function startMockGateServer(script: (attempt: number) => { readonly status: 'approved' | 'denied'; readonly reason: string | null; readonly detail?: string | null; readonly findings?: readonly Record<string, unknown>[] }) {
   return new Promise<{ readonly url: string; readonly hits: () => number; readonly close: () => Promise<void> }>(resolve => {
     let hits = 0;
     const server = createServer((request: IncomingMessage, response: ServerResponse) => {
@@ -518,6 +518,8 @@ function startMockGateServer(script: (attempt: number) => { readonly status: 'ap
           candidateDigest: parsed.candidateDigest,
           status: verdictInput.status,
           reason: verdictInput.reason,
+          ...(verdictInput.detail !== undefined ? { detail: verdictInput.detail } : {}),
+          ...(verdictInput.findings !== undefined ? { findings: verdictInput.findings } : {}),
           expiresAtMs: String(Date.now() + 600000),
         };
         const bytes = Buffer.from(JSON.stringify(verdict));
@@ -604,10 +606,17 @@ function startMockPublicationServer(externalUrl: string | null) {
   });
 }
 
-test('Cycle.implementationRepair includes bounded gate.v1 verdict detail and caps repair prompt at 16 KiB', async () => {
-  const expectedReason = 'lint_failed: src/app.ts:12 unexpected token';
+test('Cycle.implementationRepair carries gate.v1 verdict detail and structured findings into the repair prompt and caps it at 16 KiB', async () => {
+  const expectedReason = 'command exited with status 1: npm warn deprecated node-domexception@1.0.0 | ERR_ASSERTION expected: true';
+  const expectedDetail = "verify.sh: contained stage 'runtime-gates' failed with exit code 1: test at .test-build/x.test.js:1:1";
+  const expectedFinding = {
+    title: 'Test failed: built-in catalog resolves positive model cost metadata',
+    severity: 'high',
+    path: 'packages/agent-pi/test/multi-provider.test.ts',
+    evidence: 'assert.ok(openai?.cost) | actual: undefined, expected: true',
+  };
   const gate = await startMockGateServer(attempt =>
-    attempt === 1 ? { status: 'denied', reason: expectedReason } : { status: 'approved', reason: null },
+    attempt === 1 ? { status: 'denied', reason: expectedReason, detail: expectedDetail, findings: [expectedFinding] } : { status: 'approved', reason: null },
   );
   const f = await configurationFixture();
   try {
@@ -693,7 +702,11 @@ test('Cycle.implementationRepair includes bounded gate.v1 verdict detail and cap
     assert.equal(execution.value.result.spec.status, 'completed');
     assert.equal(commands.length, 2);
     assert.equal(commands[1]!.repair, 'implementation');
-    assert.ok(commands[1]!.text.includes(`"detail":"${expectedReason}"`));
+    assert.ok(commands[1]!.text.includes(`"detail":"${expectedDetail}"`));
+    assert.ok(commands[1]!.text.includes(`"title":"${expectedFinding.title}"`));
+    assert.ok(commands[1]!.text.includes(`"path":"${expectedFinding.path}"`));
+    assert.ok(commands[1]!.text.includes(`"evidence":"${expectedFinding.evidence}"`));
+    assert.ok(!commands[1]!.text.includes(expectedReason));
     assert.ok(Buffer.byteLength(commands[1]!.text, 'utf8') <= 16384);
   } finally {
     await gate.close();
@@ -703,7 +716,8 @@ test('Cycle.implementationRepair includes bounded gate.v1 verdict detail and cap
 
 test('Cycle.implementationRepair enforces the 16 KiB repair prompt byte ceiling when findings are large', async () => {
   const longReason = 'R'.repeat(256);
-  const gate = await startMockGateServer(() => ({ status: 'denied', reason: longReason }));
+  const eightFindings = Array.from({ length: 8 }, (_, idx) => ({ title: `Test failed: case ${String(idx)}`, severity: 'high', path: 'src/case.ts', evidence: 'E'.repeat(512) }));
+  const gate = await startMockGateServer(() => ({ status: 'denied', reason: longReason, detail: longReason, findings: eightFindings }));
   const f = await configurationFixture();
   try {
     f.environment.GATE_SECRET = GATE_SECRET;
@@ -806,7 +820,8 @@ test('Cycle.implementationRepair enforces the 16 KiB repair prompt byte ceiling 
       parsedFindings.map(item => item.checkId),
       ['approval', 'big-a', 'big-b'].slice(0, parsedFindings.length),
     );
-    assert.equal(parsedFindings.every(item => item.detail === undefined), true);
+    // The gate entry keeps its place; its detail and structured findings are stripped before any entry is dropped.
+    assert.equal(parsedFindings.every(item => item.detail === undefined && item.findings === undefined), true);
   } finally {
     await gate.close();
     await f.cleanup();
