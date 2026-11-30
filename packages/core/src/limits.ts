@@ -41,6 +41,22 @@ export const VERIFIER_ARTIFACT_LIMITS = Object.freeze({
   maxTotalBytes: OVERLAY_LIMITS.maxMaxBytes,
 });
 
+/** Bounds for Managed Controller `command.v1` checks under the `direct` backend. */
+export const LOCAL_CHECK_LIMITS = Object.freeze({
+  timeoutMsMin: 1_000,
+  timeoutMsMax: 3_600_000,
+  checkOutBytes: 65_536,
+});
+
+/** Bounds for `exec` role profiles. */
+export const EXEC_LIMITS = Object.freeze({
+  captureBytesMin: 1_024,
+  captureBytesDefault: 65_536,
+  captureBytesMax: 1_048_576,
+  commandEntriesMin: 1,
+  commandEntriesMax: 64,
+});
+
 export const LIMITS = Object.freeze({
   inputBytes: 1_048_576, depth: 64, string: 16_384, nodes: 65_536,
   properties: 128, collection: 1_024, identifier: 64, toolName: 128,

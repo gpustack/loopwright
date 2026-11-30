@@ -568,8 +568,11 @@ export function configDocument<const K extends string, T>(kind: K, spec: Schema<
     return shape(value, path);
   };
 }
-export const evidenceLevel = enumeration('static_inspection', 'synthetic_fixture', 'local_execution', 'external_service', 'hardware_execution');
+export const evidenceLevel = enumeration('static_inspection', 'synthetic_fixture', 'local_execution', 'external_service', 'hardware_execution', 'host_execution');
 export type EvidenceLevel = Infer<typeof evidenceLevel>;
+/** Capability strings a TrustedRegistry handler may declare. `host_execution` marks code that ran in the controller's own environment on a host the registry attests. */
+export const handlerCapability = enumeration('pi', 'compaction', 'inert_bytes', 'read_only', 'external_service', 'hardware_execution', 'host_execution');
+export type HandlerCapability = Infer<typeof handlerCapability>;
 export const checkStatus = enumeration('passed', 'failed', 'blocked', 'not_run');
 export type CheckStatus = Infer<typeof checkStatus>;
 const overlaySchema = record({

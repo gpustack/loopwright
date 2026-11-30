@@ -3,7 +3,7 @@ import { isIP } from 'node:net';
 import { digestArtifact } from '@loopwright/core';
 import { validateSelection } from '@loopwright/agent-pi/catalog';
 import { isExternalMcpToolName } from '@loopwright/agent-pi/mcp';
-import { CONTROLLER_API_VERSION, type TrustedRegistry, type RoleProfile, type Handler, type Implementation, type GateEndpoint, type PublicationEndpoint } from './types.js';
+import { CONTROLLER_API_VERSION, type TrustedRegistry, type RoleProfile, type Handler, type Implementation, type GateEndpoint, type PublicationEndpoint, type ExecProfileCommand } from './types.js';
 import { digestValue, id, integer, isRecord, list, record, same, text, type Scalar } from './schema.js';
 import { template } from './interpolation.js';
 import { refuse, type ControllerDiagnostic } from './errors.js';
@@ -13,7 +13,7 @@ import {
   isValidEvolveBlockId,
   isValidEvolveGuardPath,
 } from './verifier-protocol.js';
-const implementations = ['pi.agent.v1', 'pi.compact.v1', 'scope.v1', 'json-artifact.v1', 'json-keys-guard.v1', 'line-section-guard.v1', 'evolve-block-guard.v1', 'no-change.v1', 'gate.v1', 'benchmark-gate.v1'];
+const implementations = ['pi.agent.v1', 'pi.compact.v1', 'scope.v1', 'json-artifact.v1', 'json-keys-guard.v1', 'line-section-guard.v1', 'evolve-block-guard.v1', 'no-change.v1', 'gate.v1', 'benchmark-gate.v1', 'command.v1'];
 function unique(value: readonly { readonly id: string }[], path: string): void { if (new Set(value.map(item => item.id)).size !== value.length) refuse('CONFIG_SCHEMA', path); }
 function enumValue(value: unknown, values: readonly string[], path: string): void { if (typeof value !== 'string' || !values.includes(value)) refuse('CONFIG_SCHEMA', path); }
 export function labelValue(value: unknown, path: string): string {
@@ -41,6 +41,7 @@ export function validateHandler(raw: unknown, path: string): Handler {
     ? implementation === 'pi.compact.v1' ? ['pi', 'compaction'] : ['pi']
     : implementation === 'gate.v1' ? ['external_service', 'read_only']
     : implementation === 'benchmark-gate.v1' ? ['hardware_execution', 'read_only']
+    : implementation === 'command.v1' ? ['host_execution']
     : ['inert_bytes', 'read_only'];
   if (!same(capabilities, expected)) refuse('CAPABILITY_UNSUPPORTED', path + '/capabilities');
   if (implementation === 'pi.agent.v1') {
@@ -65,6 +66,24 @@ export function validateHandler(raw: unknown, path: string): Handler {
     }
     id(parameters.heldOutWorkloadId, path + '/parameters/heldOutWorkloadId');
     if (hasMaxPreemptions) integer(parameters.maxPreemptions, 0, 16, path + '/parameters/maxPreemptions');
+  } else if (implementation === 'command.v1') {
+    const parameters = record(value.parameters, ['checkId', 'script', 'args', 'env', 'toolchainPaths', 'timeoutMs'], path + '/parameters');
+    id(parameters.checkId, path + '/parameters/checkId');
+    if (!digestArtifact(text(parameters.script, path + '/parameters/script', 1024), new Uint8Array()).ok) refuse('CONFIG_SCHEMA', path + '/parameters/script');
+    list(parameters.args, path + '/parameters/args', 64).forEach((item, index) => text(item, `${path}/parameters/args/${index}`));
+    if (!isRecord(parameters.env)) refuse('CONFIG_SCHEMA', path + '/parameters/env');
+    const envEntries = Object.entries(parameters.env);
+    if (envEntries.length > 32) refuse('CONFIG_SCHEMA', path + '/parameters/env');
+    for (const [name, raw] of envEntries) {
+      if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(name) || name.startsWith('LOOPWRIGHT_') || typeof raw !== 'string' || raw.length > 16384) {
+        refuse('CONFIG_SCHEMA', `${path}/parameters/env/${name}`);
+      }
+    }
+    const toolchainPaths = list(parameters.toolchainPaths, path + '/parameters/toolchainPaths', 32);
+    toolchainPaths.forEach((item, index) => {
+      if (!digestArtifact(text(item, `${path}/parameters/toolchainPaths/${index}`, 1024), new Uint8Array()).ok) refuse('CONFIG_SCHEMA', `${path}/parameters/toolchainPaths/${index}`);
+    });
+    integer(parameters.timeoutMs, 1000, 3600000, path + '/parameters/timeoutMs');
   } else if (implementation === 'json-keys-guard.v1') {
     const parameters = record(value.parameters, ['checkId', 'path', 'allowedPointers'], path + '/parameters');
     id(parameters.checkId, path + '/parameters/checkId');
@@ -201,14 +220,76 @@ const DEFAULT_DELEGATED_CONTEXT: RoleProfile['context'] = Object.freeze({
   toolReserve: 16384,
   maxOutputTokens: 65536,
 });
+function execCommand(raw: unknown, path: string): ExecProfileCommand {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) refuse('CONFIG_SCHEMA', path);
+  const hasArgs = Object.hasOwn(raw, 'args'), hasEnv = Object.hasOwn(raw, 'env'), hasCredentialRefs = Object.hasOwn(raw, 'credentialRefs'), hasCaptureBytes = Object.hasOwn(raw, 'captureBytes');
+  const value = record(raw, ['command', 'timeoutMs', ...(hasArgs ? ['args' as const] : []), ...(hasEnv ? ['env' as const] : []), ...(hasCredentialRefs ? ['credentialRefs' as const] : []), ...(hasCaptureBytes ? ['captureBytes' as const] : [])], path);
+  const command = list(value.command, path + '/command', 64);
+  if (command.length < 1) refuse('CONFIG_SCHEMA', path + '/command');
+  const entries = command.map((item, index) => text(item, `${path}/command/${index}`, 4096));
+  const program = entries[0]!;
+  if (!isAbsolute(program) || /[\0\r\n]/.test(program) || program.endsWith('/')) refuse('CONFIG_SCHEMA', `${path}/command/0`);
+  const args = hasArgs ? list(value.args, path + '/args', 64).map((item, index) => text(item, `${path}/args/${index}`, 4096)) : undefined;
+  let env: Readonly<Record<string, string>> | undefined;
+  if (hasEnv) {
+    if (!isRecord(value.env)) refuse('CONFIG_SCHEMA', path + '/env');
+    const rawEnv = Object.entries(value.env);
+    if (rawEnv.length > 32) refuse('CONFIG_SCHEMA', path + '/env');
+    const checkedEnv: Record<string, string> = Object.create(null) as Record<string, string>;
+    for (const [name, rawValue] of rawEnv) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name.length > 64) refuse('CONFIG_SCHEMA', `${path}/env/${name}`);
+      checkedEnv[name] = text(rawValue, `${path}/env/${name}`);
+    }
+    env = checkedEnv;
+  }
+  const credentialRefs = hasCredentialRefs ? list(value.credentialRefs, path + '/credentialRefs', 16).map((item, index) => id(item, `${path}/credentialRefs/${index}`)) : undefined;
+  if (credentialRefs !== undefined && new Set(credentialRefs).size !== credentialRefs.length) refuse('CONFIG_SCHEMA', path + '/credentialRefs');
+  const timeoutMs = integer(value.timeoutMs, 1, Number.MAX_SAFE_INTEGER, path + '/timeoutMs');
+  const captureBytes = hasCaptureBytes ? integer(value.captureBytes, 1024, 1048576, path + '/captureBytes') : undefined;
+  return {
+    command: entries,
+    ...(args !== undefined ? { args } : {}),
+    ...(env !== undefined ? { env } : {}),
+    ...(credentialRefs !== undefined ? { credentialRefs } : {}),
+    timeoutMs,
+    ...(captureBytes !== undefined ? { captureBytes } : {}),
+  };
+}
 function role(raw: unknown, path: string): RoleProfile {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) refuse('CONFIG_SCHEMA', path);
-  const hasAdapter = Object.hasOwn(raw, 'adapter'), hasContext = Object.hasOwn(raw, 'context'), hasLimits = Object.hasOwn(raw, 'limits');
-  const keys = ['id', ...(hasAdapter ? ['adapter' as const] : []), 'selection', 'tools', ...(hasContext ? ['context' as const] : []), 'runtimeRef', 'providerCredentialRef', 'mcp', ...(hasLimits ? ['limits' as const] : [])];
+  const hasAdapter = Object.hasOwn(raw, 'adapter'), hasContext = Object.hasOwn(raw, 'context'), hasLimits = Object.hasOwn(raw, 'limits'), hasExec = Object.hasOwn(raw, 'exec');
+  const keys = ['id', ...(hasAdapter ? ['adapter' as const] : []), 'selection', 'tools', ...(hasContext ? ['context' as const] : []), 'runtimeRef', 'providerCredentialRef', 'mcp', ...(hasLimits ? ['limits' as const] : []), ...(hasExec ? ['exec' as const] : [])];
   const value = record(raw, keys, path);
   const adapterRaw = hasAdapter ? value.adapter : 'pi';
-  if (adapterRaw !== 'pi' && adapterRaw !== 'delegated') refuse('CONFIG_SCHEMA', path + '/adapter');
+  if (adapterRaw !== 'pi' && adapterRaw !== 'delegated' && adapterRaw !== 'exec') refuse('CONFIG_SCHEMA', path + '/adapter');
   const checkedLimits = hasLimits ? roleLimits(value.limits, path + '/limits') : undefined;
+  if (adapterRaw === 'exec') {
+    if (!hasExec) refuse('CONFIG_SCHEMA', path + '/exec');
+    id(value.id, path + '/id');
+    if (value.runtimeRef !== null) refuse('CONFIG_SCHEMA', path + '/runtimeRef');
+    if (value.providerCredentialRef !== null) refuse('CONFIG_SCHEMA', path + '/providerCredentialRef');
+    if (value.mcp !== null) refuse('CONFIG_SCHEMA', path + '/mcp');
+    const sel = record(value.selection, ['provider', 'model', 'thinking'], path + '/selection');
+    const provider = labelValue(sel.provider, path + '/selection/provider');
+    const model = labelValue(sel.model, path + '/selection/model');
+    const thinking = labelValue(sel.thinking, path + '/selection/thinking');
+    const tools = list(value.tools, path + '/tools', 8).map(item => text(item, path + '/tools', 128));
+    if (new Set(tools).size !== tools.length || tools.some(name => !['read', 'bash', 'write', 'edit', 'delete'].includes(name))) refuse('CAPABILITY_UNSUPPORTED', path + '/tools');
+    // Shape parity only: `context` is neither required nor read for exec roles.
+    const checkedContext = hasContext && value.context !== undefined ? context(value.context, path + '/context') : DEFAULT_DELEGATED_CONTEXT;
+    return {
+      id: value.id as string,
+      adapter: 'exec',
+      selection: { provider, model, thinking },
+      tools,
+      context: checkedContext,
+      runtimeRef: null,
+      providerCredentialRef: null,
+      mcp: null,
+      exec: execCommand(value.exec, path + '/exec'),
+      ...(checkedLimits !== undefined ? { limits: checkedLimits } : {}),
+    };
+  }
   if (adapterRaw === 'delegated') {
     id(value.id, path + '/id');
     if (value.runtimeRef !== null) id(value.runtimeRef, path + '/runtimeRef');
@@ -277,10 +358,15 @@ export function validateRegistry(raw: unknown): TrustedRegistry {
   const top = record(raw, ['apiVersion', 'kind', 'metadata', 'spec'], '/registry');
   if (top.apiVersion !== CONTROLLER_API_VERSION || top.kind !== 'TrustedRegistry') refuse('CONFIG_SCHEMA', '/registry');
   id(record(top.metadata, ['name'], '/registry/metadata').name, '/registry/metadata/name');
-  const spec = top.spec as Record<string, unknown>, hasGate = Object.hasOwn(spec, 'gateEndpoints'), hasPublication = Object.hasOwn(spec, 'publicationEndpoints');
+  const spec = top.spec as Record<string, unknown>, hasGate = Object.hasOwn(spec, 'gateEndpoints'), hasPublication = Object.hasOwn(spec, 'publicationEndpoints'), hasHost = Object.hasOwn(spec, 'host');
   const value = record(top.spec, ['version', 'resourceVersion', 'handlers', 'roleProfiles', 'resources', 'runtimeProfiles', 'credentialBindings', 'environmentBindings',
-    ...(hasGate ? ['gateEndpoints' as const] : []), ...(hasPublication ? ['publicationEndpoints' as const] : [])], '/registry/spec');
+    ...(hasHost ? ['host' as const] : []), ...(hasGate ? ['gateEndpoints' as const] : []), ...(hasPublication ? ['publicationEndpoints' as const] : [])], '/registry/spec');
   integer(value.version, 1, 1, '/registry/spec/version'); text(value.resourceVersion, '/registry/spec/resourceVersion', 128);
+  if (hasHost) {
+    const host = record(value.host, ['localChecks'], '/registry/spec/host');
+    const localChecks = record(host.localChecks, ['backend'], '/registry/spec/host/localChecks');
+    if (localChecks.backend !== 'direct') refuse('CONFIG_SCHEMA', '/registry/spec/host/localChecks/backend');
+  }
   const handlers = list(value.handlers).map((item, i) => validateHandler(item, '/registry/spec/handlers/' + i)); unique(handlers, '/registry/spec/handlers');
   const roles = list(value.roleProfiles).map((item, i) => role(item, '/registry/spec/roleProfiles/' + i)); unique(roles, '/registry/spec/roleProfiles');
   for (const item of list(value.runtimeProfiles)) {
@@ -296,14 +382,22 @@ export function validateRegistry(raw: unknown): TrustedRegistry {
     if (!digestArtifact(text(resource.path, '/registry/spec/resources', 1024), new Uint8Array()).ok) refuse('CONFIG_SCHEMA', '/registry/spec/resources');
   }
   unique(value.resources as readonly { id: string }[], '/registry/spec/resources');
-  for (const item of list(value.credentialBindings)) {
+  const bindings = list(value.credentialBindings).map(item => {
     const binding = record(item, ['id', 'consumer', 'destinationRef', 'environmentNames', 'template'], '/registry/spec/credentialBindings');
-    id(binding.id); id(binding.destinationRef); enumValue(binding.consumer, ['provider', 'mcp', 'gate', 'publisher'], '/registry/spec/credentialBindings');
+    id(binding.id); id(binding.destinationRef); enumValue(binding.consumer, ['provider', 'mcp', 'gate', 'publisher', 'exec'], '/registry/spec/credentialBindings');
     const names = list(binding.environmentNames).map(name => text(name)); if (new Set(names).size !== names.length || names.some(name => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))) refuse('CONFIG_SCHEMA', '/registry/spec/credentialBindings');
     const parts = template(text(binding.template), '/registry/spec/credentialBindings'), used = parts.flatMap(part => part.name === null ? [] : [part.name]);
     if (!used.length || used.some(name => !names.includes(name))) refuse('CONFIG_SCHEMA', '/registry/spec/credentialBindings');
-  }
-  unique(value.credentialBindings as readonly { id: string }[], '/registry/spec/credentialBindings');
+    return binding;
+  });
+  unique(bindings as unknown as readonly { id: string }[], '/registry/spec/credentialBindings');
+  roles.forEach((profile, index) => {
+    if (profile.adapter !== 'exec' || profile.exec?.credentialRefs === undefined) return;
+    for (const ref of profile.exec.credentialRefs) {
+      const binding = bindings.find(item => item.id === ref);
+      if (!binding || binding.consumer !== 'exec') refuse('CONFIG_REFERENCE', `/registry/spec/roleProfiles/${index}/exec/credentialRefs`);
+    }
+  });
   const environment = list(value.environmentBindings).map(item => {
     const binding = record(item, ['name', 'classification', 'paths'], '/registry/spec/environmentBindings');
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(text(binding.name))) refuse('CONFIG_SCHEMA', '/registry/spec/environmentBindings');
