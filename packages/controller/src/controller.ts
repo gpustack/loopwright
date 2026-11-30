@@ -266,8 +266,9 @@ function extractGateVerdictExcerpt(checked: VerifiedCheck, isBenchmark: boolean)
     const parsed = parsePrivateJson(Buffer.from(trusted.outputBytes), outCap);
     const verdict = isRecord(parsed) && isRecord(parsed.verdict) ? parsed.verdict : null;
     if (!verdict) return {};
-    const detail = typeof verdict.detail === 'string' && verdict.detail.length > 0 ? verdict.detail
-      : typeof verdict.reason === 'string' && verdict.reason.length > 0 ? verdict.reason : undefined;
+    let detail: string | undefined;
+    if (typeof verdict.detail === 'string' && verdict.detail.length > 0) detail = verdict.detail;
+    else if (typeof verdict.reason === 'string' && verdict.reason.length > 0) detail = verdict.reason;
     const findings: RepairFinding[] = [];
     for (const item of Array.isArray(verdict.findings) ? verdict.findings : []) {
       if (findings.length >= MAX_REPAIR_FINDINGS) break;
@@ -1821,7 +1822,7 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
     this.repairBound('implementation', true, Math.max(0, ...this.draft.failures.filter(item => failed.some(check => same(check.output, item.evidence))).map(item => item.count)));
     const candidateDigest = this.draft.candidate.digest;
     if (!(await this.evaluateAlignment('implementation_repair', target!, candidateDigest))) return null;
-    const findings: {
+    const checkFindings: {
       checkId: string;
       handler: typeof plan.verifierSlots[number]['handler']['implementation'];
       code: string | null;
@@ -1846,19 +1847,19 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
     });
     const maxPromptBytes = Math.min(16384, role.policy.limits.promptBytes);
     const prefix = 'Repair only writable candidate files for these findings; submit status "blocked" if caused by protected scripts or host environment. Return the complete structured submission. Findings:\n';
-    let prompt = prefix + canonical(findings);
+    let prompt = prefix + canonical(checkFindings);
     if (Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
       for (const field of ['detail', 'findings'] as const) {
-        for (let index = findings.length - 1; index >= 0 && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes; index--) {
-          if (findings[index]![field] !== undefined) {
-            delete findings[index]![field];
-            prompt = prefix + canonical(findings);
+        for (let index = checkFindings.length - 1; index >= 0 && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes; index--) {
+          if (checkFindings[index]![field] !== undefined) {
+            delete checkFindings[index]![field];
+            prompt = prefix + canonical(checkFindings);
           }
         }
       }
-      while (findings.length > 1 && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
-        findings.pop();
-        prompt = prefix + canonical(findings);
+      while (checkFindings.length > 1 && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
+        checkFindings.pop();
+        prompt = prefix + canonical(checkFindings);
       }
     }
     return { targetNodeId: target!, role, prompt };
