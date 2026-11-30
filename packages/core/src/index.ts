@@ -1,6 +1,6 @@
 export { API_VERSION } from './boundary.js';
 export {
-  LIMITS, OVERLAY_LIMITS, HANDOFF_LIMITS, VERIFIER_ARTIFACT_LIMITS,
+  LIMITS, OVERLAY_LIMITS, HANDOFF_LIMITS, VERIFIER_ARTIFACT_LIMITS, EXEC_LIMITS, LOCAL_CHECK_LIMITS,
   type OverlayLimits, type OverlayLimitsInput, type OverlayLimitOptions,
 } from './limits.js';
 export {
@@ -12,7 +12,7 @@ export {
   isVerifierNamespacePath, parseVerifierArtifactPath, type VerifierArtifactPath,
 } from './scope.js';
 export {
-  isWritablePath, resolveOverlayLimits, matchesDriverConstraint,
+  isWritablePath, resolveOverlayLimits, matchesDriverConstraint, handlerCapability,
   type TaskContract, type ReworkPolicy, type Digest, type ArtifactRef, type EvidenceLevel, type CheckStatus,
   type MetricValue, type MetricsMap, type FindingSeverity, type StructuredFinding,
   type StepHandoffSource, type StepHandoffSelect, type StepHandoffSelector,
