@@ -314,9 +314,13 @@ controller's own environment on a host whose isolation the registry attests.
   ([evaluator.ts](../packages/hardware-runner/src/evaluator.ts)); a restricted Pod with
   RuntimeDefault seccomp usually cannot create them, so the first task is a feasibility probe
   in the target Pod profile, and the feature stays behind it.
-- `hardwareProvenance` gains `isolation: 'docker' | 'host_attested'`. Receipts carry it;
-  `evolve export` refuses `host_attested` receipts unless `--allow-host-attested` is passed, so
-  a host declaration never passes for enforced isolation.
+- `hardwareProvenance` gains an optional `isolation: 'docker' | 'host_attested'`. Every receipt
+  the worker signs carries it. An absent `isolation` marks a receipt that predates the field; only
+  the docker backend could produce such a receipt, because `native_os` refuses `probeMode: physical`
+  today. The type and schema live in [evidence.ts](../packages/core/src/evidence.ts) and the parser
+  in [schema.ts](../packages/evolution/src/schema.ts); T9 owns both. `evolve export` refuses
+  `host_attested` receipts unless `--allow-host-attested` is passed, so a host declaration never
+  passes for enforced isolation.
 - `loopwright runner inline --config worker.yaml` serves the relay and one worker in one process
   on loopback, for a controller whose `gateEndpoints` entry points at it. The two-stage
   isolation (Stage A without held-out workloads, Stage B read-only with them) is unchanged.
@@ -419,6 +423,7 @@ packages/core/src/contracts.ts            # evidence level and capability host_e
 packages/core/src/limits.ts               # captureBytes, exec command entries, localChecks timeout, CHECK_OUT bytes
 packages/core/src/local-check-contract.ts # Managed Controller command.v1 contract: env names, CHECK_OUT parser, env name rule
 packages/core/src/usage.ts                # provenance reported | unknown for exec request records
+packages/core/src/evidence.ts             # phase 2: optional isolation on hardwareProvenance
 packages/controller/src/types.ts          # RoleAdapterKind gains exec; exec profile and exec PlannedRole types
 packages/controller/src/registry.ts       # command.v1 handler, host.localChecks, exec profile, consumer: exec
 packages/controller/src/config.ts         # host.localChecks consistency, timeout fit
@@ -440,6 +445,7 @@ packages/cli/src/arguments.ts           # phase 2: new flags
 packages/evolution/src/snapshot.ts      # phase 2: campaign-snapshot.v1 writer, verifier, reader
 packages/evolution/src/store.ts         # phase 2: snapshot_provenance table
 packages/evolution/src/bundle.ts        # phase 2: refuses host_attested receipts without the flag
+packages/evolution/src/schema.ts       # phase 2: optional isolation in the provenance parser
 packages/hardware-runner/src/config.ts  # phase 2: deviceOwnership
 packages/hardware-runner/src/worker.ts  # phase 2: native_os with physical under deviceOwnership
 packages/hardware-runner/src/evaluator.ts
@@ -562,9 +568,9 @@ and T11 have disjoint `Owns:` and start together; T5 follows T2.
       Verify: `npm run lint:docs && npm run site && node packages/cli/dist/main.js closure --verify-failures`
 - [ ] **T9 · Campaign snapshot module (phase 2)**
       Blocked by: None
-      Owns: `packages/evolution/src/snapshot.ts`, `packages/evolution/src/index.ts`, `packages/evolution/src/store.ts`, `packages/evolution/src/bundle.ts`, `packages/evolution/test/snapshot.test.ts`
+      Owns: `packages/evolution/src/snapshot.ts`, `packages/evolution/src/index.ts`, `packages/evolution/src/store.ts`, `packages/evolution/src/bundle.ts`, `packages/evolution/src/schema.ts`, `packages/core/src/evidence.ts`, `packages/evolution/test/snapshot.test.ts`
       Gate: review
-      Acceptance: `writeCampaignSnapshot(store, outDir, { parentDigest })` writes the F4 members, includes every individual with its status and `receipt: null` when no approved receipt exists, verifies receipts fail-closed, and refuses `synthetic_fixture` without the flag; `verifyCampaignSnapshot(bundleDir, { receiptSecret })` validates offline; `importCampaignSnapshot(bundleDir, stateDir, { receiptSecret })` refuses a non-empty state directory, creates a fresh `campaign_meta` and a `snapshot_provenance` row, copies the search tables verbatim, and never copies clock or fence columns. `exportEvolutionBundle` refuses `host_attested` receipts without the flag.
+      Acceptance: `writeCampaignSnapshot(store, outDir, { parentDigest })` writes the F4 members, includes every individual with its status and `receipt: null` when no approved receipt exists, verifies receipts fail-closed, and refuses `synthetic_fixture` without the flag; `verifyCampaignSnapshot(bundleDir, { receiptSecret })` validates offline; `importCampaignSnapshot(bundleDir, stateDir, { receiptSecret })` refuses a non-empty state directory, creates a fresh `campaign_meta` and a `snapshot_provenance` row, copies the search tables verbatim, and never copies clock or fence columns. `HardwareProvenance` gains the optional `isolation` field in core and in the evolution parser; `exportEvolutionBundle` refuses `host_attested` receipts without the flag and accepts them with it. Land that field edit first: T11 produces it.
       Verify: `node scripts/run-tests.mjs --pkg evolution --concurrency 1`
 - [ ] **T10 · Snapshot CLI and documentation (phase 2)**
       Blocked by: T8, T9
@@ -575,7 +581,7 @@ and T11 have disjoint `Owns:` and start together; T5 follows T2.
       Blocked by: None
       Owns: `packages/hardware-runner/src/config.ts`, `packages/hardware-runner/src/worker.ts`, `packages/hardware-runner/src/evaluator.ts`, `packages/hardware-runner/src/provenance.ts`, `packages/hardware-runner/src/relay-server.ts`, `packages/hardware-runner/src/index.ts`, `packages/hardware-runner/test/**`, `packages/cli/src/main.ts`, `packages/cli/src/arguments.ts`, `packages/cli/test/runner-inline.test.ts`
       Gate: review
-      Acceptance: first, a recorded probe decides whether `native_os` can create its namespaces under the target Pod profile (RuntimeDefault seccomp, all capabilities dropped); if it cannot, the task reports that and stops before any feature code. Then `deviceOwnership: host` permits `sandboxBackend: native_os` with `probeMode: physical`, `hardwareProvenance.isolation` records `docker` or `host_attested`, and `loopwright runner inline --config worker.yaml` serves relay and worker in one process on loopback; a loopback end-to-end test runs `benchmark-gate.v1` through the inline runner on `synthetic_fixture`; the physical evidence row stays `blocked_external`.
+      Acceptance: first, a recorded probe decides whether `native_os` can create its namespaces under the target Pod profile (RuntimeDefault seccomp, all capabilities dropped); if it cannot, the task reports that and stops before any feature code. Then `deviceOwnership: host` permits `sandboxBackend: native_os` with `probeMode: physical`, `hardwareProvenance.isolation` (the optional T9 field) records `docker` or `host_attested`, and `loopwright runner inline --config worker.yaml` serves relay and worker in one process on loopback; a loopback end-to-end test runs `benchmark-gate.v1` through the inline runner on `synthetic_fixture`; the physical evidence row stays `blocked_external`.
       Verify: `node scripts/run-tests.mjs --pkg hardware-runner && node scripts/run-tests.mjs --pkg cli`
 - [ ] **T12 · In-process gate documentation (phase 2)**
       Blocked by: T8, T10, T11
