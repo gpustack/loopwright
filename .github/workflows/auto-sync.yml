@@ -162,7 +162,9 @@ jobs:
 
       - name: Run Loopwright
         id: loopwright
-        uses: gpustack/loopwright@9fc93a1f0b48844f24d76dafb16575fd562947aa # v0.0.1
+        # The Action tracks the protected default branch so this repository dogfoods its own harness.
+        # Third-party Actions in this workflow stay pinned to commit SHAs.
+        uses: gpustack/loopwright@main
         with:
           taskpack-path: .auto-sync/taskpack.yaml
           mode: auto

@@ -244,22 +244,50 @@ export async function createCycle(input: RunCycleInput, ports: ControllerPorts):
     return { loaded: input.configuration, plan, lock, directory, source, store, authority, owner, artifacts, progress, descriptor, signal: input.signal ?? new AbortController().signal, onEvent: input.onEvent, ports: effectivePorts };
   } catch (error) { if (store) stateValue(store.close()); if (owner) await owner.release(); throw error; }
 }
-function extractGateVerdictDetail(checked: VerifiedCheck, isBenchmark: boolean): string | undefined {
+interface RepairFinding {
+  readonly title: string;
+  readonly severity: string;
+  readonly path?: string | null;
+  readonly line?: number | null;
+  readonly evidence?: string;
+}
+interface GateVerdictExcerpt { readonly detail?: string; readonly findings?: readonly RepairFinding[] }
+const MAX_REPAIR_FINDINGS = 8;
+const MAX_REPAIR_FINDING_EVIDENCE_CODEPOINTS = 512;
+const MAX_REPAIR_DETAIL_CODEPOINTS = 256;
+
+/** Bounded view of an authenticated gate verdict for the implementation-repair prompt.
+ * The structured check-out (`detail`, `findings`) wins over `reason`: the local command gate
+ * reduces `reason` to stdio tails that name no test, file, or assertion. */
+function extractGateVerdictExcerpt(checked: VerifiedCheck, isBenchmark: boolean): GateVerdictExcerpt {
   const trusted = isBenchmark ? authenticatedBenchmarkGate(checked) : authenticatedGate(checked);
   const outCap = isBenchmark ? BENCHMARK_OUTPUT_BYTES : GATE_OUTPUT_BYTES;
   try {
     const parsed = parsePrivateJson(Buffer.from(trusted.outputBytes), outCap);
     const verdict = isRecord(parsed) && isRecord(parsed.verdict) ? parsed.verdict : null;
-    if (!verdict) return undefined;
-    let rawDetail: string | undefined;
-    if (isBenchmark && typeof verdict.detail === 'string' && verdict.detail.length > 0) {
-      rawDetail = verdict.detail;
-    } else if (typeof verdict.reason === 'string' && verdict.reason.length > 0) {
-      rawDetail = verdict.reason;
+    if (!verdict) return {};
+    let detail: string | undefined;
+    if (typeof verdict.detail === 'string' && verdict.detail.length > 0) detail = verdict.detail;
+    else if (typeof verdict.reason === 'string' && verdict.reason.length > 0) detail = verdict.reason;
+    const findings: RepairFinding[] = [];
+    for (const item of Array.isArray(verdict.findings) ? verdict.findings : []) {
+      if (findings.length >= MAX_REPAIR_FINDINGS) break;
+      if (!isRecord(item) || typeof item.title !== 'string' || typeof item.severity !== 'string') continue;
+      const evidence = typeof item.evidence === 'string' ? Array.from(item.evidence).slice(0, MAX_REPAIR_FINDING_EVIDENCE_CODEPOINTS).join('') : undefined;
+      findings.push({
+        title: item.title,
+        severity: item.severity,
+        ...(typeof item.path === 'string' || item.path === null ? { path: item.path } : {}),
+        ...(typeof item.line === 'number' || item.line === null ? { line: item.line } : {}),
+        ...(evidence !== undefined ? { evidence } : {}),
+      });
     }
-    return rawDetail !== undefined ? Array.from(rawDetail).slice(0, 256).join('') : undefined;
+    return {
+      ...(detail !== undefined ? { detail: Array.from(detail).slice(0, MAX_REPAIR_DETAIL_CODEPOINTS).join('') } : {}),
+      ...(findings.length > 0 ? { findings } : {}),
+    };
   } catch {
-    return undefined;
+    return {};
   }
 }
 
@@ -635,7 +663,7 @@ export class Cycle {
         : undefined;
     if (reworkCheckNode?.onRework) {
       const detail = (gateSlot || benchmarkSlot)
-        ? extractGateVerdictDetail(checked, benchmarkSlot)
+        ? extractGateVerdictExcerpt(checked, benchmarkSlot).detail
         : undefined;
       const reasonText = checked.reason ?? 'check_failed';
       const summary = detail
@@ -1794,40 +1822,44 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
     this.repairBound('implementation', true, Math.max(0, ...this.draft.failures.filter(item => failed.some(check => same(check.output, item.evidence))).map(item => item.count)));
     const candidateDigest = this.draft.candidate.digest;
     if (!(await this.evaluateAlignment('implementation_repair', target!, candidateDigest))) return null;
-    const findings: {
+    const checkFindings: {
       checkId: string;
       handler: typeof plan.verifierSlots[number]['handler']['implementation'];
       code: string | null;
       detail?: string;
+      findings?: readonly RepairFinding[];
       parameters: typeof plan.verifierSlots[number]['handler']['parameters'];
       candidate: typeof candidateDigest;
     }[] = failed.map(check => {
       const slot = plan.verifierSlots.find(slot => slot.id === check.slotId)!;
-      const detail = (slot.handler.implementation === 'gate.v1' || slot.handler.implementation === 'benchmark-gate.v1')
-        ? extractGateVerdictDetail(check, slot.handler.implementation === 'benchmark-gate.v1')
-        : undefined;
+      const excerpt = (slot.handler.implementation === 'gate.v1' || slot.handler.implementation === 'benchmark-gate.v1')
+        ? extractGateVerdictExcerpt(check, slot.handler.implementation === 'benchmark-gate.v1')
+        : {};
       return {
         checkId: check.checkId,
         handler: slot.handler.implementation,
         code: check.reason,
-        ...(detail !== undefined ? { detail } : {}),
+        ...(excerpt.detail !== undefined ? { detail: excerpt.detail } : {}),
+        ...(excerpt.findings !== undefined ? { findings: excerpt.findings } : {}),
         parameters: slot.handler.parameters,
         candidate: candidateDigest,
       };
     });
     const maxPromptBytes = Math.min(16384, role.policy.limits.promptBytes);
     const prefix = 'Repair only writable candidate files for these findings; submit status "blocked" if caused by protected scripts or host environment. Return the complete structured submission. Findings:\n';
-    let prompt = prefix + canonical(findings);
+    let prompt = prefix + canonical(checkFindings);
     if (Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
-      for (let index = findings.length - 1; index >= 0 && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes; index--) {
-        if (findings[index]!.detail !== undefined) {
-          delete findings[index]!.detail;
-          prompt = prefix + canonical(findings);
+      for (const field of ['detail', 'findings'] as const) {
+        for (let index = checkFindings.length - 1; index >= 0 && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes; index--) {
+          if (checkFindings[index]![field] !== undefined) {
+            delete checkFindings[index]![field];
+            prompt = prefix + canonical(checkFindings);
+          }
         }
       }
-      while (findings.length > 1 && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
-        findings.pop();
-        prompt = prefix + canonical(findings);
+      while (checkFindings.length > 1 && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
+        checkFindings.pop();
+        prompt = prefix + canonical(checkFindings);
       }
     }
     return { targetNodeId: target!, role, prompt };

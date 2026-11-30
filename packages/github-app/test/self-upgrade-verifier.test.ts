@@ -754,7 +754,30 @@ with tarfile.open(sys.argv[1], "w:gz") as tf:
     assert.equal(workflowRaw.includes('allow-workflow-writes'), false);
     assert.equal(workflowRaw.includes('bootstrap-loopwright'), false);
     assert.equal(workflowRaw.includes('92d90440b9e48cac42dd7ef058da1e8c48ec858c'), false);
-    assert.match(workflowRaw, /uses: gpustack\/loopwright@[0-9a-f]{40} # v\d+\.\d+\.\d+/);
+    // Action refs: third-party Actions at 40-character SHAs; gpustack/loopwright at main or a SHA. Never `./`, a tag, or another branch.
+    const ACTION_REF_LINE_START = /^\s*(?:-\s*)?uses:/;
+    const ACTION_REF_LINE = /^\s*(?:-\s*)?uses:\s*([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)@(\S+)(?:\s+#.*)?\s*$/;
+    const actionRefLines = (raw: string): string[] => raw.split('\n').filter(line => ACTION_REF_LINE_START.test(line));
+    const actionRefAllowed = (line: string): boolean => {
+      const match = ACTION_REF_LINE.exec(line);
+      if (!match) return false;
+      const action = match[1]!, ref = match[2]!;
+      return ref === 'main' ? action === 'gpustack/loopwright' : /^[0-9a-f]{40}$/.test(ref);
+    };
+    const usesLines = actionRefLines(workflowRaw);
+    assert.ok(usesLines.length >= 2);
+    for (const line of usesLines) assert.ok(actionRefAllowed(line), `Action ref must be a commit SHA, or main for gpustack/loopwright: ${line.trim()}`);
+    // The scan must see one-line steps too, or a tag or branch could slip past the gate.
+    assert.deepEqual(
+      actionRefLines('steps:\n  - uses: actions/checkout@v4\n  - name: Build\n    uses: x/y@z\n    run: |\n      echo hi\n'),
+      ['  - uses: actions/checkout@v4', '    uses: x/y@z'],
+    );
+    for (const allowed of ['uses: gpustack/loopwright@main', 'uses: gpustack/loopwright@main ', 'uses: gpustack/loopwright@9fc93a1f0b48844f24d76dafb16575fd562947aa # v0.0.1', 'uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2', '- uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683']) {
+      assert.equal(actionRefAllowed(`        ${allowed}`), true, allowed);
+    }
+    for (const refused of ['uses: ./', 'uses: ./.github/actions/local', 'uses: gpustack/loopwright@v0.0.1', 'uses: gpustack/loopwright@release', 'uses: gpustack/loopwright@main-feature', 'uses: gpustack/loopwright@main extra', 'uses: actions/checkout@v4', 'uses: actions/checkout@main', 'uses: actions/checkout@11bd719', '- uses: actions/checkout@v4', '- uses: actions/checkout@main']) {
+      assert.equal(actionRefAllowed(`        ${refused}`), false, refused);
+    }
     assert.equal(workflowRaw.includes('name: Run preflight'), false);
     assert.equal(workflowRaw.includes('name: Resolve mode'), false);
     assert.equal(workflowRaw.includes('name: Verify no-change'), false);

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   hasPositiveModelCost, resolveBuiltInPiCatalogModel, resolveCatalogModel, resolveProviderAuthHeaderName,
@@ -6,6 +7,19 @@ import {
 } from '../src/catalog-api.js';
 import { evaluateRawResponse } from '../src/response.js';
 import { inspectRawResponse } from '../src/usage.js';
+
+// Model entries that the built-in Pi catalog declares for one API. Derived from the shipped
+// data file so an upstream prune of a legacy model cannot break the probes below.
+function builtInCatalogEntries(provider: string, api: string): { readonly id: string; readonly cost: unknown }[] {
+  const data = JSON.parse(readFileSync(new URL(`./providers/data/${provider}.json`, import.meta.resolve('@earendil-works/pi-ai')), 'utf8')) as Record<string, Record<string, { cost?: unknown }>>;
+  return Object.entries(data[api] ?? {}).filter(([key]) => key.startsWith('chat:')).map(([key, entry]) => ({ id: key.slice('chat:'.length), cost: entry.cost }));
+}
+
+// The catalog's own shape for a cost record, before the resolver validates and freezes it.
+function declaresCost(cost: unknown): boolean {
+  if (cost === null || typeof cost !== 'object') return false;
+  return 'input' in cost && typeof cost.input === 'number' && 'output' in cost && typeof cost.output === 'number';
+}
 
 test('built-in token Pi providers (zai/glm-5.3, zai-coding-cn/glm-5.3, anthropic, openai) resolve destinations and auth headers', () => {
   const zai = validateSelection({
@@ -135,19 +149,19 @@ test('openai-completions and openai-responses SSE streams evaluate stop reasons,
 });
 
 test('built-in catalog resolves positive model cost metadata while keeping legacy github-copilot cost omitted', () => {
-  const anthropic = resolveBuiltInPiCatalogModel('anthropic', 'claude-haiku-4-5', 'anthropic-messages');
-  assert.ok(anthropic?.cost);
-  assert.equal(hasPositiveModelCost(anthropic.cost), true);
-  assert.ok(anthropic.cost.input > 0 && anthropic.cost.output > 0);
-
-  const openai = resolveBuiltInPiCatalogModel('openai', 'gpt-4', 'openai-responses');
-  assert.ok(openai?.cost);
-  assert.equal(hasPositiveModelCost(openai.cost), true);
-  assert.ok(openai.cost.input > 0 && openai.cost.output > 0);
-
-  const zai = resolveBuiltInPiCatalogModel('zai', 'glm-5.3', 'openai-completions');
-  assert.ok(zai?.cost);
-  assert.equal(hasPositiveModelCost(zai.cost), true);
+  for (const [provider, api] of [
+    ['anthropic', 'anthropic-messages'],
+    ['openai', 'openai-responses'],
+    ['zai', 'openai-completions'],
+  ] as const) {
+    const entries = builtInCatalogEntries(provider, api);
+    assert.ok(entries.length > 0, `${provider}: built-in catalog declares no ${api} models`);
+    const declared = entries.filter((entry) => declaresCost(entry.cost));
+    assert.ok(declared.length > 0, `${provider}: built-in catalog declares no ${api} model cost`);
+    const resolved = declared.map((entry) => resolveBuiltInPiCatalogModel(provider, entry.id, api));
+    assert.ok(resolved.every((record) => record?.cost !== undefined), `${provider}: an ${api} model that declares cost must resolve with it`);
+    assert.ok(resolved.some((record) => record !== null && hasPositiveModelCost(record.cost)), `${provider}: no ${api} model resolves with positive cost`);
+  }
 
   assert.equal(hasPositiveModelCost(undefined), false);
   assert.equal(hasPositiveModelCost({ input: 0, output: 0 }), false);

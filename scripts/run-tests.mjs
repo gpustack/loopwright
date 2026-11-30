@@ -45,7 +45,7 @@ const PRIORITY_WEIGHTS = new Map([
   ['tree-overlay.test.js', 46],
   ['step-engine.test.js', 46],
   ['self-upgrade-verifier.test.js', 45],
-  ['report-and-t3.test.js', 45],
+  ['report-repair-and-source-freeze.test.js', 45],
   ['step-cli-fencing.test.js', 45],
   ['turnkey-action.test.js', 44],
   ['step-cli.test.js', 44],
