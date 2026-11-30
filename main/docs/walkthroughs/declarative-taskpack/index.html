@@ -574,7 +574,7 @@
 <h3 id="bootstrap-provenance">Bootstrap provenance</h3>
 <ul>
 <li><strong>Trusted checkout</strong>: Check out <code>refs/heads/main</code> with <code>persist-credentials: false</code>, gate <code>issue_comment</code> to authorized collaborators, and fetch <code>+refs/pull/&lt;number&gt;/head</code> without checking out untrusted PR heads.</li>
-<li><strong>Commit SHA pinning</strong>: Pin third-party Actions and <code>gpustack/loopwright</code> to 40-character commit SHAs instead of <code>uses: ./</code> during self-upgrades so candidate branches cannot replace control-plane code.</li>
+<li><strong>Commit SHA pinning</strong>: Pin third-party Actions to 40-character commit SHAs instead of <code>uses: ./</code> during self-upgrades so candidate branches cannot replace control-plane code. Pin <code>gpustack/loopwright</code> the same way during self-upgrades in other repositories. Exception: the Auto Sync workflow of the Loopwright repository itself uses <code>gpustack/loopwright@main</code>, so the harness dogfoods its default branch.</li>
 </ul>
 <h2 id="step-4-review-outcomes">Step 4: Review outcomes</h2>
 <ol>

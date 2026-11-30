@@ -179,7 +179,7 @@ jobs:
 ### Bootstrap provenance
 
 - **Trusted checkout**: Check out `refs/heads/main` with `persist-credentials: false`, gate `issue_comment` to authorized collaborators, and fetch `+refs/pull/<number>/head` without checking out untrusted PR heads.
-- **Commit SHA pinning**: Pin third-party Actions and `gpustack/loopwright` to 40-character commit SHAs instead of `uses: ./` during self-upgrades so candidate branches cannot replace control-plane code.
+- **Commit SHA pinning**: Pin third-party Actions to 40-character commit SHAs instead of `uses: ./` during self-upgrades so candidate branches cannot replace control-plane code. Pin `gpustack/loopwright` the same way during self-upgrades in other repositories. Exception: the Auto Sync workflow of the Loopwright repository itself uses `gpustack/loopwright@main`, so the harness dogfoods its default branch.
 
 ## Step 4: Review outcomes
 
