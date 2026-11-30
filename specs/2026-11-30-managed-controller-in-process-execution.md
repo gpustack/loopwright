@@ -527,7 +527,7 @@ export interface LocalCheckOutcome {
 Phase 1 is T1 to T8 and ships what the first consumer needs. Phase 2 is T9 to T12. T1, T2, T9,
 and T11 have disjoint `Owns:` and start together; T5 follows T2.
 
-- [ ] **T1 · Prefactor: shared candidate workspace helpers**
+- [x] **T1 · Prefactor: shared candidate workspace helpers**
       Blocked by: None
       Owns: `packages/controller/src/candidate-workspace.ts`, `packages/controller/src/step.ts`, `packages/controller/test/step-engine.test.ts`
       Gate: review
