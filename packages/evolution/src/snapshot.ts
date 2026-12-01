@@ -979,7 +979,6 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
           );
         }
         const parsed = await verifyIndividualReceiptBytes(rawBytes, ind, {
-          expectedLockHash: campaign.lockHash,
           expectedTargetCellId: campaign.manifest.spec.targetCellId,
           allowSyntheticProbe: resolved.allowSyntheticProbe,
           allowHostAttested: resolved.allowHostAttested,
@@ -1422,7 +1421,6 @@ async function loadAndVerifySnapshot(options: VerifyCampaignSnapshotOptions): Pr
       );
     }
     const parsed = await verifyIndividualReceiptBytes(bytes, ind, {
-      expectedLockHash: campaign.lockHash,
       expectedTargetCellId: campaign.manifest.spec.targetCellId,
       allowSyntheticProbe: resolved.allowSyntheticProbe,
       allowHostAttested: resolved.allowHostAttested,

@@ -67,6 +67,7 @@ const PUBLIC_PAGES: readonly PageSpec[] = [
   { relPath: 'configuration/sandbox-backends.md', title: 'Sandbox Backends' },
   { relPath: 'configuration/decision-routing.md', title: 'Decision Routing' },
   { relPath: 'configuration/evolution-campaign.md', title: 'Evolution Campaign' },
+  { relPath: 'configuration/campaign-snapshots.md', title: 'Campaign Snapshots' },
 ];
 
 const REFERENCE_PAGES: readonly PageSpec[] = [
@@ -331,6 +332,7 @@ function buildMinimalRepoFixture(): string {
       '      - /docs/configuration/sandbox-backends/',
       '      - /docs/configuration/decision-routing/',
       '      - /docs/configuration/evolution-campaign/',
+      '      - /docs/configuration/campaign-snapshots/',
       'labels:',
       '  /docs/getting-started/architecture/: Architecture',
       '  /docs/getting-started/installation/: Installation',
@@ -348,6 +350,7 @@ function buildMinimalRepoFixture(): string {
       '  /docs/configuration/sandbox-backends/: Sandbox Backends',
       '  /docs/configuration/decision-routing/: Decision Routing',
       '  /docs/configuration/evolution-campaign/: Evolution Campaign',
+      '  /docs/configuration/campaign-snapshots/: Campaign Snapshots',
       '',
     ].join('\n')
   );

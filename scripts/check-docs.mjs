@@ -97,7 +97,8 @@ export const PUBLIC_SITE_DOC_REL_PATHS = new Set([
   "docs/configuration/controller-and-registry.md",
   "docs/configuration/sandbox-backends.md",
   "docs/configuration/decision-routing.md",
-  "docs/configuration/evolution-campaign.md"
+  "docs/configuration/evolution-campaign.md",
+  "docs/configuration/campaign-snapshots.md"
 ]);
 export const REPO_ONLY_DOC_REL_PATHS = new Set([
   "docs/development.md",

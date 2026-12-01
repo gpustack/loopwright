@@ -23,6 +23,7 @@ groups:
       - /docs/configuration/sandbox-backends/
       - /docs/configuration/decision-routing/
       - /docs/configuration/evolution-campaign/
+      - /docs/configuration/campaign-snapshots/
 
 labels:
   /docs/getting-started/architecture/: Architecture
@@ -41,3 +42,4 @@ labels:
   /docs/configuration/sandbox-backends/: Sandbox Backends
   /docs/configuration/decision-routing/: Decision Routing
   /docs/configuration/evolution-campaign/: Evolution Campaign
+  /docs/configuration/campaign-snapshots/: Campaign Snapshots

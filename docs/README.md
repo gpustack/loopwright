@@ -5,7 +5,7 @@
 - [Installation](getting-started/installation.md) and [Architecture](getting-started/architecture.md)
 - [Declarative Taskpack](walkthroughs/declarative-taskpack.md), [Taskpack](configuration/taskpack.md), and [GitHub Action](operations/github-action.md)
 - [Managed Controller](walkthroughs/managed-controller.md), [Managed Controller in Isolated Host](walkthroughs/managed-controller-in-isolated-host.md), [Task Contract](configuration/task-contract.md), and [Controller and Registry](configuration/controller-and-registry.md)
-- [Evolutionary Campaign](walkthroughs/evolutionary-campaign.md) and [Evolution Campaign](configuration/evolution-campaign.md)
+- [Evolutionary Campaign](walkthroughs/evolutionary-campaign.md), [Evolution Campaign](configuration/evolution-campaign.md), and [Campaign Snapshots](configuration/campaign-snapshots.md)
 - [GitHub App](operations/github-app.md), [CLI](operations/cli.md), and [Coding Agents](operations/coding-agents.md)
 - [Sandbox Backends](configuration/sandbox-backends.md) and [Decision Routing](configuration/decision-routing.md)
 - [Reference Hub](references/README.md) and [Bootstrap Interview Reference](references/bootstrap-interview.md) for machine-readable lookup and agent onboarding
@@ -51,7 +51,7 @@
 - ID: controller
 - Use for: compile trusted configuration and coordinate bounded runs
 - Aliases: controller
-- Guides: [getting-started/installation.md](getting-started/installation.md), [walkthroughs/managed-controller.md](walkthroughs/managed-controller.md), [walkthroughs/managed-controller-in-isolated-host.md](walkthroughs/managed-controller-in-isolated-host.md), [walkthroughs/evolutionary-campaign.md](walkthroughs/evolutionary-campaign.md), [configuration/controller-and-registry.md](configuration/controller-and-registry.md), [configuration/evolution-campaign.md](configuration/evolution-campaign.md), [operations/cli.md](operations/cli.md), [operations/coding-agents.md](operations/coding-agents.md), [contribute/closure-matrix.md](contribute/closure-matrix.md)
+- Guides: [getting-started/installation.md](getting-started/installation.md), [walkthroughs/managed-controller.md](walkthroughs/managed-controller.md), [walkthroughs/managed-controller-in-isolated-host.md](walkthroughs/managed-controller-in-isolated-host.md), [walkthroughs/evolutionary-campaign.md](walkthroughs/evolutionary-campaign.md), [configuration/controller-and-registry.md](configuration/controller-and-registry.md), [configuration/evolution-campaign.md](configuration/evolution-campaign.md), [configuration/campaign-snapshots.md](configuration/campaign-snapshots.md), [operations/cli.md](operations/cli.md), [operations/coding-agents.md](operations/coding-agents.md), [contribute/closure-matrix.md](contribute/closure-matrix.md)
 - Specs: [Specification](../specs/2026-11-06-bounded-controller-and-trusted-config.md), [Delegated Stepping](../specs/2026-11-14-delegated-role-stepping-and-multi-model-routing.md), [Multi-Domain Suites, Handoffs, and RunEval](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md), [Hardware Execution and Remote Runner](../specs/2026-11-21-hardware-execution-benchmark-gate-and-remote-runner.md), [Evolutionary Campaigns, Pareto Archive, and Bundle Export](../specs/2026-11-23-evolutionary-campaigns-pareto-archive-and-bundle-export.md), [Managed Controller In-Process Execution](../specs/2026-11-30-managed-controller-in-process-execution.md)
 - Code: [controller](../packages/controller/), [hardware-runner](../packages/hardware-runner/), [evolution](../packages/evolution/), [cli](../packages/cli/)
 - Related: [contracts](#contracts-and-evidence), [state](#persistent-state-store)
@@ -178,6 +178,7 @@
 | [Sandbox Backends](configuration/sandbox-backends.md) | Select OS or container sandboxes and required capabilities |
 | [Decision Routing](configuration/decision-routing.md) | Configure advisory routing policies, providers, and thresholds |
 | [Evolution Campaign](configuration/evolution-campaign.md) | Configure stages, islands, objectives, budgets, teamEvolution, and export |
+| [Campaign Snapshots](configuration/campaign-snapshots.md) | Export, verify, and import portable campaign-snapshot.v1 archives |
 
 ## Reference
 

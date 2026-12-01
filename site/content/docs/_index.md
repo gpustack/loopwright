@@ -33,3 +33,4 @@ Loopwright supports two operating modes sharing one verification kernel: **Decla
 - [Sandbox Backends](configuration/sandbox-backends/) covers native OS and container sandbox policies and capabilities.
 - [Decision Routing](configuration/decision-routing/) details System-One advisory confidence zones, providers, and disclosure policies.
 - [Evolution Campaign](configuration/evolution-campaign/) configures islands, specialist-to-portfolio stages, team evolution, and bundle export in `campaign.yaml` (`EvolutionCampaign`).
+- [Campaign Snapshots](configuration/campaign-snapshots/) defines the portable `campaign-snapshot.v1` layout, fail-closed receipt gates, and fresh-authority import across hosts.

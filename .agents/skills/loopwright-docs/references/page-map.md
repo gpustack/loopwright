@@ -2,16 +2,16 @@
 
 One file owns each technical fact, schema dictionary, or operational workflow. When multiple pages touch a subject, the owning file states the normative contract and every other page links to it within allowed zone boundaries.
 
-## Three-Zone Architecture (`36` Markdown Files Under `docs/`)
+## Three-Zone Architecture (`37` Markdown Files Under `docs/`)
 
-Loopwright maintains **`36` Markdown files** under `docs/`: **`1` shared index** (`docs/README.md`) plus **`35` zone pages** partitioned into three strict zones:
+Loopwright maintains **`37` Markdown files** under `docs/`: **`1` shared index** (`docs/README.md`) plus **`36` zone pages** partitioned into three strict zones:
 
-- **16 Public Human Site Pages (`Site Published: yes`)**: Built into the Hugo static site (`site/public/`) across `4` groups (`Getting Started`, `Operations`, `Walkthroughs`, `Configuration`), registered under `docs/README.md` `## All pages`, listed in `site/data/navigation.yaml`, `site/content/docs/_index.md`, and `site/layouts/index.html`, indexed in `index.json` and `sitemap.xml`, and exported to `site/public/llms.txt` topic sections.
+- **17 Public Human Site Pages (`Site Published: yes`)**: Built into the Hugo static site (`site/public/`) across `4` groups (`Getting Started`, `Operations`, `Walkthroughs`, `Configuration`), registered under `docs/README.md` `## All pages`, listed in `site/data/navigation.yaml`, `site/content/docs/_index.md`, and `site/layouts/index.html`, indexed in `index.json` and `sitemap.xml`, and exported to `site/public/llms.txt` topic sections.
 - **6 Flat LLM Reference Pages (`Site Published: static /references/*.md`)**: Flat `docs/references/*.md` files (`README.md` hub + `5` topic references; `0` subdirectories) excluded from HTML navigation, `index.json`, and `sitemap.xml`, staged with rewritten links by `scripts/site.mjs` (`stageReferenceDocs()`) into `site/resources/references/` → `site/public/references/*.md`, and dynamically emitted under `## Reference` in `docs/README.md` and `site/public/llms.txt`.
 - **13 Repo-Only `Contribute` Pages (`Site Published: no (repo-only)`)**: `docs/development.md`, `docs/contribute/{internals,identity,evidence,state,pi-adapter,runner-taskpack,memory,github-app-internals,closure-matrix}.md`, and `docs/contribute/adr/{0001-local-state-authority,0002-isolated-pi-sdk,0003-linux-sqlite-profiles}.md` excluded from Hugo HTML, `index.json`, and `sitemap.xml`, registered under `docs/README.md` `## Contribute`, and emitted under `site/public/llms.txt` `## Optional` as GitHub `blob/<sourceRef>` URLs.
-- **One-Way Public Link Isolation**: None of the `16` public `docs/` pages or `site/content/**` files may link to `development.md`, `contribute/**`, or `references/**` (via relative, root-relative, or same-origin URLs). `docs/references/*.md` and `docs/contribute/**` may freely link inward to public pages.
+- **One-Way Public Link Isolation**: None of the `17` public `docs/` pages or `site/content/**` files may link to `development.md`, `contribute/**`, or `references/**` (via relative, root-relative, or same-origin URLs). `docs/references/*.md` and `docs/contribute/**` may freely link inward to public pages.
 
-## Zone 1: Public Human Site Inventory (`16` Pages Across `4` Groups)
+## Zone 1: Public Human Site Inventory (`17` Pages Across `4` Groups)
 
 Every public page (`Site Published: yes`) obeys strict **1:1:1 alignment**: `docs/<slugify(group)>/<slugify(title)>.md`, with `Exact # H1 Title === docs/README.md All pages Label === navigation.yaml Label`, `<= 8` content `##` H2 sections, and both `**See also**` and `**Next**` reading footer lines.
 
@@ -33,6 +33,7 @@ Every public page (`Site Published: yes`) obeys strict **1:1:1 alignment**: `doc
 | `configuration/sandbox-backends.md` | Configuration | `yes` | `Sandbox Backends` | `Sandbox Backends` | `<= 400` | Platform & security engineers | `@loopwright/agent-pi`, `@loopwright/taskpack`; `specs/2026-11-11-native-os-sandbox-execution-backends.md` |
 | `configuration/decision-routing.md` | Configuration | `yes` | `Decision Routing` | `Decision Routing` | `<= 400` | Triage & policy operators | `@loopwright/decisions`; `specs/2026-11-11-jev-decision-routing-and-controlled-benchmark.md` |
 | `configuration/evolution-campaign.md` | Configuration | `yes` | `Evolution Campaign` | `Evolution Campaign` | `<= 400` | Kernel & optimization engineers | `@loopwright/evolution`; `specs/2026-11-23-evolutionary-campaigns-pareto-archive-and-bundle-export.md` |
+| `configuration/campaign-snapshots.md` | Configuration | `yes` | `Campaign Snapshots` | `Campaign Snapshots` | `<= 400` | Kernel & optimization engineers | `@loopwright/evolution`, `@loopwright/cli`; `specs/2026-11-30-managed-controller-in-process-execution.md` |
 
 ## Zone 2: Flat LLM Reference Inventory (`6` Flat `docs/references/*.md` Files)
 
@@ -71,12 +72,12 @@ Every contributor page (`Site Published: no (repo-only)`) is registered in `docs
 
 ### `docs/README.md` (Shared Three-Zone Index)
 - **Owns**: `## Reading paths`, `## Module map` (all `9` module IDs: `contracts`, `state`, `pi-adapter`, `controller`, `taskpacks`, `memory`, `github-app`, `decisions`, `development`), `## Specs`, and three top-level zone tables:
-  - `## All pages` (`16` public pages grouped under `### Getting Started`, `### Operations`, `### Walkthroughs`, and `### Configuration` — never nesting `### Contribute` or `### Reference`).
+  - `## All pages` (`17` public pages grouped under `### Getting Started`, `### Operations`, `### Walkthroughs`, and `### Configuration` — never nesting `### Contribute` or `### Reference`).
   - `## Reference` (all flat `docs/references/*.md` files dynamically verified against disk).
   - `## Contribute` (all `13` repo-only contributor pages).
 - **Must not absorb**: Narrative explanations or configuration snippets.
 
-### Public `site/` Pages (`16` Pages Across `4` Groups, `<= 8` H2s)
+### Public `site/` Pages (`17` Pages Across `4` Groups, `<= 8` H2s)
 - **`docs/getting-started/architecture.md` (`<= 200` lines)**: 4-stage execution lifecycle, operating modes, `architecture-flow.svg` + hidden Mermaid flowgraph comment, runtime baseline, and routing links to public guides.
 - **`docs/getting-started/installation.md` (`<= 400` lines)**: Choosing between GitHub Action, `@gpustack/loopwright` CLI (`npm`/`pnpm --ignore-scripts`), release tarballs, source checkouts, and `llms.txt` bootstrap prompts.
 - **`docs/operations/github-action.md` (`<= 400` lines)**: Reusable `action.yml` workflow setup, permissions, secret bindings, and common inputs (exhaustive 44-input catalog lives in `docs/references/cli-and-action-reference.md`).
@@ -87,7 +88,7 @@ Every contributor page (`Site Published: no (repo-only)`) is registered in `docs
 - **`docs/walkthroughs/managed-controller.md` (`<= 400` lines)**: End-to-end walkthrough of out-of-repo `TrustedRegistry` + `ControllerConfig` (`managed-controller-relations.svg`) and CLI governance.
 - **`docs/walkthroughs/managed-controller-in-isolated-host.md` (`<= 400` lines)**: End-to-end walkthrough of unattended Managed Controller execution inside an isolated host using `command.v1` under `direct` and `adapter: exec`.
 - **`docs/walkthroughs/evolutionary-campaign.md` (`<= 400` lines)**: End-to-end walkthrough of evolutionary campaign mode (`EVOLVE-BLOCK`, `evolve-block-guard.v1`, `benchmark-gate.v1`, `runner relay|worker`, and `loopwright evolve`).
-- **`docs/configuration/{taskpack,task-contract,controller-and-registry,sandbox-backends,decision-routing,evolution-campaign}.md` (`<= 400` lines each)**: Human-first mental models, strict block-style Pretty YAML Macro manifests (`Taskpack`, `TaskpackSuite`, `TaskContract`, `ControllerConfig`, `TrustedRegistry`, `DecisionPolicy`, `EvolutionCampaign`), and focused Micro constraints (exhaustive field/bound dictionaries live in `docs/references/{taskpack-and-contract-schema,controller-and-registry-schema}.md`).
+- **`docs/configuration/{taskpack,task-contract,controller-and-registry,sandbox-backends,decision-routing,evolution-campaign,campaign-snapshots}.md` (`<= 400` lines each)**: Human-first mental models, strict block-style Pretty YAML Macro manifests (`Taskpack`, `TaskpackSuite`, `TaskContract`, `ControllerConfig`, `TrustedRegistry`, `DecisionPolicy`, `EvolutionCampaign`), portable `campaign-snapshot.v1` layout, and focused Micro constraints (exhaustive field/bound dictionaries live in `docs/references/{taskpack-and-contract-schema,controller-and-registry-schema}.md`).
 
 ### Flat LLM `docs/references/*.md` Pages (`6` Files, `<= 800` Lines)
 - **`docs/references/README.md`**: Task routing (pairing every reference lookup with its public owner), exact resource/CLI symbol aliases, and evidence labels (`contract`, `recorded capture`, `synthetic simulation`).

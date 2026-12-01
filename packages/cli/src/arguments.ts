@@ -5,7 +5,7 @@ export type StepAction = 'next' | 'submit' | 'cancel';
 export type DigestAction = 'sync';
 export type SuiteAction = 'check' | 'resolve';
 export type RunnerAction = 'relay' | 'worker';
-export type EvolveAction = 'check' | 'run' | 'resume' | 'status' | 'inspect' | 'export';
+export type EvolveAction = 'check' | 'run' | 'resume' | 'status' | 'inspect' | 'export' | 'import';
 export interface Arguments {
   readonly command: 'init' | 'check' | 'run' | 'resume' | 'reconcile' | 'status' | 'inspect' | 'closure' | 'app-serve' | 'step' | 'digest' | 'suite' | 'runner' | 'evolve';
   readonly stepAction?: StepAction;
@@ -67,9 +67,9 @@ const runnerRules: Record<RunnerAction, CommandRule> = {
 };
 const evolveRules: Record<EvolveAction, CommandRule> = {
   check: {
-    required: ['campaign'],
-    values: ['campaign', 'repo'],
-    flags: ['json'],
+    required: [],
+    values: ['campaign', 'repo', 'bundle', 'receipt-secret-env'],
+    flags: ['allow-synthetic-probe', 'allow-host-attested', 'json'],
   },
   run: {
     required: ['campaign'],
@@ -93,8 +93,13 @@ const evolveRules: Record<EvolveAction, CommandRule> = {
   },
   export: {
     required: ['out'],
-    values: ['campaign', 'campaign-dir', 'root', 'out', 'format'],
-    flags: ['allow-synthetic-probe', 'overwrite', 'json'],
+    values: ['campaign', 'campaign-dir', 'root', 'out', 'format', 'receipt-secret-env'],
+    flags: ['snapshot', 'allow-synthetic-probe', 'allow-host-attested', 'overwrite', 'json'],
+  },
+  import: {
+    required: ['bundle', 'state'],
+    values: ['bundle', 'state', 'receipt-secret-env'],
+    flags: ['allow-synthetic-probe', 'allow-host-attested', 'json'],
   },
 };
 export const EVOLVE_ACTIONS: readonly EvolveAction[] = Object.freeze(Object.keys(evolveRules) as EvolveAction[]);
@@ -321,16 +326,31 @@ export function parseArguments(argv: readonly string[]): Arguments {
     for (const val of values.values()) {
       if (val.trim().length === 0) throw new UsageError();
     }
-    if (rawAction === 'run') {
+    if (rawAction === 'check') {
+      const hasCampaign = values.has('campaign');
+      const hasBundle = values.has('bundle');
+      if (hasCampaign === hasBundle) throw new UsageError();
+      if (hasBundle && values.has('repo')) throw new UsageError();
+      if (
+        hasCampaign
+        && (values.has('receipt-secret-env') || flags.has('allow-synthetic-probe') || flags.has('allow-host-attested'))
+      ) {
+        throw new UsageError();
+      }
+    } else if (rawAction === 'run') {
       const stateAliases = ['state', 'campaign-dir', 'root'].filter(k => values.has(k));
       if (stateAliases.length !== 1) throw new UsageError();
     } else if (rawAction === 'resume' || rawAction === 'status' || rawAction === 'inspect' || rawAction === 'export') {
       const dirAliases = ['campaign', 'campaign-dir', 'root'].filter(k => values.has(k));
       if (dirAliases.length !== 1) throw new UsageError();
+      if (rawAction === 'export' && flags.has('snapshot') && values.has('format')) throw new UsageError();
     }
     if (values.has('format')) {
       const fmt = values.get('format')!;
       if (fmt !== 'dir' && fmt !== 'oci-layout') throw new UsageError();
+    }
+    if (values.has('receipt-secret-env')) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(values.get('receipt-secret-env')!)) throw new UsageError();
     }
     if (values.has('island')) {
       if (!/^(?:0|[1-9][0-9]{0,5})$/.test(values.get('island')!)) throw new UsageError();

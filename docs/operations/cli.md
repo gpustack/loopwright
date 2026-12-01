@@ -133,9 +133,14 @@ loopwright evolve status --campaign ../campaign-state --json
 loopwright evolve inspect --campaign ../campaign-state --island 0 --json
 loopwright evolve resume --campaign ../campaign-state --repo . --json
 loopwright evolve export --campaign ../campaign-state --out ../bundle --format oci-layout --json
+loopwright evolve export --campaign ../campaign-state --snapshot --out ../snapshot --receipt-secret-env RECEIPT_HMAC --json
+loopwright evolve check --bundle ../snapshot --receipt-secret-env RECEIPT_HMAC --json
+loopwright evolve import --bundle ../snapshot --state ../fresh-state --receipt-secret-env RECEIPT_HMAC --json
 ```
 
-Keep `--state` strictly outside `--repo` (`EVOLUTION_SCHEMA_INVALID`, exit `2` otherwise). `evolve export` verifies every HMAC verdict receipt fail-closed (`EXPORT_UNVERIFIED_FORBIDDEN`, exit `3`) and refuses `synthetic_fixture` receipts without `--allow-synthetic-probe`.
+Keep `--state` strictly outside `--repo` (`EVOLUTION_SCHEMA_INVALID`, exit `2` otherwise). Bundle and snapshot commands verify signed HMAC receipts fail-closed (`EXPORT_UNVERIFIED_FORBIDDEN`, exit `3`), refusing `synthetic_fixture` without `--allow-synthetic-probe` and `host_attested` without `--allow-host-attested`.
+
+`evolve export --snapshot`, `evolve check --bundle`, and `evolve import` treat `--receipt-secret-env NAME` as optional when no individual carries a signed receipt and fail closed when any receipt exists or `NAME` is unset. See [Campaign Snapshots](../configuration/campaign-snapshots.md).
 
 | Environment variable | Purpose |
 | --- | --- |

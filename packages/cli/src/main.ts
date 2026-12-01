@@ -22,9 +22,9 @@ function resolveCliVersion(): string {
   return '0.0.0';
 }
 const CLI_VERSION = resolveCliVersion();
-const HELP = `loopwright ${CLI_VERSION}\ninit --directory DIR [--force] [--json]\ncheck --config FILE --registry FILE --registry-sha256 HEX [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--json] [--output FILE]\nrun --dry-run --config FILE --registry FILE --registry-sha256 HEX [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--json] [--output FILE]\nrun --config FILE --registry FILE --registry-sha256 HEX --repo DIR --run-root DIR --run-id ID [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nrun --dry-run --taskpack FILE --repo DIR [--mode candidate|no-change|auto] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output FILE]\nrun --taskpack FILE --repo DIR --run-root DIR --run-id ID [--mode candidate|no-change|auto] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nresume --run-root DIR --run-id ID --config FILE --registry FILE --registry-sha256 HEX --repo DIR [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep next --run-root DIR --run-id ID (--taskpack FILE --repo DIR | --config FILE --registry FILE --registry-sha256 HEX --repo DIR | [--repo DIR]) [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--mode candidate|no-change] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--reissue-lease] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep submit --run-root DIR --run-id ID --lease TOKEN [--submission-file FILE] [--status completed|no_change|failed|blocked] [--reason TEXT] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep cancel --run-root DIR --run-id ID [--json] [--output-format FORMATS] [--step-summary-file FILE]\ndigest sync --taskpack FILE [--repo DIR] [--check] [--json]\nsuite check --suite FILE [--repo DIR] [--verify-digests] [--json]\nsuite resolve --suite FILE [--repo DIR] [--event NAME] [--schedule KEY] [--comment-body TEXT] [--pr-head-ref REF] [--pr-base-ref REF] [--domain ID] [--json]\nreconcile --config FILE --registry FILE --registry-sha256 HEX --repo DIR --run-root DIR --run-id ID --receipt FILE [--allow-workflow-writes] [--json] [--output FILE] [--output-format FORMATS] [--step-summary-file FILE]\nstatus --run-root DIR --run-id ID [--json]\ninspect --run-root DIR --run-id ID [--json] [--output DIR]\nclosure [--repo DIR] [--output FILE] [--json] [--verify-failures]\napp-serve --config FILE [--repo DIR] [--json]\nrunner relay --config FILE [--json]\nrunner worker --config FILE [--once] [--json]\nevolve check --campaign FILE [--repo DIR] [--json]\nevolve run --campaign FILE --state DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve resume --campaign DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve status --campaign DIR [--json]\nevolve inspect --campaign DIR [--island ID] [--individual ID] [--json]\nevolve export --campaign DIR --out DIR [--format dir|oci-layout] [--allow-synthetic-probe] [--overwrite] [--json]\nConfig and registry files accept YAML (.yaml, .yml) or JSON (.json); init writes controller.draft.yaml and registry.draft.yaml.\nStatic plans do not establish execution readiness. Strict proven_bound is the default.\nJSON verification requires both complete manifests and framing to fit the 16384-byte header; selected file <=1032184 bytes.\n`;
+const HELP = `loopwright ${CLI_VERSION}\ninit --directory DIR [--force] [--json]\ncheck --config FILE --registry FILE --registry-sha256 HEX [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--json] [--output FILE]\nrun --dry-run --config FILE --registry FILE --registry-sha256 HEX [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--json] [--output FILE]\nrun --config FILE --registry FILE --registry-sha256 HEX --repo DIR --run-root DIR --run-id ID [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nrun --dry-run --taskpack FILE --repo DIR [--mode candidate|no-change|auto] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output FILE]\nrun --taskpack FILE --repo DIR --run-root DIR --run-id ID [--mode candidate|no-change|auto] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nresume --run-root DIR --run-id ID --config FILE --registry FILE --registry-sha256 HEX --repo DIR [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep next --run-root DIR --run-id ID (--taskpack FILE --repo DIR | --config FILE --registry FILE --registry-sha256 HEX --repo DIR | [--repo DIR]) [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--mode candidate|no-change] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--reissue-lease] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep submit --run-root DIR --run-id ID --lease TOKEN [--submission-file FILE] [--status completed|no_change|failed|blocked] [--reason TEXT] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep cancel --run-root DIR --run-id ID [--json] [--output-format FORMATS] [--step-summary-file FILE]\ndigest sync --taskpack FILE [--repo DIR] [--check] [--json]\nsuite check --suite FILE [--repo DIR] [--verify-digests] [--json]\nsuite resolve --suite FILE [--repo DIR] [--event NAME] [--schedule KEY] [--comment-body TEXT] [--pr-head-ref REF] [--pr-base-ref REF] [--domain ID] [--json]\nreconcile --config FILE --registry FILE --registry-sha256 HEX --repo DIR --run-root DIR --run-id ID --receipt FILE [--allow-workflow-writes] [--json] [--output FILE] [--output-format FORMATS] [--step-summary-file FILE]\nstatus --run-root DIR --run-id ID [--json]\ninspect --run-root DIR --run-id ID [--json] [--output DIR]\nclosure [--repo DIR] [--output FILE] [--json] [--verify-failures]\napp-serve --config FILE [--repo DIR] [--json]\nrunner relay --config FILE [--json]\nrunner worker --config FILE [--once] [--json]\nevolve check --campaign FILE [--repo DIR] [--json]\nevolve check --bundle DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\nevolve run --campaign FILE --state DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve resume --campaign DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve status --campaign DIR [--json]\nevolve inspect --campaign DIR [--island ID] [--individual ID] [--json]\nevolve export --campaign DIR --out DIR [--format dir|oci-layout] [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve export --campaign DIR --snapshot --out DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve import --bundle DIR --state DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\nConfig and registry files accept YAML (.yaml, .yml) or JSON (.json); init writes controller.draft.yaml and registry.draft.yaml.\nStatic plans do not establish execution readiness. Strict proven_bound is the default.\nJSON verification requires both complete manifests and framing to fit the 16384-byte header; selected file <=1032184 bytes.\n`;
 const RUNNER_HELP = `loopwright ${CLI_VERSION} runner\nrunner relay --config FILE [--json]\nrunner worker --config FILE [--once] [--json]\n`;
-const EVOLVE_HELP = `loopwright ${CLI_VERSION} evolve\nevolve check --campaign FILE [--repo DIR] [--json]\nevolve run --campaign FILE --state DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve resume --campaign DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve status --campaign DIR [--json]\nevolve inspect --campaign DIR [--island ID] [--individual ID] [--json]\nevolve export --campaign DIR --out DIR [--format dir|oci-layout] [--allow-synthetic-probe] [--overwrite] [--json]\n`;
+const EVOLVE_HELP = `loopwright ${CLI_VERSION} evolve\nevolve check --campaign FILE [--repo DIR] [--json]\nevolve check --bundle DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\nevolve run --campaign FILE --state DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve resume --campaign DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve status --campaign DIR [--json]\nevolve inspect --campaign DIR [--island ID] [--individual ID] [--json]\nevolve export --campaign DIR --out DIR [--format dir|oci-layout] [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve export --campaign DIR --snapshot --out DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve import --bundle DIR --state DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\n`;
 export interface Envelope { readonly version: 1; readonly kind: 'plan' | 'event' | 'status' | 'inspection' | 'result' | 'diagnostic' | 'incident' | 'closure' | 'step' | 'digest' | 'suite'; readonly sequence: number; readonly runId: string | null; readonly data: unknown }
 export function encoded(value: unknown): string {
   return JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029<>&]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0')).replace(/::/g, '\\u003a\\u003a');
@@ -1863,18 +1863,27 @@ function scrubJsonPayload(value: unknown, scrubber: SecretScrubber, depth = 0): 
 
 async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> {
   const get = (key: string) => args.values.get(key)!;
+  const receiptSecretEnvName = args.values.get('receipt-secret-env');
   const extraSecretKeys = [
     'LOOPWRIGHT_GATE_SIGNING_SECRET',
     'BENCH_SIGNING_SECRET',
     'LOOPWRIGHT_GATE_AUTH_TOKEN',
     'LOCAL_OAI_KEY',
+    ...(receiptSecretEnvName !== undefined ? [receiptSecretEnvName] : []),
     ...Object.values(STANDARD_PI_PROVIDER_ENV),
   ];
   const scrubber = createCliScrubber(extraSecretKeys);
   const coreScrubber = new CoreSecretScrubber();
   for (const key of [...BASE_CLI_SECRET_ENV_KEYS, ...extraSecretKeys]) {
-    const value = process.env[key];
-    if (typeof value === 'string' && value.length > 0) coreScrubber.register(value);
+    const value = Object.hasOwn(process.env, key) ? process.env[key] : undefined;
+    if (typeof value === 'string' && value.length > 0) {
+      coreScrubber.register(value);
+      const trimmed = value.trim();
+      if (trimmed.length > 0 && trimmed !== value) {
+        scrubber.register(trimmed);
+        coreScrubber.register(trimmed);
+      }
+    }
   }
   const evolution = await import('@loopwright/evolution');
   const resolveCampaignDir = (): string => resolve(args.values.get('campaign') ?? args.values.get('campaign-dir') ?? args.values.get('root')!);
@@ -1890,10 +1899,68 @@ async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> 
     }
     return undefined;
   };
+  const resolveExplicitReceiptSecret = (envName: string): string => {
+    const raw = Object.hasOwn(process.env, envName) ? process.env[envName] : undefined;
+    if (typeof raw === 'string' && raw.length > 0) {
+      scrubber.register(raw);
+      coreScrubber.register(raw);
+    }
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (trimmed.length === 0) {
+      throw new evolution.EvolutionError(
+        'EXPORT_UNVERIFIED_FORBIDDEN',
+        `environment variable "${envName}" specified by --receipt-secret-env is unset or empty`,
+        '/receiptSigningSecret',
+      );
+    }
+    if (trimmed !== raw) {
+      scrubber.register(trimmed);
+      coreScrubber.register(trimmed);
+    }
+    return trimmed;
+  };
 
   try {
     const action = args.evolveAction!;
     if (action === 'check') {
+      if (args.values.has('bundle')) {
+        const bundleDir = resolve(get('bundle'));
+        const allowSyntheticProbe = args.flags.has('allow-synthetic-probe');
+        const allowHostAttested = args.flags.has('allow-host-attested');
+        const receiptSigningSecret = receiptSecretEnvName !== undefined
+          ? resolveExplicitReceiptSecret(receiptSecretEnvName)
+          : undefined;
+        const verified = await evolution.verifyCampaignSnapshot({
+          bundleDir,
+          allowSyntheticProbe,
+          allowHostAttested,
+          ...(receiptSigningSecret !== undefined ? { receiptSigningSecret } : {}),
+          scrubber: coreScrubber,
+        });
+        const payload = {
+          version: 1,
+          action: 'check',
+          valid: true,
+          bundleDir: verified.bundleDir,
+          campaignId: verified.manifest.campaignId,
+          generations: verified.manifest.generations,
+          ...(verified.manifest.parentDigest !== undefined ? { parentDigest: verified.manifest.parentDigest } : {}),
+          manifestDigest: verified.manifestDigest,
+          individualCount: verified.individualCount,
+          receiptCount: verified.receiptCount,
+          blobCount: verified.blobCount,
+          manifest: verified.manifest,
+        };
+        await emit(
+          'plan',
+          scrubJsonPayload(payload, scrubber),
+          scrubber.scrub(
+            `evolve check --bundle: ok (${verified.manifest.campaignId}, individuals=${verified.individualCount}, receipts=${verified.receiptCount}, blobs=${verified.blobCount})`,
+          ),
+        );
+        return 0;
+      }
+
       const checked = await evolution.checkEvolutionCampaign({
         manifestPath: resolve(get('campaign')),
         ...(args.values.has('repo') ? { repositoryRoot: resolve(get('repo')) } : {}),
@@ -2005,10 +2072,14 @@ async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> 
     if (action === 'export') {
       const campaignRoot = resolveCampaignDir();
       const outputDir = resolve(get('out'));
+      const snapshotMode = args.flags.has('snapshot');
       const format = args.values.get('format') as 'dir' | 'oci-layout' | undefined;
       const allowSyntheticProbe = args.flags.has('allow-synthetic-probe');
+      const allowHostAttested = args.flags.has('allow-host-attested');
       const overwrite = args.flags.has('overwrite');
-      const receiptSigningSecret = resolveSigningSecret();
+      const receiptSigningSecret = receiptSecretEnvName !== undefined
+        ? resolveExplicitReceiptSecret(receiptSecretEnvName)
+        : (snapshotMode ? undefined : resolveSigningSecret());
 
       const store = await evolution.EvolutionCampaignStore.open({
         campaignRoot,
@@ -2026,12 +2097,33 @@ async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> 
         if (target === undefined) {
           throw new evolution.EvolutionError('EVOLUTION_NOT_FOUND', 'no campaigns found in campaign.sqlite');
         }
+        if (snapshotMode) {
+          const exported = await evolution.writeCampaignSnapshot({
+            store,
+            campaignId: target.campaignId,
+            outDir: outputDir,
+            allowSyntheticProbe,
+            allowHostAttested,
+            overwrite,
+            ...(receiptSigningSecret !== undefined ? { receiptSigningSecret } : {}),
+            scrubber: coreScrubber,
+          });
+          await emit(
+            'result',
+            scrubJsonPayload(exported, scrubber),
+            scrubber.scrub(
+              `evolve export --snapshot: ok (${target.campaignId}, individuals=${exported.individualCount}, receipts=${exported.receiptCount}, blobs=${exported.blobCount})`,
+            ),
+          );
+          return 0;
+        }
         const exported = await evolution.exportEvolutionBundle({
           store,
           campaignId: target.campaignId,
           outputDir,
           ...(format !== undefined ? { format } : {}),
           allowSyntheticProbe,
+          allowHostAttested,
           overwrite,
           ...(receiptSigningSecret !== undefined ? { receiptSigningSecret } : {}),
           scrubber: coreScrubber,
@@ -2045,6 +2137,32 @@ async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> 
       } finally {
         await store.close().catch(() => undefined);
       }
+    }
+
+    if (action === 'import') {
+      const bundleDir = resolve(get('bundle'));
+      const stateDir = resolve(get('state'));
+      const allowSyntheticProbe = args.flags.has('allow-synthetic-probe');
+      const allowHostAttested = args.flags.has('allow-host-attested');
+      const receiptSigningSecret = receiptSecretEnvName !== undefined
+        ? resolveExplicitReceiptSecret(receiptSecretEnvName)
+        : undefined;
+      const imported = await evolution.importCampaignSnapshot({
+        bundleDir,
+        stateDir,
+        allowSyntheticProbe,
+        allowHostAttested,
+        ...(receiptSigningSecret !== undefined ? { receiptSigningSecret } : {}),
+        scrubber: coreScrubber,
+      });
+      await emit(
+        'result',
+        scrubJsonPayload(imported, scrubber),
+        scrubber.scrub(
+          `evolve import: ok (${imported.campaignId}, individuals=${imported.individualCount}, receipts=${imported.receiptCount}, blobs=${imported.blobCount})`,
+        ),
+      );
+      return 0;
     }
 
     const { createCliEvolutionEvaluator, createCliEvolutionSupervisorRunner } = await import('./evolve.js');
