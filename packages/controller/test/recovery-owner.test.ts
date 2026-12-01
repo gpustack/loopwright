@@ -456,5 +456,129 @@ test('mid-exec controller crash settles exec_unknown on recovery, kills the reco
       await f.cleanup();
     }
   }
+
+  // Part 4: Proof marker pgid validation — mismatched or non-integer pgid refuses RECOVERY_REQUIRED without reconciling;
+  // absent binding with a valid proof pgid confirms the group gone and reconciles.
+  {
+    const f = await makeExecCrashFixture('print-env');
+    const input = { configuration: f.loaded, repository: f.repository, runRoot: f.runRoot, runId: 'exec-crash-proof-pgid' };
+    const context = await createCycle(input, {});
+    try {
+      const deadChild = spawn(process.execPath, ['-e', ''], { detached: true, stdio: 'ignore' });
+      const deadPgid = deadChild.pid!;
+      await new Promise<void>(resolveExit => deadChild.once('exit', () => resolveExit()));
+
+      const cycle = new Cycle(context);
+      await cycle.bootstrap();
+      const attemptId = 'attempt.' + hash('loopwright.dev/controller/attempt/v1\0' + canonical({ runId: input.runId, nodeId: 'implement', purpose: 'task', repair: 'none', ordinal: 1 })).hex.slice(0, 40);
+      const operationId = 'exec.' + hash('loopwright.dev/controller/exec/v1\0' + canonical({ runId: input.runId, attemptId })).hex.slice(0, 40);
+      const expectedAttemptDir = join(f.runRoot, 'workspaces', input.runId, attemptId);
+      const cmdRef = await context.artifacts.put('command', Buffer.from('prompt', 'utf8'), 65_536);
+      await cycle.publish(
+        {
+          ...cycle.draft,
+          stage: { ...cycle.draft.stage, kind: 'role_pre' },
+          attempts: [{
+            ordinal: 1,
+            id: attemptId,
+            nodeId: 'implement',
+            nativeStepId: 'implement',
+            sessionId: 'session.' + 'b'.repeat(40),
+            purpose: 'task',
+            repair: 'none',
+            command: cmdRef,
+            before: { requests: 0, operations: 0 },
+            finished: null,
+          }],
+          nodes: [{ id: 'implement', state: 'running' }],
+        },
+        'role.1.pre',
+      );
+      stateValue(context.store.putIntent(context.authority, {
+        operationId,
+        nodeId: 'implement',
+        attemptId,
+        effect: 'local_write',
+        requestDigest: hash('req-proof'),
+        targetIdentity: 'exec:implement:1:' + cycle.draft.candidate.digest.hex,
+      }));
+      const dispatched = stateValue(context.store.authorizeOperationDispatch(context.authority, operationId));
+      assert.equal(dispatched.kind, 'new_dispatch');
+      if (dispatched.kind !== 'new_dispatch') throw new Error('expected new_dispatch');
+      const opRecord = stateValue(context.store.getOperation(operationId));
+      const view = stateValue(context.store.inspect());
+
+      const bindingPath = join(context.artifacts.directory, 'exec-role-producer-' + hash(operationId).hex + '.binding.json');
+      const proofPath = join(context.artifacts.directory, 'exec-role-producer-' + hash(operationId).hex + '.proof.json');
+      await writeFile(
+        bindingPath,
+        canonical({
+          version: 1,
+          planDigest: context.plan.planDigest,
+          operationId,
+          attemptId,
+          nodeId: 'implement',
+          roleId: 'author',
+          promptDigest: cmdRef.digest,
+          intentDigest: opRecord.intentDigest,
+          dispatchReceipt: {
+            generation: dispatched.permit.generation,
+            dispatchId: dispatched.permit.dispatchId,
+            revision: dispatched.permit.authorizedRevision,
+            clockEpoch: view.clock.basis.clockEpoch,
+          },
+          pgid: deadPgid,
+          workspaceDir: expectedAttemptDir,
+        }),
+        { mode: 0o600 },
+      );
+      await writeFile(
+        proofPath,
+        canonical({ version: 1, operationId, attemptId, pgid: deadPgid + 1, outcome: null, capture: null, settled: 'unknown' }),
+        { mode: 0o600 },
+      );
+
+      await cycle.deadline.dispose();
+      await cycle.events.close();
+      stateValue(context.store.release(context.authority));
+      stateValue(context.store.close());
+      await context.owner.release();
+
+      const checkOpState = () => {
+        const reopened = stateValue(reopenLocalRun(context.descriptor.identity));
+        try { return stateValue(reopened.getOperation(operationId)).state; }
+        finally { stateValue(reopened.close()); }
+      };
+
+      const mismatchResume = await resumeCycle(input);
+      assert.equal(mismatchResume.ok, false);
+      if (!mismatchResume.ok) assert.equal(mismatchResume.error.code, 'RECOVERY_REQUIRED');
+      assert.equal(checkOpState(), 'dispatch_uncertain', 'mismatched proof pgid refuses before reconciliation');
+
+      await writeFile(
+        proofPath,
+        canonical({ version: 1, operationId, attemptId, pgid: 'bad', outcome: null, capture: null, settled: 'unknown' }),
+        { mode: 0o600 },
+      );
+      const invalidPgidResume = await resumeCycle(input);
+      assert.equal(invalidPgidResume.ok, false);
+      if (!invalidPgidResume.ok) assert.equal(invalidPgidResume.error.code, 'RECOVERY_REQUIRED');
+      assert.equal(checkOpState(), 'dispatch_uncertain', 'non-integer proof pgid refuses before reconciliation');
+
+      const { unlink } = await import('node:fs/promises');
+      await unlink(bindingPath);
+      await writeFile(
+        proofPath,
+        canonical({ version: 1, operationId, attemptId, pgid: deadPgid, outcome: null, capture: null, settled: 'unknown' }),
+        { mode: 0o600 },
+      );
+      const adoptedResume = await resumeCycle(input);
+      assert.equal(adoptedResume.ok, false);
+      if (!adoptedResume.ok) assert.equal(adoptedResume.error.code, 'RECOVERY_REQUIRED');
+      assert.equal(checkOpState(), 'confirmed', 'valid proof pgid with absent binding adopts pgid and reconciles');
+    } finally {
+      await f.cleanup();
+    }
+  }
 });
 

@@ -83,16 +83,17 @@ function parseExecOutcomeUsage(
   const rawItems = list(raw['usage'], '', LIMITS.requests);
   const seen = new Set<string>();
   const requests: RequestUsage[] = [];
-  for (const item of rawItems) {
+  for (let index = 0; index < rawItems.length; index++) {
+    const item = rawItems[index];
     const entry = record(item, ['requestId', 'inputTokens', 'outputTokens', 'costMicrousd']);
     const rawRequestId = id(entry['requestId']);
     if (seen.has(rawRequestId)) refuse('ARTIFACT_INVALID', '', 'verification');
     seen.add(rawRequestId);
     requests.push({
       requestId: execUsageRequestId(attemptId, rawRequestId),
-      inputTokens: { provenance: 'reported', value: integer(entry['inputTokens'], 0, Number.MAX_SAFE_INTEGER) },
-      outputTokens: { provenance: 'reported', value: integer(entry['outputTokens'], 0, Number.MAX_SAFE_INTEGER) },
-      costMicrousd: { provenance: 'reported', value: integer(entry['costMicrousd'], 0, Number.MAX_SAFE_INTEGER) },
+      inputTokens: { provenance: 'reported', value: integer(entry['inputTokens'], 0, Number.MAX_SAFE_INTEGER, `/usage/${index}/inputTokens`) },
+      outputTokens: { provenance: 'reported', value: integer(entry['outputTokens'], 0, Number.MAX_SAFE_INTEGER, `/usage/${index}/outputTokens`) },
+      costMicrousd: { provenance: 'reported', value: integer(entry['costMicrousd'], 0, Number.MAX_SAFE_INTEGER, `/usage/${index}/costMicrousd`) },
     });
   }
   return { usageReported: true, requests };
@@ -256,6 +257,8 @@ function environment(spec: ExecRoleSpec, context: ExecRoleContext, scrubber: Sec
     if (binding.consumer !== 'exec') refuse('CONFIG_REFERENCE', '/exec/credentialRefs', 'execution');
     for (const name of binding.environmentNames) claim(name, '/exec/credentialRefs');
   }
+  if (context.scopeWritable.some(entry => entry.includes(':'))) refuse('CONFIG_SCHEMA', '/scopeWritable', 'execution');
+  if (context.contextFiles.some(entry => entry.includes(':'))) refuse('CONFIG_SCHEMA', '/contextFiles', 'execution');
   for (const binding of spec.credentials) {
     const value = context.secrets.resolveExecCredential(binding.id);
     scrubber.register(value);
@@ -388,12 +391,16 @@ export async function runExecRole(spec: ExecRoleSpec, context: ExecRoleContext):
     if (context.onSpawned) await context.onSpawned(pgid);
     const exit = await exited;
     clearTimeout(timer);
+    context.signal.removeEventListener('abort', stop);
     await confirmProcessGroupGone(pgid, 'execution');
     await Promise.all([drainStream(child.stdout), drainStream(child.stderr)]);
     if (context.signal.aborted) refuse('CANCELLED', '', 'execution');
-    const clean = (captured: string): string => { const scrubbed = scrubber.scrub(captured); context.secrets.assertClean(scrubbed); return scrubbed; };
-    // shortcut: truncation may cut a secret longer than `captureBytes`; scrubber and assertion see only the captured bytes, as `artifacts.put` would.
-    const out = clean(stdout.text()), err = clean(stderr.text());
+    const clean = (captured: string, truncated: boolean): string => {
+      const scrubbed = truncated ? scrubber.scrubTruncated(captured) : scrubber.scrub(captured);
+      context.secrets.assertClean(scrubbed);
+      return scrubbed;
+    };
+    const out = clean(stdout.text(), stdout.truncated), err = clean(stderr.text(), stderr.truncated);
     const { usage, usageReported } = timedOut ? { usage: [] as readonly ExecUsageRequest[], usageReported: false } : await readUsage(usageOut, context.secrets);
     const status = timedOut ? 'failed' : exit.code === 0 ? 'completed' : exit.code === 3 ? 'blocked' : 'failed';
     const reason = timedOut ? 'exec_timeout'

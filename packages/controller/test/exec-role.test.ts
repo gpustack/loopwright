@@ -18,7 +18,14 @@ const BINDING: CredentialBinding = { id: 'llm-token', consumer: 'exec', destinat
 
 interface Attempt { readonly root: string; readonly candidateDir: string; readonly scratchDir: string; readonly promptFile: string; readonly usageOut: string }
 interface SpecOptions { readonly mode?: string; readonly command?: readonly string[]; readonly env?: Readonly<Record<string, string>>; readonly captureBytes?: number; readonly timeoutMs?: number; readonly credentials?: readonly CredentialBinding[] }
-interface ContextOptions { readonly signal?: AbortSignal; readonly secrets?: SecretResolver; readonly usageOut?: string; readonly onSpawned?: (pgid: number) => Promise<void> }
+interface ContextOptions {
+  readonly signal?: AbortSignal;
+  readonly secrets?: SecretResolver;
+  readonly usageOut?: string;
+  readonly onSpawned?: (pgid: number) => Promise<void>;
+  readonly scopeWritable?: readonly string[];
+  readonly contextFiles?: readonly string[];
+}
 
 async function attempt(): Promise<Attempt> {
   const root = await realpath(await mkdtemp(join(await realpath(tmpdir()), 'lw-exec-role-')));
@@ -52,7 +59,7 @@ const forbiddenVault: SecretResolver = {
 function context(attempt: Attempt, options: ContextOptions = {}): ExecRoleContext {
   return {
     runId: 'run-1', stepId: 'build', roleId: 'author', attemptId: 'attempt-1',
-    scopeWritable: ['src/**', 'tests/**'], contextFiles: [join(attempt.root, 'context', 'a.md')],
+    scopeWritable: options.scopeWritable ?? ['src/**', 'tests/**'], contextFiles: options.contextFiles ?? [join(attempt.root, 'context', 'a.md')],
     scratchDir: attempt.scratchDir, promptFile: attempt.promptFile, candidateDir: attempt.candidateDir, usageOut: options.usageOut ?? attempt.usageOut,
     secrets: options.secrets ?? fakeVault().secrets, signal: options.signal ?? new AbortController().signal,
     ...(options.onSpawned !== undefined ? { onSpawned: options.onSpawned } : {}),
@@ -185,6 +192,24 @@ test('exec role captures each stream up to captureBytes and reports truncation',
   assert.equal(full.stdout, FLOOD); assert.equal(full.stderr, FLOOD); assert.equal(full.stdoutTruncated, false); assert.equal(full.stderrTruncated, false);
 }));
 
+test('exec role scrubs a registered secret cut mid-token at the captureBytes truncation boundary', () => withAttempt(async current => {
+  const pad = EXEC_LIMITS.captureBytesMin - 16;
+  const script = `const s = 'a'.repeat(${pad}) + process.env.LLM_TOKEN; process.stdout.write(s); process.stderr.write(s);`;
+  const { secrets, asserted } = fakeVault();
+  const outcome = await runExecRole(
+    spec({ command: [process.execPath, '-e', script], captureBytes: EXEC_LIMITS.captureBytesMin, credentials: [BINDING] }),
+    context(current, { secrets }),
+  );
+  assert.equal(outcome.status, 'completed');
+  assert.equal(outcome.stdoutTruncated, true);
+  assert.equal(outcome.stderrTruncated, true);
+  assert.equal(outcome.stdout.includes(SECRET.slice(0, 8)), false);
+  assert.equal(outcome.stderr.includes(SECRET.slice(0, 8)), false);
+  assert.equal(outcome.stdout, 'a'.repeat(pad) + '[scrubbed]');
+  assert.equal(outcome.stderr, 'a'.repeat(pad) + '[scrubbed]');
+  assert.ok(asserted.includes(outcome.stdout) && asserted.includes(outcome.stderr));
+}));
+
 test('exec role reads the usage file after exit into request records (including >128 items and empty arrays) and distinguishes usageReported from absent usageOut', () => withAttempt(async current => {
   const written = await runExecRole(spec({ mode: 'write-usage' }), context(current));
   assert.deepEqual(written.usage, [{ requestId: 'req_1', inputTokens: 120, outputTokens: 45, costMicrousd: 1500 }]);
@@ -244,6 +269,8 @@ test('exec role refuses an invalid command[0], colliding env names, non-exec bin
   await assert.rejects(runExecRole(spec(), context(current, { secrets: forbiddenVault, usageOut: join(current.root, 'usage.json') })), refusal('CONFIG_SCHEMA'));
   await assert.rejects(runExecRole(spec(), context(current, { secrets: forbiddenVault, usageOut: `${current.scratchDir}/../usage.json` })), refusal('CONFIG_SCHEMA'));
   await assert.rejects(runExecRole(spec(), context(current, { secrets: forbiddenVault, usageOut: current.scratchDir })), refusal('CONFIG_SCHEMA'));
+  await assert.rejects(runExecRole(spec({ credentials: [BINDING] }), context(current, { secrets: forbiddenVault, scopeWritable: ['src:bad/**'] })), refusal('CONFIG_SCHEMA'));
+  await assert.rejects(runExecRole(spec({ credentials: [BINDING] }), context(current, { secrets: forbiddenVault, contextFiles: [join(current.root, 'a:b.md')] })), refusal('CONFIG_SCHEMA'));
   const aborted = new AbortController(); aborted.abort();
   await assert.rejects(runExecRole(spec(), context(current, { secrets: forbiddenVault, signal: aborted.signal })), refusal('CANCELLED'));
 }));

@@ -14,7 +14,6 @@ export { EXEC_ROLE_METHOD, EXEC_ROLE_PRODUCER_ID };
 import { readBoundedFile, removeTree } from './files.js';
 import { privateDirectory, ArtifactStore, checkedRef, stateValue, streamVerifiedCasBlob } from './storage.js';
 import { ControllerOwner, bootIdentity } from './ownership.js';
-import { confirmProcessGroupGone } from './process-group.js';
 import { effectiveRunHostPolicy, hostProtectionFromPolicy, resolveStoreLeaseMs, validatePortPolicyFields } from './retained.js';
 export { resolveStoreLeaseMs };
 import { compareUtf16, freezeSource, gitObjectOid, materializeBaseline, overlayManifestBounds, verifySource, type FrozenSource, type HostPathProtectionOptions } from './source.js';
@@ -2170,7 +2169,7 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
           throw this.#mapDeadlineError(runError);
         }
 
-        await confirmProcessGroupGone(outcome.pgid, 'execution');
+        // `runExecRole` already confirmed the process group gone before returning.
         groupClean = true;
 
         if (!this.#hasActiveStoreAuthority()) refuse('AUTHORITY_REFUSED', '', 'execution');

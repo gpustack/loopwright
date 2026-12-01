@@ -23,7 +23,7 @@ import { ControllerEvents } from './events.js';
 import { Finalizer, type ControllerIncident } from './finalize.js';
 import { parsePrivateJson } from './parser.js';
 import { boundFindingsForObservations, hydrateStepVerdicts, normalizeSubmission, type RetainedSubmission } from './submission.js';
-import { digestValue, freeze, hash, id, isRecord, record, same } from './schema.js';
+import { digestValue, freeze, hash, id, record, same } from './schema.js';
 import { Verifier, prepareVerification, verifierProofPaths, type ByteInventory } from './verification.js';
 import { Gate, GATE_OUTPUT_BYTES, prepareGate, validateGateUrlOverrides } from './gate.js';
 import { LOCAL_CHECK_OUTPUT_BYTES, LocalCheck, prepareLocalCheck } from './local-check.js';
@@ -229,6 +229,7 @@ async function settleInterruptedExec(context: CycleContext, operation: Operation
     },
   );
   if (hasProof) {
+    let proofPgid: number | null;
     try {
       const proofBytes = await readBoundedFile(proofPath, EXEC_MARKER_BYTES, true);
       const parsedProof = record(parsePrivateJson(proofBytes, EXEC_MARKER_BYTES), [
@@ -240,19 +241,26 @@ async function settleInterruptedExec(context: CycleContext, operation: Operation
         'capture',
         'settled',
       ]);
+      const validPgid = parsedProof.pgid === null
+        || (typeof parsedProof.pgid === 'number' && Number.isSafeInteger(parsedProof.pgid) && parsedProof.pgid > 0);
       if (
         parsedProof.version !== 1
         || parsedProof.operationId !== operation.intent.operationId
         || parsedProof.attemptId !== attemptId
-        || !isRecord(parsedProof)
+        || !validPgid
+        || (pgid !== null && parsedProof.pgid !== pgid)
       ) {
         refuse('RECOVERY_REQUIRED', '', 'recovery');
       }
+      proofPgid = parsedProof.pgid as number | null;
     } catch (error) {
       if (error instanceof ControllerFailure && ['RECOVERY_REQUIRED', 'REGISTRY_UNTRUSTED', 'CONFIG_LIMIT', 'CONFIG_SCHEMA', 'ARTIFACT_INVALID'].includes(error.diagnostic.code)) {
         refuse('RECOVERY_REQUIRED', '', 'recovery');
       }
       throw error;
+    }
+    if (pgid === null && proofPgid !== null) {
+      await confirmProcessGroupGone(proofPgid, 'recovery');
     }
   } else {
     await writeExecMarker(
