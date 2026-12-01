@@ -174,6 +174,8 @@ Each `spec.target.matrix[]` cell accepts an optional `hardware` block (`accelera
 
 - **Metric thresholds**: `metricThresholds[]` (`0..32`) enforces `bounds` or `comparative` (`min_ratio`/`max_ratio`/`max_delta`) rules across optional `bucketScope`.
 - **Physical provenance**: `hardware_execution` requires `hardwareProvenance` with `probeKind: 'physical'` unless `allowSyntheticHardwareProbe: true`, failing closed on mismatch (`hardware_provenance_mismatch`, `metric_threshold_failed`).
+- **Provenance isolation**: Optional `hardwareProvenance.isolation` (`docker` | `host_attested`) marks receipt isolation; absent marks pre-field Docker receipts. `benchmark-gate.v1` accepts `docker` and refuses `host_attested` fail-closed.
+- **Host-attested gate**: Evolution export, check, and import refuse `host_attested` without `--allow-host-attested`. No worker emits `host_attested` in this version because `deviceOwnership: host` and `runner inline` remain unimplemented after `namespaces_blocked`.
 
 ---
 

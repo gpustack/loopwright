@@ -40,7 +40,11 @@ resolves to a committed regular file in the repository. Non-passed rows must car
 
 `external-build-and-accelerator-matrix` lists `@loopwright/hardware-runner` evidence paths (`relay-server.ts`, `worker.ts`, `evaluator.ts`, `e2e-nat-loopback.test.ts`, and `docs/configuration/sandbox-backends.md`).
 
-`in-process-benchmark-gate-hardware` records the `namespaces_blocked` probe (`packages/hardware-runner/test/bwrap-namespace-probe.test.ts` and `packages/hardware-runner/test/fixtures/bwrap-namespace-probe/evidence/restricted-probe-output.jsonl`). Both stay `blocked_external` (`20` `closedLocal`, `6` `unprovisionedExternal`) until signed `ExternalQualificationReceipt` records are attached (`CLOSURE_FALSIFICATION_FORBIDDEN`).
+`in-process-benchmark-gate-hardware` records the `namespaces_blocked` feasibility probe in `packages/hardware-runner/test/bwrap-namespace-probe.test.ts` and its tracked JSONL evidence under `packages/hardware-runner/test/fixtures/bwrap-namespace-probe/evidence/`. Under Pod Security Admission `restricted`, `RuntimeDefault` seccomp denies `clone(CLONE_NEWUSER)`, and Ubuntu `kernel.apparmor_restrict_unprivileged_userns=1` still blocks user-namespace setup under relaxed seccomp.
+
+Consequently, `loopwright runner inline` and `deviceOwnership: host` are intentionally not implemented in this version. The optional `hardwareProvenance.isolation` field (`docker` | `host_attested`) exists in the schema, and `benchmark-gate.v1` plus evolution snapshot/bundle commands refuse `host_attested` fail-closed without opt-in.
+
+Both `blocked_external` rows stay blocked (`20` `closedLocal`, `6` `unprovisionedExternal`) until signed `ExternalQualificationReceipt` records are attached (`CLOSURE_FALSIFICATION_FORBIDDEN`).
 
 ## Non-falsification invariant
 

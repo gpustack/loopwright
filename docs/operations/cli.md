@@ -124,6 +124,10 @@ loopwright runner worker --config worker.yaml --once --json
 
 `runner relay` isolates controller HMAC secrets from worker tokens, enforces `leaseEpoch` fencing, and streams `1 MiB` CAS artifacts so private GPU workers open zero inbound ports. Workers compile Stage A without `held_out_workloads` and execute Stage B read-only with `networkMode: none`.
 
+`loopwright runner inline` and `deviceOwnership: host` are not implemented in this version. The Pod Security Admission `restricted` feasibility probe recorded `namespaces_blocked` because `RuntimeDefault` seccomp denies `clone(CLONE_NEWUSER)`.
+
+Single-host isolated Pod runs use Managed Controller `command.v1` (`direct`) and `adapter: exec` instead; see [Managed Controller in Isolated Host](../walkthroughs/managed-controller-in-isolated-host.md).
+
 ### Evolution campaigns
 
 ```sh
