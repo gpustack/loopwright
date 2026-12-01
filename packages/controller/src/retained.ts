@@ -3,7 +3,7 @@ import { lstat } from 'node:fs/promises';
 import { admitTask, validateDocument } from '@loopwright/core';
 import type { LocalRunIdentity } from '@loopwright/state';
 import { approvedState, loadConfiguration } from './config.js';
-import { compilePlan } from './compile.js';
+import { compilePlan, isExecRole } from './compile.js';
 import { readBoundedFile, canonicalComponents } from './files.js';
 import { checkedRef, readArtifact, type ArtifactReader } from './storage.js';
 import { parsePrivateJson } from './parser.js';
@@ -100,6 +100,11 @@ export function resolveStoreLeaseMs(configuration: LoadedConfiguration, plan: Co
     if (!ep) continue;
     const durationMs = slot.handler.implementation === 'benchmark-gate.v1' ? Math.max(ep.timeoutMs, ep.maxPollMs) : ep.timeoutMs;
     if (durationMs > maxEndpointDurationMs) maxEndpointDurationMs = durationMs;
+  }
+  for (const role of plan.roles) {
+    if (isExecRole(role)) {
+      maxEndpointDurationMs = Math.max(maxEndpointDurationMs, role.exec.timeoutMs);
+    }
   }
   return maxEndpointDurationMs > 30000 ? Math.min(3700000, maxEndpointDurationMs + 30000) : 60000;
 }

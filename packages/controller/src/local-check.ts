@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readdir, rm } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readdir } from 'node:fs/promises';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import {
@@ -12,7 +12,7 @@ import { materializeAttemptWorkspace } from './candidate-workspace.js';
 import type { Cycle } from './controller.js';
 import { approvedState } from './config.js';
 import { ControllerFailure, refuse, type ControllerDiagnostic } from './errors.js';
-import { readBoundedFile } from './files.js';
+import { readBoundedFile, removeTree } from './files.js';
 import { parsePrivateJson } from './parser.js';
 import { confirmProcessGroupGone, drainStream, killProcessGroup } from './process-group.js';
 import { verifierOperationId } from './progress.js';
@@ -246,19 +246,6 @@ function createRollingTail(maxBytes: number): RollingTail {
   };
 }
 
-/** Directories of a read-only tree refuse `rm`; restore owner write on every directory, never following links. A tree that vanishes mid-walk was discarded by someone else. */
-async function removeTree(root: string, phase: ControllerDiagnostic['phase']): Promise<void> {
-  const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
-  try {
-    const openUp = async (abs: string): Promise<void> => {
-      const info = await lstat(abs).catch(error => { if (missing(error)) return null; throw error; }); if (!info || info.isSymbolicLink() || !info.isDirectory()) return;
-      await chmod(abs, 0o700).catch(error => { if (!missing(error)) throw error; });
-      for (const name of await readdir(abs).catch(error => { if (missing(error)) return []; throw error; })) await openUp(join(abs, name));
-    };
-    await openUp(root);
-    await rm(root, { recursive: true, force: true });
-  } catch { refuse('CLEANUP_FAILED', '', phase); }
-}
 async function makeReadOnlyTree(root: string): Promise<void> {
   const visit = async (abs: string): Promise<void> => {
     const info = await lstat(abs);

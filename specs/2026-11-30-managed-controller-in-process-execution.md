@@ -585,7 +585,7 @@ and T11 have disjoint `Owns:` and start together; T5 follows T2.
       Gate: review
       Acceptance: `runExecRole(spec, context)` validates an absolute `command[0]`, spawns `[...command, ...args, promptFile, candidateDir]` in its own process group with `cwd = candidateDir` and closed stdin, builds the F2 environment from an allowlist plus the configured `env` and the credentials supplied through a `SecretResolver` interface, captures stdout and stderr up to `captureBytes` and scrubs them, maps exit `0`, `3`, other, and timeout as F2 says, kills the group on timeout, exports the usage-file path from its context as `LOOPWRIGHT_USAGE_OUT`, and reads that file after exit into scrubbed request records. Tests cover each mapping, an environment diff against the allowlist, scrubbing, and process-group cleanup.
       Verify: `node scripts/run-tests.mjs --pkg controller`
-- [ ] **T6 · `exec` controller integration**
+- [x] **T6 · `exec` controller integration**
       Blocked by: T4, T5
       Owns: `packages/controller/src/controller.ts`, `packages/controller/src/compile.ts`, `packages/controller/src/step.ts`, `packages/controller/src/credentials.ts`, `packages/controller/src/budget-observations.ts`, `packages/controller/src/recovery.ts`, `packages/controller/src/capture.ts`, `packages/controller/src/retained.ts`, `packages/controller/test/delegated-compile.test.ts`, `packages/controller/test/exec-role-integration.test.ts`, `packages/controller/test/recovery-owner.test.ts`
       Gate: review

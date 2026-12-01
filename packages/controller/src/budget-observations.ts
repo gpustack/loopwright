@@ -11,19 +11,20 @@ import { overlayManifestBounds } from './source.js';
 import type { ByteInventory } from './verification.js';
 import type { CompiledPlan, ControllerProgress } from './types.js';
 
+/** Counts non-Pi (`delegated` and `exec`) attempts toward parent budget observations; each non-compaction dispatch counts as one model call. */
 export function countDelegatedBudgets(plan: CompiledPlan, attempts: ControllerProgress['attempts']): {
   readonly modelCalls: number;
   readonly formatRepairs: number;
   readonly implementationRepairs: number;
 } {
-  const isDelegated = (nodeId: string): boolean => {
+  const isDelegatedOrExec = (nodeId: string): boolean => {
     const node = plan.orderedDAG.find(item => item.id === nodeId);
     const role = node?.roleId ? plan.roles.find(item => item.roleId === node.roleId) : undefined;
-    return role?.adapter === 'delegated';
+    return role?.adapter === 'delegated' || role?.adapter === 'exec';
   };
   let modelCalls = 0, formatRepairs = 0, implementationRepairs = 0;
   for (const attempt of attempts) {
-    if (!isDelegated(attempt.nodeId)) continue;
+    if (!isDelegatedOrExec(attempt.nodeId)) continue;
     if (attempt.purpose !== 'compaction') modelCalls++;
     if (attempt.repair === 'format') formatRepairs++;
     if (attempt.repair === 'implementation') implementationRepairs++;

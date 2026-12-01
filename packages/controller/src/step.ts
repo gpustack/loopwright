@@ -29,6 +29,7 @@ import {
   adoptDelegatedCapture,
   captureDelegatedRole,
   nativeSessionId,
+  synthesizedStepOutput,
   type DelegatedCapturePayloadV2,
 } from './capture.js';
 import {
@@ -40,7 +41,7 @@ import {
   restoreSource,
   type HostPathProtectionOptions,
 } from './source.js';
-import { isVerdictStep, normalizeSubmission, validateStepVerdictObject, type RetainedSubmission, type Submission } from './submission.js';
+import { isVerdictStep, normalizeSubmission, validateStepVerdictObject, type RetainedSubmission } from './submission.js';
 import {
   evaluateControllerAcceptance,
   verifyControllerVerifierCasDescriptors,
@@ -855,6 +856,12 @@ async function runStepTickWithCycle(
   return settled;
 }
 
+function refuseExecPlan(plan: CompiledPlan, phase: ControllerDiagnostic['phase']): void {
+  if (plan.roles.some(role => role.adapter === 'exec')) {
+    refuse('CAPABILITY_UNSUPPORTED', '/spec/profiles/roles', phase);
+  }
+}
+
 async function reopenStepContext(input: {
   readonly runRoot: string;
   readonly runId: string;
@@ -883,6 +890,7 @@ async function reopenStepContext(input: {
     ...(input.environment ? { environment: input.environment } : {}),
     phase: input.phase,
   });
+  refuseExecPlan(plan, input.phase);
   const meta = await readStepMeta(directory, effectiveRunHostPolicy(descriptor));
   const effectivePorts = validatePortsAgainstHostPolicy(input.ports, meta.hostPolicy, input.phase);
   const effectiveDescriptor = descriptor.hostPolicy !== undefined ? descriptor : { ...descriptor, hostPolicy: meta.hostPolicy };
@@ -1157,6 +1165,7 @@ export function stepNext(input: StepNextInput, ports: ControllerPorts = {}) {
       if (!input.configuration || input.repository === undefined) refuse('CONFIG_SCHEMA', '', 'admission');
       const compiled = await compilePlan(input.configuration);
       if (!compiled.ok) throw new ControllerFailure(compiled.error);
+      refuseExecPlan(compiled.value, 'admission');
       validateGateUrlOverrides(ports.gateUrlOverrides, 'admission', input.configuration.registry.spec.gateEndpoints);
       if (input.mode === 'no-change' && !compiled.value.noChangeEligibility.available) {
         refuse('CAPABILITY_UNSUPPORTED', '/mode', 'admission');
@@ -1510,36 +1519,12 @@ export function stepSubmit(input: StepSubmitInput, ports: ControllerPorts = {}) 
       assistantText = new TextDecoder('utf-8', { fatal: true }).decode(explicitSubmissionBytes);
       submissionBytes = explicitSubmissionBytes;
     } else if (artifactSubmissionFile === undefined || active.repair === 'format' || ignoreArtifactPath) {
-      if (isVerdictStep(activeNode)) {
-        const syntheticVerdict: StepVerdict = {
-          verdict: effectiveStatus === 'failed' ? 'fail' : effectiveStatus === 'blocked' ? 'human' : 'pass',
-          summary: effectiveReason ?? 'Passed via step submit.',
-          findings: [],
-        };
-        assistantText = canonical(syntheticVerdict);
-        submissionBytes = new Uint8Array(Buffer.from(assistantText, 'utf8'));
-      } else {
-        const checkStatus =
-          effectiveStatus === 'completed' || effectiveStatus === 'no_change'
-            ? ('passed' as const)
-            : effectiveStatus === 'blocked'
-              ? ('blocked' as const)
-              : ('failed' as const);
-        const checkReason = checkStatus === 'passed' ? null : (effectiveReason ?? 'check_not_satisfied');
-        const synthetic: Submission = {
-          version: 1,
-          status: effectiveStatus,
-          checks: context.plan.task.spec.acceptance.checks.map(check => ({
-            checkId: check.id,
-            status: checkStatus,
-            evidenceId: null,
-            reason: checkReason,
-          })),
-          reason: effectiveReason,
-        };
-        assistantText = canonical(synthetic);
-        submissionBytes = new Uint8Array(Buffer.from(assistantText, 'utf8'));
-      }
+      ({ assistantText, submissionBytes } = synthesizedStepOutput(
+        context.plan.task,
+        isVerdictStep(activeNode),
+        effectiveStatus,
+        effectiveReason,
+      ));
     }
 
     const payload: DelegatedCapturePayloadV2 = {

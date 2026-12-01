@@ -1,10 +1,13 @@
+import { lstat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { validateDocument } from '@loopwright/core';
-import { reopenLocalRun, type Authority, type LocalRunStore } from '@loopwright/state';
+import { reopenLocalRun, type Authority, type LocalRunStore, type OperationReceipt, type OperationRecord } from '@loopwright/state';
 import { approvedState } from './config.js';
 import { recordedLocalCheck } from './compile.js';
 import { ControllerFailure, refuse, result } from './errors.js';
+import { readBoundedFile, removeTree } from './files.js';
 import { ControllerOwner } from './ownership.js';
+import { confirmProcessGroupGone } from './process-group.js';
 import {
   admitRetainedRun,
   effectiveRunHostPolicy,
@@ -20,7 +23,7 @@ import { ControllerEvents } from './events.js';
 import { Finalizer, type ControllerIncident } from './finalize.js';
 import { parsePrivateJson } from './parser.js';
 import { boundFindingsForObservations, hydrateStepVerdicts, normalizeSubmission, type RetainedSubmission } from './submission.js';
-import { freeze, record, same } from './schema.js';
+import { digestValue, freeze, hash, id, isRecord, record, same } from './schema.js';
 import { Verifier, prepareVerification, verifierProofPaths, type ByteInventory } from './verification.js';
 import { Gate, GATE_OUTPUT_BYTES, prepareGate, validateGateUrlOverrides } from './gate.js';
 import { LOCAL_CHECK_OUTPUT_BYTES, LocalCheck, prepareLocalCheck } from './local-check.js';
@@ -34,7 +37,18 @@ import {
 } from './benchmark-gate.js';
 import { Publication, preparePublication } from './publication.js';
 import { countDelegatedBudgets } from './budget-observations.js';
-import { executeCycleContext, isHaltedByVerdict, type CycleContext, type ControllerPorts, type RunCycleInput } from './controller.js';
+import {
+  EXEC_MARKER_BYTES,
+  EXEC_ROLE_PRODUCER_ID,
+  execMarkerPath,
+  execOperationId,
+  executeCycleContext,
+  isHaltedByVerdict,
+  writeExecMarker,
+  type CycleContext,
+  type ControllerPorts,
+  type RunCycleInput,
+} from './controller.js';
 import type { CycleExecution, PlannedRole } from './types.js';
 
 export async function restoredCandidate(context: CycleContext, head: ProgressHead | null): Promise<ByteInventory> {
@@ -115,8 +129,205 @@ export async function retainedPrimary(context: CycleContext, head: ProgressHead)
   if (incident.version !== 1 || incident.runId !== context.lock.spec.runId || !same(incident.lockHash, context.lock.spec.lockHash) || incident.code !== intent.primary) refuse('RECOVERY_REQUIRED', '', 'recovery');
   return freeze({ kind: 'incident', version: 1, incident: incident as unknown as ControllerIncident });
 }
+async function settleInterruptedExec(context: CycleContext, operation: OperationRecord): Promise<void> {
+  const { plan, lock, store, authority, artifacts, directory } = context;
+  const dispatch = operation.dispatch;
+  if (!dispatch || operation.linkedRequestId !== null) refuse('RECOVERY_REQUIRED', '', 'recovery');
+  let attemptId: string;
+  try {
+    attemptId = id(operation.intent.attemptId);
+  } catch {
+    refuse('RECOVERY_REQUIRED', '', 'recovery');
+  }
+  if (operation.intent.operationId !== execOperationId(lock.spec.runId, attemptId)) {
+    refuse('RECOVERY_REQUIRED', '', 'recovery');
+  }
+  const expectedAttemptDir = join(dirname(directory), 'workspaces', lock.spec.runId, attemptId);
+  await artifacts.owner.assertCurrent();
+  stateValue(store.renew(authority));
+  const view = stateValue(store.inspect());
+  if (view.clockStatus !== 'trusted') refuse('RECOVERY_REQUIRED', '', 'recovery');
+
+  const bindingPath = execMarkerPath(artifacts.directory, operation.intent.operationId, 'binding');
+  const hasBinding = await lstat(bindingPath).then(
+    () => true,
+    error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    },
+  );
+  let binding: Record<string, unknown> | null = null;
+  let pgid: number | null = null;
+  if (hasBinding) {
+    let bindingBytes: Buffer;
+    try {
+      bindingBytes = await readBoundedFile(bindingPath, EXEC_MARKER_BYTES, true);
+    } catch (error) {
+      if (error instanceof ControllerFailure && (error.diagnostic.code === 'REGISTRY_UNTRUSTED' || error.diagnostic.code === 'CONFIG_LIMIT')) {
+        refuse('RECOVERY_REQUIRED', '', 'recovery');
+      }
+      throw error;
+    }
+    let raw: Record<string, unknown>;
+    let receipt: Record<string, unknown>;
+    let promptDigest: unknown;
+    try {
+      raw = record(parsePrivateJson(bindingBytes, EXEC_MARKER_BYTES), [
+        'version',
+        'planDigest',
+        'operationId',
+        'attemptId',
+        'nodeId',
+        'roleId',
+        'promptDigest',
+        'intentDigest',
+        'dispatchReceipt',
+        'pgid',
+        'workspaceDir',
+      ]);
+      receipt = record(raw.dispatchReceipt, ['generation', 'dispatchId', 'revision', 'clockEpoch']);
+      promptDigest = digestValue(raw.promptDigest);
+    } catch {
+      refuse('RECOVERY_REQUIRED', '', 'recovery');
+    }
+    if (
+      raw.version !== 1
+      || !same(raw.planDigest, plan.planDigest)
+      || raw.operationId !== operation.intent.operationId
+      || raw.attemptId !== attemptId
+      || raw.nodeId !== operation.intent.nodeId
+      || typeof raw.roleId !== 'string'
+      || !plan.roles.some(r => r.roleId === raw.roleId && r.adapter === 'exec')
+      || !promptDigest
+      || !same(raw.intentDigest, operation.intentDigest)
+      || !(raw.pgid === null || (typeof raw.pgid === 'number' && Number.isSafeInteger(raw.pgid) && raw.pgid > 0))
+      || raw.workspaceDir !== expectedAttemptDir
+      || !same(receipt, {
+        generation: dispatch.generation,
+        dispatchId: dispatch.dispatchId,
+        revision: dispatch.revision,
+        clockEpoch: view.clock.basis.clockEpoch,
+      })
+    ) {
+      refuse('RECOVERY_REQUIRED', '', 'recovery');
+    }
+    pgid = raw.pgid as number | null;
+    binding = raw;
+  }
+
+  if (pgid !== null) {
+    await confirmProcessGroupGone(pgid, 'recovery');
+  }
+  await removeTree(expectedAttemptDir, 'recovery');
+
+  const proofPath = execMarkerPath(artifacts.directory, operation.intent.operationId, 'proof');
+  const hasProof = await lstat(proofPath).then(
+    () => true,
+    error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    },
+  );
+  if (hasProof) {
+    try {
+      const proofBytes = await readBoundedFile(proofPath, EXEC_MARKER_BYTES, true);
+      const parsedProof = record(parsePrivateJson(proofBytes, EXEC_MARKER_BYTES), [
+        'version',
+        'operationId',
+        'attemptId',
+        'pgid',
+        'outcome',
+        'capture',
+        'settled',
+      ]);
+      if (
+        parsedProof.version !== 1
+        || parsedProof.operationId !== operation.intent.operationId
+        || parsedProof.attemptId !== attemptId
+        || !isRecord(parsedProof)
+      ) {
+        refuse('RECOVERY_REQUIRED', '', 'recovery');
+      }
+    } catch (error) {
+      if (error instanceof ControllerFailure && ['RECOVERY_REQUIRED', 'REGISTRY_UNTRUSTED', 'CONFIG_LIMIT', 'CONFIG_SCHEMA', 'ARTIFACT_INVALID'].includes(error.diagnostic.code)) {
+        refuse('RECOVERY_REQUIRED', '', 'recovery');
+      }
+      throw error;
+    }
+  } else {
+    await writeExecMarker(
+      artifacts,
+      operation.intent.operationId,
+      'proof',
+      {
+        version: 1,
+        operationId: operation.intent.operationId,
+        attemptId,
+        pgid,
+        outcome: null,
+        capture: null,
+        settled: 'unknown',
+      },
+      'recovery',
+    );
+  }
+
+  stateValue(store.renew(authority));
+  const latestView = stateValue(store.inspect());
+  const settlementRef = await artifacts.json(
+    'exec-settlement',
+    {
+      version: 1,
+      operationId: operation.intent.operationId,
+      attemptId,
+      binding,
+      settled: 'unknown',
+    },
+    65_536,
+  );
+  const suffix = hash(operation.intent.operationId).hex.slice(0, 40);
+  const receipt: OperationReceipt = {
+    receiptId: 'receipt.' + suffix,
+    outcome: 'failed',
+    evidence: {
+      evidenceId: 'receipt-evidence.' + suffix,
+      producerId: EXEC_ROLE_PRODUCER_ID,
+      method: 'exec_unknown',
+      subject: {
+        storeId: latestView.storeId,
+        runId: latestView.runId,
+        lockHash: latestView.lockHash,
+        operationId: operation.intent.operationId,
+        requestId: null,
+        intentDigest: operation.intentDigest,
+        dispatchGeneration: dispatch.generation,
+        dispatchId: dispatch.dispatchId,
+      },
+      artifact: settlementRef,
+    },
+  };
+  stateValue(store.reconcileOperation(authority, operation.intent.operationId, receipt));
+}
+
 export async function reconcileInterruptedOperations(context: CycleContext, head: ProgressHead | null, candidate: ByteInventory, storeId: string): Promise<void> {
   const { plan, lock, store, authority, artifacts, loaded, source, descriptor, ports, directory } = context;
+  for (const operation of journal(store).operations) {
+    if (
+      operation.intent.effect === 'local_write'
+      && operation.intent.targetIdentity.startsWith('exec:')
+      && operation.state === 'dispatch_uncertain'
+    ) {
+      await settleInterruptedExec(context, operation);
+    }
+  }
+  const activeAttempt = head?.progress.attempts.at(-1);
+  if (activeAttempt && activeAttempt.finished === null) {
+    const activeNode = plan.orderedDAG.find(node => node.id === activeAttempt.nodeId);
+    const activeRole = activeNode?.roleId ? plan.roles.find(role => role.roleId === activeNode.roleId) : undefined;
+    if (activeRole?.adapter === 'exec') {
+      await removeTree(join(dirname(directory), 'workspaces', lock.spec.runId, id(activeAttempt.id)), 'recovery');
+    }
+  }
   if (head?.progress.stage.kind === 'verifier_pre') {
     const row = head.progress.verifierReceipts.find(item => item.generation === head.progress.candidate.generation && item.receipt === null);
     if (row) {
@@ -239,6 +450,14 @@ export function resumeCycleWithPorts(input: RunCycleInput, ports: ControllerPort
       const activeNodes = head ? head.progress.nodes : plan.orderedDAG.map(node => ({ id: node.id, state: 'pending' as const }));
       const attempts = head?.progress.attempts ?? [];
       const lastAttempt = attempts.at(-1);
+      const isExecNode = (nodeId: string): boolean => {
+        const dagNode = plan.orderedDAG.find(item => item.id === nodeId);
+        const role = dagNode?.roleId ? plan.roles.find(item => item.roleId === dagNode.roleId) : undefined;
+        return dagNode?.kind === 'agent' && role?.adapter === 'exec';
+      };
+      if (lastAttempt !== undefined && lastAttempt.finished === null && isExecNode(lastAttempt.nodeId)) {
+        refuse('RECOVERY_REQUIRED', '', 'recovery');
+      }
       const unfinishedDelegated = lastAttempt !== undefined && lastAttempt.finished === null && isDelegatedNode(lastAttempt.nodeId);
       const reachableDelegated = activeNodes.some(node => (node.state === 'pending' || node.state === 'running') && isDelegatedNode(node.id));
       const formatRepairDelegated = Boolean(lastAttempt?.finished?.nativeCheckpointId)

@@ -20,10 +20,14 @@ import {
   type ArtifactReader,
 } from './storage.js';
 import { canonical, hash, integer, isRecord, list, record, same, text } from './schema.js';
+import { scanCandidateDirectory } from './candidate-workspace.js';
+import type { CycleContext } from './controller.js';
 import { parsePrivateJson } from './parser.js';
-import { journal, phaseCheckpointId } from './progress.js';
+import { journal, phaseCheckpointId, type ProgressHead } from './progress.js';
 import { formatPolicy } from './repair.js';
 import { refuse, type ControllerDiagnostic } from './errors.js';
+import { resolveCurrentFileModes } from './step.js';
+import type { Submission } from './submission.js';
 import {
   assertCanonicalMinimalOverlay,
   canonicalizeCandidateManifest,
@@ -40,7 +44,9 @@ import type {
   ControllerAttempt,
   PlannedRole,
   RawCandidateFile,
+  StepVerdict,
 } from './types.js';
+import type { ByteInventory } from './verification.js';
 
 export interface CapturedRole {
   readonly checkpointId: string;
@@ -479,6 +485,7 @@ export async function captureDelegatedRole(
     readonly submissionBytes: Uint8Array | null;
   },
   hostProtection: boolean | HostPathProtectionOptions = false,
+  dispatchedOperation?: { readonly operationId: string },
 ): Promise<CapturedRole> {
   const bounds = overlayManifestBounds(lock.spec.contract.spec.budgets.overlay);
   const checkpointId = phaseCheckpointId(lock.spec.runId, 'role.' + attempt.ordinal + '.native');
@@ -489,8 +496,27 @@ export async function captureDelegatedRole(
   assertNoUnauthorizedModeMutations(input.candidateFiles, input.payload.overlay, source, lock.spec.contract, hostProtection, 'execution');
   const wsMaxBytes = input.payload.version === 2 ? bounds.v2WorkspaceJsonMaxBytes : bounds.workspaceMaxBytes;
   const workspace = await artifacts.json('workspace', input.payload, wsMaxBytes);
-  const current = stateValue(store.inspect());
-  if (current.counts.requests !== attempt.before.requests || current.counts.operations !== attempt.before.operations) refuse('RECOVERY_REQUIRED', '', 'execution');
+  const records = journal(store);
+  const current = records.view;
+  let operationIds: readonly string[] = [];
+  if (dispatchedOperation !== undefined) {
+    if (current.counts.requests !== attempt.before.requests || current.counts.operations !== attempt.before.operations + 1) {
+      refuse('RECOVERY_REQUIRED', '', 'execution');
+    }
+    const intervalOps = records.operations.filter(item => item.sequence > attempt.before.operations);
+    if (
+      intervalOps.length !== 1
+      || intervalOps[0]!.intent.operationId !== dispatchedOperation.operationId
+      || intervalOps[0]!.state !== 'confirmed'
+      || intervalOps[0]!.intent.effect !== 'local_write'
+      || !intervalOps[0]!.intent.targetIdentity.startsWith('exec:')
+    ) {
+      refuse('RECOVERY_REQUIRED', '', 'execution');
+    }
+    operationIds = [dispatchedOperation.operationId];
+  } else if (current.counts.requests !== attempt.before.requests || current.counts.operations !== attempt.before.operations) {
+    refuse('RECOVERY_REQUIRED', '', 'execution');
+  }
   stateValue(store.writeCheckpoint(authority, {
     checkpointId,
     expectedRevision: current.revision,
@@ -516,7 +542,7 @@ export async function captureDelegatedRole(
     workspace,
     session: null,
     submission,
-    journal: { requestIds: [], operationIds: [] },
+    journal: { requestIds: [], operationIds },
   }, 1_048_576);
   return {
     checkpointId,
@@ -529,6 +555,129 @@ export async function captureDelegatedRole(
     submission,
     artifacts: input.candidateFiles,
   };
+}
+
+export function synthesizedStepOutput(
+  task: TaskContract,
+  verdictStep: boolean,
+  status: 'completed' | 'no_change' | 'failed' | 'blocked',
+  reason: string | null,
+): { readonly assistantText: string; readonly submissionBytes: Uint8Array } {
+  if (verdictStep) {
+    const syntheticVerdict: StepVerdict = {
+      verdict: status === 'failed' ? 'fail' : status === 'blocked' ? 'human' : 'pass',
+      summary: reason ?? 'Passed via step submit.',
+      findings: [],
+    };
+    const assistantText = canonical(syntheticVerdict);
+    return { assistantText, submissionBytes: new Uint8Array(Buffer.from(assistantText, 'utf8')) };
+  }
+  const checkStatus =
+    status === 'completed' || status === 'no_change'
+      ? ('passed' as const)
+      : status === 'blocked'
+        ? ('blocked' as const)
+        : ('failed' as const);
+  const checkReason = checkStatus === 'passed' ? null : (reason ?? 'check_not_satisfied');
+  const synthetic: Submission = {
+    version: 1,
+    status,
+    checks: task.spec.acceptance.checks.map(check => ({
+      checkId: check.id,
+      status: checkStatus,
+      evidenceId: null,
+      reason: checkReason,
+    })),
+    reason,
+  };
+  const assistantText = canonical(synthetic);
+  return { assistantText, submissionBytes: new Uint8Array(Buffer.from(assistantText, 'utf8')) };
+}
+
+export async function captureExecRole(
+  context: CycleContext,
+  head: ProgressHead,
+  role: PlannedRole,
+  attempt: ControllerAttempt,
+  candidate: ByteInventory,
+  candidateDir: string,
+  verdictStep: boolean,
+  outcome: {
+    readonly status: 'completed' | 'blocked' | 'failed';
+    readonly reason: string | null;
+    readonly operationId: string;
+  },
+  hostProtection: HostPathProtectionOptions,
+): Promise<{ readonly captured: CapturedRole; readonly ignoreArtifactPath: true }> {
+  const disallowMutations =
+    attempt.repair === 'format'
+    || !role.policy.tools.some(tool => tool === 'write' || tool === 'edit' || tool === 'delete' || tool === 'bash');
+  const previousModes = await resolveCurrentFileModes(context, head, candidate.files);
+  const scanned = await scanCandidateDirectory(
+    candidateDir,
+    context.source,
+    context.plan.task,
+    head.progress.candidate.digest,
+    previousModes,
+    disallowMutations,
+    context.plan.budgets.overlay,
+    context.artifacts,
+    hostProtection,
+  );
+  const { assistantText, submissionBytes } = synthesizedStepOutput(
+    context.plan.task,
+    verdictStep,
+    outcome.status,
+    outcome.reason,
+  );
+  const payload: DelegatedCapturePayloadV2 = {
+    format: 'delegated-capture.v2',
+    version: 2,
+    baseRevision: context.plan.task.spec.target.baseRevision,
+    sourceRevision: context.plan.task.spec.target.sourceRevision,
+    overlay: scanned.overlay,
+    deleted: scanned.deleted,
+    assistantText,
+    status: outcome.status,
+    reason: outcome.reason,
+  };
+  const bounds = overlayManifestBounds(context.plan.budgets.overlay);
+  const canonicalManifest = identifyManifest(canonicalizeCandidateManifest(scanned.manifest), bounds.options);
+  if (!canonicalManifest.ok || Buffer.byteLength(canonical(canonicalManifest.value.manifest), 'utf8') > bounds.manifestMaxBytes) {
+    refuse('OUTPUT_LIMIT', '', 'execution');
+  }
+  await assertCanonicalMinimalOverlay(canonicalManifest.value.manifest, scanned.files, context.source, 'execution');
+  const subject = bindSubject(context.lock, canonicalManifest.value.manifest, bounds.options);
+  if (!subject.ok) refuse('ARTIFACT_INVALID', '', 'execution');
+  const changed = !same(subject.value.candidateDigest, head.progress.candidate.digest);
+  if (!changed && scanned.overlay.some(entry => (previousModes.get(entry.name) ?? '100644') !== entry.mode)) {
+    refuse('ARTIFACT_INVALID', '', 'execution');
+  }
+  const nextGeneration = head.progress.candidate.generation + (changed ? 1 : 0);
+  if (nextGeneration >= context.plan.capacity.V) refuse('ATTEMPT_LIMIT', '', 'execution');
+  const payloadBytes = Buffer.from(canonical(payload), 'utf8');
+  if (payloadBytes.byteLength > bounds.v2WorkspaceJsonMaxBytes) refuse('OUTPUT_LIMIT', '', 'execution');
+  context.artifacts.vault.assertClean(payloadBytes);
+  if (submissionBytes.byteLength > 1_048_576) refuse('OUTPUT_LIMIT', '', 'execution');
+  context.artifacts.vault.assertClean(submissionBytes);
+  const captured = await captureDelegatedRole(
+    context.store,
+    context.authority,
+    context.artifacts,
+    context.lock,
+    role,
+    attempt,
+    context.source,
+    {
+      candidateManifest: scanned.manifest,
+      candidateFiles: scanned.files,
+      payload,
+      submissionBytes,
+    },
+    hostProtection,
+    { operationId: outcome.operationId },
+  );
+  return { captured, ignoreArtifactPath: true };
 }
 
 export async function adoptDelegatedCapture(

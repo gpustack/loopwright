@@ -20,6 +20,8 @@ export interface CredentialVault {
   readonly createStreamChecker: () => CredentialStreamChecker;
   /** Gate and publisher signing/auth secrets only; provider and mcp consumers stay behind their bound resolvers. */
   readonly resolveNetworkCredential: (ref: string) => string;
+  /** Expanded template value of the `consumer: exec` binding `ref`; refuses when `ref` names no such binding. */
+  readonly resolveExecCredential: (ref: string) => string;
   readonly bind: (scope: {
     readonly runId: string;
     readonly roleId: string;
@@ -175,6 +177,11 @@ export function createVault(expanded: unknown, registry: TrustedRegistry): Crede
       const binding = registry.spec.credentialBindings.find(item => item.id === ref);
       if (!binding || binding.consumer !== 'gate' && binding.consumer !== 'publisher') refuse('CONFIG_CREDENTIAL_INVALID', '/spec/credentials');
       const token = tokens.get(ref); if (!token) refuse('CONFIG_CREDENTIAL_INVALID', '/spec/credentials'); return token;
+    },
+    resolveExecCredential: (ref: string): string => {
+      const binding = registry.spec.credentialBindings.find(item => item.id === ref);
+      if (!binding || binding.consumer !== 'exec') refuse('CONFIG_CREDENTIAL_INVALID', '/spec/credentials', 'execution');
+      const token = tokens.get(ref); if (!token) refuse('CONFIG_CREDENTIAL_INVALID', '/spec/credentials', 'execution'); return token;
     },
     bind: (scope: Parameters<CredentialVault['bind']>[0]) => {
       const provider: PiHost['resolveCredential'] = async binding => {

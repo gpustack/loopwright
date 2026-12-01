@@ -14,7 +14,31 @@ import { refuse, result } from './errors.js';
 import { compactionTarget, descendants, reworkSubgraph } from './scheduler.js';
 import { isScriptDirectoryProtected, localCheckScriptDirectoryDigest, type LocalCheckRecorded, type LocalCheckScriptEntry } from './local-check.js';
 import { matchesScopePattern, type FrozenSource } from './source.js';
-import { CONTROLLER_LIMITS, type CheckpointCapacity, type CompiledPlan, type LoadedConfiguration, type PlannedNode, type PlannedRole, type RuntimeProfile, type StepHandoffSelect, type StepHandoffSelector, type StepHandoffSource, type VerifierSlot } from './types.js';
+import { CONTROLLER_LIMITS, type CheckpointCapacity, type CompiledPlan, type ExecPlannedRole, type LoadedConfiguration, type PlannedNode, type PlannedRole, type RuntimeProfile, type StepHandoffSelect, type StepHandoffSelector, type StepHandoffSource, type VerifierSlot } from './types.js';
+
+export function isExecRole(role: PlannedRole): role is ExecPlannedRole {
+  return role.adapter === 'exec' && 'exec' in role;
+}
+
+function placeholderRuntime(
+  id: string,
+  dockerPrefix: string,
+  files: { readonly sdkIntegrity: RuntimeProfile['identity']['sdkIntegrity']; readonly restrictionDigest: Digest },
+  graphDigest: Digest,
+): RuntimeProfile {
+  return {
+    id,
+    dockerExecutable: dockerPrefix,
+    dockerSocket: dockerPrefix + '.sock',
+    identity: {
+      sdkIntegrity: files.sdkIntegrity,
+      graphDigest,
+      configDigest: files.restrictionDigest,
+      imageDigest: 'sha256:' + '0'.repeat(64),
+      profile: 'linux/arm64',
+    },
+  };
+}
 function cloneHandoffSelector(item: StepHandoffSelector): StepHandoffSelector {
   const source: StepHandoffSource = item.source.kind === 'artifact'
     ? { kind: 'artifact', path: item.source.path }
@@ -122,6 +146,8 @@ export function compilePlan(loaded: LoadedConfiguration, admission?: SlotAdmissi
     }
     if (registry.resourceVersion !== task.spec.trustedContext.revision) refuse('CONFIG_REFERENCE', '/spec/task/spec/trustedContext', 'compile');
     if (config.spec.profiles.roles.length !== task.spec.roles.length || config.spec.profiles.steps.length !== task.spec.steps.length) refuse('CONFIG_REFERENCE', '/spec/profiles', 'compile');
+    const adapters = new Set(task.spec.roles.map(role => role.adapter));
+    if (adapters.has('exec') && adapters.size > 1) refuse('CONFIG_SCHEMA', '/spec/task/spec/roles', 'compile');
     const installed = await installedHandlerDigests();
     for (const handler of registry.handlers) if (!same(handler.digest, installed[handler.implementation])) refuse('CONFIG_REFERENCE', '/registry/spec/handlers', 'compile');
     const pending = [...task.spec.steps], orderedDAG: PlannedNode[] = [], done = new Set<string>();
@@ -178,11 +204,26 @@ export function compilePlan(loaded: LoadedConfiguration, admission?: SlotAdmissi
           }
         }
       }
+      if (node.kind === 'agent' && node.handler.parameters.purpose === 'review') {
+        const reviewRole = task.spec.roles.find(item => item.id === node.roleId);
+        const reviewSelected = config.spec.profiles.roles.find(item => item.roleId === node.roleId);
+        const reviewProfile = registry.roleProfiles.find(item => item.id === reviewSelected?.profileRef);
+        if (reviewRole?.adapter === 'exec' || reviewProfile?.adapter === 'exec') {
+          refuse('CONFIG_SCHEMA', '/spec/profiles/steps', 'compile');
+        }
+      }
       if (node.handler.implementation === 'pi.compact.v1') {
         const compactRole = task.spec.roles.find(item => item.id === node.roleId);
         const compactSelected = config.spec.profiles.roles.find(item => item.roleId === node.roleId);
         const compactProfile = registry.roleProfiles.find(item => item.id === compactSelected?.profileRef);
-        if (compactRole?.adapter === 'delegated' || compactProfile?.adapter === 'delegated') refuse('CAPABILITY_UNSUPPORTED', '/spec/profiles/steps', 'compile');
+        if (
+          compactRole?.adapter === 'delegated'
+          || compactProfile?.adapter === 'delegated'
+          || compactRole?.adapter === 'exec'
+          || compactProfile?.adapter === 'exec'
+        ) {
+          refuse('CAPABILITY_UNSUPPORTED', '/spec/profiles/steps', 'compile');
+        }
         compactionTarget({ orderedDAG }, node.id);
       }
     }
@@ -305,12 +346,12 @@ export function compilePlan(loaded: LoadedConfiguration, admission?: SlotAdmissi
         refuse('CONFIG_REFERENCE', '/spec/profiles/roles', 'compile');
       }
       const active = orderedDAG.some(node => node.roleId === role.id);
-      if (active && (task.spec.budgets.enforcement.tokens !== 'soft_accounting' || profile.context.mode !== 'estimated_guard' || task.spec.budgets.perCallOutputTokens > profile.context.maxOutputTokens)) {
+      if (adapter !== 'exec' && active && (task.spec.budgets.enforcement.tokens !== 'soft_accounting' || profile.context.mode !== 'estimated_guard' || task.spec.budgets.perCallOutputTokens > profile.context.maxOutputTokens)) {
         refuse('CAPABILITY_UNSUPPORTED', '/registry/spec/roleProfiles', 'compile');
       }
       const mcpEnabled = role.tools.includes('mcp__workspace__read_file');
       let mcp: PlannedRole['policy']['mcp'];
-      if (adapter === 'delegated' && profile.mcp === null) {
+      if ((adapter === 'delegated' || adapter === 'exec') && profile.mcp === null) {
         if (role.tools.some(tool => tool === 'codemode' || tool === 'mcp__workspace__read_file')) {
           refuse('CAPABILITY_UNSUPPORTED', '/spec/profiles/roles', 'compile');
         }
@@ -347,22 +388,50 @@ export function compilePlan(loaded: LoadedConfiguration, admission?: SlotAdmissi
       const roleResources = selectRoleResources(task.spec.trustedContext.resources, role.resourceIds, 'compile').map(
         item => ({ id: item.id, kind: item.kind, path: item.path, digest: item.digest }),
       );
+      if (adapter === 'exec') {
+        if (profile.providerCredentialRef !== null || profile.runtimeRef !== null || profile.mcp !== null || !profile.exec) {
+          refuse('CONFIG_SCHEMA', '/registry/spec/roleProfiles', 'compile');
+        }
+        for (const ref of profile.exec.credentialRefs ?? []) {
+          const binding = registry.credentialBindings.find(item => item.id === ref);
+          if (!binding || binding.consumer !== 'exec') refuse('CONFIG_REFERENCE', '/registry/spec/roleProfiles', 'compile');
+          neededCredentials.add(binding.id);
+        }
+        const runtime = placeholderRuntime('exec.none', '/nonexistent/exec.none', files, graphDigest);
+        const execRole: ExecPlannedRole = {
+          roleId: role.id,
+          adapter: 'exec',
+          profileRef: profile.id,
+          providerCredentialRef: null,
+          runtime,
+          policy: {
+            version: 2,
+            policyId: 'controller.' + loaded.registryDigest.hex.slice(0, 32),
+            resourceVersion: registry.resourceVersion,
+            adapterId: 'pi',
+            adapterVersion: '0.0.0',
+            runtime: runtime.identity,
+            selection: { provider: role.provider, model: role.model, thinking: role.thinking, api: 'openai-responses' },
+            resources: [files.preamble, ...roleResources],
+            tools: role.tools,
+            mcp,
+            context: profile.context,
+            accounting: 'soft_only',
+            retry: 'sender_only',
+            extensions: [],
+            privateArtifacts: true,
+            limits: roleLimits,
+          },
+          exec: profile.exec,
+        };
+        roles.push(execRole);
+        continue;
+      }
       if (adapter === 'delegated') {
         if (profile.providerCredentialRef !== null) refuse('CONFIG_SCHEMA', '/registry/spec/roleProfiles', 'compile');
         let runtime: RuntimeProfile;
         if (profile.runtimeRef === null) {
-          runtime = {
-            id: 'delegated.none',
-            dockerExecutable: '/nonexistent/delegated',
-            dockerSocket: '/nonexistent/delegated.sock',
-            identity: {
-              sdkIntegrity: files.sdkIntegrity,
-              graphDigest,
-              configDigest: files.restrictionDigest,
-              imageDigest: 'sha256:' + '0'.repeat(64),
-              profile: 'linux/arm64',
-            },
-          };
+          runtime = placeholderRuntime('delegated.none', '/nonexistent/delegated', files, graphDigest);
         } else {
           const found = registry.runtimeProfiles.find(item => item.id === profile.runtimeRef);
           if (!found || found.identity.sdkIntegrity !== files.sdkIntegrity || !same(found.identity.graphDigest, graphDigest) || !same(found.identity.configDigest, files.restrictionDigest)) {
