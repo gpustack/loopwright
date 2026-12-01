@@ -90,6 +90,7 @@ export const PUBLIC_SITE_DOC_REL_PATHS = new Set([
   "docs/operations/coding-agents.md",
   "docs/walkthroughs/declarative-taskpack.md",
   "docs/walkthroughs/managed-controller.md",
+  "docs/walkthroughs/managed-controller-in-isolated-host.md",
   "docs/walkthroughs/evolutionary-campaign.md",
   "docs/configuration/taskpack.md",
   "docs/configuration/task-contract.md",
@@ -110,7 +111,8 @@ export const REPO_ONLY_DOC_REL_PATHS = new Set([
   "docs/contribute/github-app-internals.md",
   "docs/contribute/closure-matrix.md",
   "docs/contribute/adr/0001-local-state-authority.md",
-  "docs/contribute/adr/0002-isolated-pi-sdk.md"
+  "docs/contribute/adr/0002-isolated-pi-sdk.md",
+  "docs/contribute/adr/0003-linux-sqlite-profiles.md"
 ]);
 
 const MAX_HEADING_DEPTH = 3;

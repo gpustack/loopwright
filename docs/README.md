@@ -4,7 +4,7 @@
 
 - [Installation](getting-started/installation.md) and [Architecture](getting-started/architecture.md)
 - [Declarative Taskpack](walkthroughs/declarative-taskpack.md), [Taskpack](configuration/taskpack.md), and [GitHub Action](operations/github-action.md)
-- [Managed Controller](walkthroughs/managed-controller.md), [Task Contract](configuration/task-contract.md), and [Controller and Registry](configuration/controller-and-registry.md)
+- [Managed Controller](walkthroughs/managed-controller.md), [Managed Controller in Isolated Host](walkthroughs/managed-controller-in-isolated-host.md), [Task Contract](configuration/task-contract.md), and [Controller and Registry](configuration/controller-and-registry.md)
 - [Evolutionary Campaign](walkthroughs/evolutionary-campaign.md) and [Evolution Campaign](configuration/evolution-campaign.md)
 - [GitHub App](operations/github-app.md), [CLI](operations/cli.md), and [Coding Agents](operations/coding-agents.md)
 - [Sandbox Backends](configuration/sandbox-backends.md) and [Decision Routing](configuration/decision-routing.md)
@@ -51,8 +51,8 @@
 - ID: controller
 - Use for: compile trusted configuration and coordinate bounded runs
 - Aliases: controller
-- Guides: [getting-started/installation.md](getting-started/installation.md), [walkthroughs/managed-controller.md](walkthroughs/managed-controller.md), [walkthroughs/evolutionary-campaign.md](walkthroughs/evolutionary-campaign.md), [configuration/controller-and-registry.md](configuration/controller-and-registry.md), [configuration/evolution-campaign.md](configuration/evolution-campaign.md), [operations/cli.md](operations/cli.md), [operations/coding-agents.md](operations/coding-agents.md), [contribute/closure-matrix.md](contribute/closure-matrix.md)
-- Specs: [Specification](../specs/2026-11-06-bounded-controller-and-trusted-config.md), [Delegated Stepping](../specs/2026-11-14-delegated-role-stepping-and-multi-model-routing.md), [Multi-Domain Suites, Handoffs, and RunEval](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md), [Hardware Execution and Remote Runner](../specs/2026-11-21-hardware-execution-benchmark-gate-and-remote-runner.md), [Evolutionary Campaigns, Pareto Archive, and Bundle Export](../specs/2026-11-23-evolutionary-campaigns-pareto-archive-and-bundle-export.md)
+- Guides: [getting-started/installation.md](getting-started/installation.md), [walkthroughs/managed-controller.md](walkthroughs/managed-controller.md), [walkthroughs/managed-controller-in-isolated-host.md](walkthroughs/managed-controller-in-isolated-host.md), [walkthroughs/evolutionary-campaign.md](walkthroughs/evolutionary-campaign.md), [configuration/controller-and-registry.md](configuration/controller-and-registry.md), [configuration/evolution-campaign.md](configuration/evolution-campaign.md), [operations/cli.md](operations/cli.md), [operations/coding-agents.md](operations/coding-agents.md), [contribute/closure-matrix.md](contribute/closure-matrix.md)
+- Specs: [Specification](../specs/2026-11-06-bounded-controller-and-trusted-config.md), [Delegated Stepping](../specs/2026-11-14-delegated-role-stepping-and-multi-model-routing.md), [Multi-Domain Suites, Handoffs, and RunEval](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md), [Hardware Execution and Remote Runner](../specs/2026-11-21-hardware-execution-benchmark-gate-and-remote-runner.md), [Evolutionary Campaigns, Pareto Archive, and Bundle Export](../specs/2026-11-23-evolutionary-campaigns-pareto-archive-and-bundle-export.md), [Managed Controller In-Process Execution](../specs/2026-11-30-managed-controller-in-process-execution.md)
 - Code: [controller](../packages/controller/), [hardware-runner](../packages/hardware-runner/), [evolution](../packages/evolution/), [cli](../packages/cli/)
 - Related: [contracts](#contracts-and-evidence), [state](#persistent-state-store)
 - Skills: [overview](../.agents/skills/loopwright-overview/SKILL.md), [step](../.agents/skills/loopwright-step/SKILL.md)
@@ -139,6 +139,7 @@
 | [2026-11-21-hardware-execution-benchmark-gate-and-remote-runner.md](../specs/2026-11-21-hardware-execution-benchmark-gate-and-remote-runner.md) | Hardware execution, benchmark-gate.v1, and outbound remote runner |
 | [2026-11-21-multi-domain-suite-handoff-and-run-eval.md](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md) | Multi-domain `TaskpackSuite`, compact handoffs, conditional rules, `RunEval`, and baseline alignment |
 | [2026-11-23-evolutionary-campaigns-pareto-archive-and-bundle-export.md](../specs/2026-11-23-evolutionary-campaigns-pareto-archive-and-bundle-export.md) | Evolutionary campaigns (`@loopwright/evolution`), `evolve-block-guard.v1`, plateau `teamEvolution`, `hardwareScope`, and `evolution-bundle.v1` |
+| [2026-11-30-managed-controller-in-process-execution.md](../specs/2026-11-30-managed-controller-in-process-execution.md) | Managed Controller `command.v1` under `direct`, `exec` role adapter, and portable campaign state |
 
 ## All pages
 
@@ -164,6 +165,7 @@
 | --- | --- |
 | [Declarative Taskpack](walkthroughs/declarative-taskpack.md) | Author or migrate a single-file repository taskpack |
 | [Managed Controller](walkthroughs/managed-controller.md) | Configure out-of-repo registries, contracts, and CLI runs |
+| [Managed Controller in Isolated Host](walkthroughs/managed-controller-in-isolated-host.md) | Run `command.v1` checks and `exec` roles unattended inside an isolated host |
 | [Evolutionary Campaign](walkthroughs/evolutionary-campaign.md) | Run bounded island optimization with hardware gates and bundle export |
 
 ### Configuration
@@ -204,3 +206,4 @@
 | [Capability Closure Matrix and Failure Semantics](contribute/closure-matrix.md) | Maintain capability closure ledger and failure injection suites |
 | [ADR 0001: Local State Authority](contribute/adr/0001-local-state-authority.md) | Record the fenced local SQLite authority decision |
 | [ADR 0002: Isolated Pi SDK](contribute/adr/0002-isolated-pi-sdk.md) | Record the isolated Pi runtime boundary decision |
+| [ADR 0003: Linux SQLite Profiles](contribute/adr/0003-linux-sqlite-profiles.md) | Record Linux x64 and arm64 SQLite qualification and `fullfsync` semantics |

@@ -22,6 +22,7 @@ Loopwright supports two operating modes sharing one verification kernel: **Decla
 
 - [Declarative Taskpack](walkthroughs/declarative-taskpack/) walks through simple single-file repository automation and automatic synchronized workflow migration.
 - [Managed Controller](walkthroughs/managed-controller/) walks through fine-grained out-of-repo `TrustedRegistry`, `ControllerConfig`, and CLI execution.
+- [Managed Controller in Isolated Host](walkthroughs/managed-controller-in-isolated-host/) runs `command.v1` checks under `direct` and `exec` roles unattended inside an isolated host.
 - [Evolutionary Campaign](walkthroughs/evolutionary-campaign/) coordinates multi-island evolutionary search, hardware benchmark relays, and reproducible bundle export.
 
 ## Configuration

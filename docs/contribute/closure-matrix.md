@@ -21,9 +21,9 @@ Read each row as an evidence boundary. Local closure covers its stated criterion
 | `blocked_external` | External qualification remains blocked. |
 | `deferred_owned` | An owned external qualification remains deferred. |
 
-`CLOSURE_CAPABILITY_LEDGER` is a deeply frozen array of exactly 23 `ClosureCapabilityEntry` rows across all 12 workspace packages (`@loopwright/hardware-runner` and `@loopwright/evolution` are registered in `OWNER_PACKAGES`; `@loopwright/taskpack` owns `qualified-host-clock-and-storage-profile` and `interactive-mcp-oauth-browser-flow`).
+`CLOSURE_CAPABILITY_LEDGER` is a deeply frozen array of exactly 26 `ClosureCapabilityEntry` rows across all 12 workspace packages (`@loopwright/hardware-runner` and `@loopwright/evolution` are registered in `OWNER_PACKAGES`; `@loopwright/taskpack` owns `qualified-host-clock-and-storage-profile` and `interactive-mcp-oauth-browser-flow`).
 
-Eighteen rows are `closed_local` with `verificationStatus: 'passed'` (`unit_and_integration`, `controlled_local_qualification`, or `frozen_offline_parity`). Five rows carry `evidenceLevel: 'unprovisioned_external'` and stay honestly blocked:
+Twenty rows are `closed_local` with `verificationStatus: 'passed'` (`unit_and_integration`, `controlled_local_qualification`, or `frozen_offline_parity`), including `managed-controller-command-v1-direct` and `managed-controller-exec-role-adapter` under `@loopwright/controller`. Six rows carry `evidenceLevel: 'unprovisioned_external'` (`4` `blocked_external` and `2` `deferred_owned`) and stay honestly blocked:
 
 | Capability | Owner | Disposition | Status |
 | --- | --- | --- | --- |
@@ -32,12 +32,15 @@ Eighteen rows are `closed_local` with `verificationStatus: 'passed'` (`unit_and_
 | `interactive-mcp-oauth-browser-flow` | `@loopwright/taskpack` | `deferred_owned` | `blocked` |
 | `deployed-github-app-and-webhook-ingress` | `@loopwright/github-app` | `blocked_external` | `not_run` |
 | `live-provider-billing-and-effort-attestation` | `@loopwright/agent-pi` | `deferred_owned` | `not_run` |
+| `in-process-benchmark-gate-hardware` | `@loopwright/hardware-runner` | `blocked_external` | `blocked` |
 
 Every row names a closure criterion, a residual boundary, and at least one `evidencePaths` entry that
 resolves to a committed regular file in the repository. Non-passed rows must carry a non-empty
 `unlockPrerequisite`; passed rows must not.
 
-`external-build-and-accelerator-matrix` lists `@loopwright/hardware-runner` evidence paths (`relay-server.ts`, `worker.ts`, `evaluator.ts`, `e2e-nat-loopback.test.ts`, and `docs/configuration/sandbox-backends.md`), yet stays `blocked_external` (`18` `closedLocal`, `5` `unprovisionedExternal`) until signed `ExternalQualificationReceipt` records are attached (`CLOSURE_FALSIFICATION_FORBIDDEN`).
+`external-build-and-accelerator-matrix` lists `@loopwright/hardware-runner` evidence paths (`relay-server.ts`, `worker.ts`, `evaluator.ts`, `e2e-nat-loopback.test.ts`, and `docs/configuration/sandbox-backends.md`).
+
+`in-process-benchmark-gate-hardware` records the `namespaces_blocked` probe (`packages/hardware-runner/test/bwrap-namespace-probe.test.ts` and `packages/hardware-runner/test/fixtures/bwrap-namespace-probe/evidence/restricted-probe-output.jsonl`). Both stay `blocked_external` (`20` `closedLocal`, `6` `unprovisionedExternal`) until signed `ExternalQualificationReceipt` records are attached (`CLOSURE_FALSIFICATION_FORBIDDEN`).
 
 ## Non-falsification invariant
 
@@ -107,7 +110,7 @@ and refuses to overwrite an existing file. `--json` emits one `Envelope` (`kind:
 summary.
 
 Exit codes: `0` when integrity holds, no falsification is detected, the summary counts stay at
-18 closed local and 5 unprovisioned external, and (under `--verify-failures`) all 14 scenarios pass;
+20 closed local and 6 unprovisioned external, and (under `--verify-failures`) all 14 scenarios pass;
 `3` on falsification or a capability invariant violation; `4` when `--verify-failures` observes a failed
 scenario; `8` on missing or untrusted evidence; `2` on usage errors.
 

@@ -61,7 +61,7 @@ export function closureExitCode(report: ClosureMatrixReport, verifyFailures: boo
   if (report.falsificationDetected || report.diagnostics.some(diagnostic => diagnostic.code === CLOSURE_FALSIFICATION_FORBIDDEN || diagnostic.code === 'CAPABILITY_UNSUPPORTED')) return 3;
   if (!report.integrity.ok) return 8;
   if (verifyFailures && (report.failureMatrix === null || !report.failureMatrix.allPassed)) return 4;
-  return report.summary.closedLocal === 18 && report.summary.unprovisionedExternal === 5 ? 0 : 3;
+  return report.summary.closedLocal === 20 && report.summary.unprovisionedExternal === 6 ? 0 : 3;
 }
 async function queryInspection(runRoot: string, runId: string): Promise<InspectRunValue | null> {
   try {

@@ -39,6 +39,7 @@ loopwright resume --config CONFIG --registry REGISTRY --registry-sha256 DIGEST -
 ```
 
 - **Local taskpack mode**: `--taskpack` accepts `--mode`, `--baseline-alignment`, `--source-revision`, and `--role-model`. PR publication or PR memory fails closed locally (`TASKPACK_HOST_BINDING_INVALID`).
+- **Exec role plans**: `run` and `resume` admit all-`exec` plans (refusing mixed `exec` + `pi`/`delegated` plans with `CONFIG_SCHEMA`); `step` refuses `exec` plans (`CAPABILITY_UNSUPPORTED`).
 - **Dual-key privileges**: `run`, `resume`, `step next`, and `step submit` accept `--allow-privileged` and `--allow-workflow-writes`; `run` and `step` also accept `--allow-host-mounts <csv>`.
 - **Diagnostics & decisions**: `--output-format` (`json`, `github-step-summary`, `markdown`, `text`) and `--step-summary-file` emit `RunEval`. Enabled `spec.decisions` wires live adapters with fallback.
 
@@ -56,7 +57,7 @@ loopwright inspect --run-root TRUSTED_ROOT --run-id demo --output INSPECTION_DIR
 loopwright reconcile --config CONFIG --registry REGISTRY --registry-sha256 DIGEST --repo REPO --run-root TRUSTED_ROOT --run-id demo --receipt RECEIPT --json
 ```
 
-Inspect state and `run-eval.json` offline before recovery. Settle any `unknown` external outcome with its matching authenticated receipt via `reconcile`; never silently retry uncertain remote effects.
+Inspect state, `verifier-receipts.json`, `usage.json`, and `run-eval.json` offline before recovery. Settle any `unknown` external outcome with its matching authenticated receipt via `reconcile`; never silently retry uncertain remote effects.
 
 ## Step 4: Audit closure
 
@@ -64,7 +65,7 @@ Inspect state and `run-eval.json` offline before recovery. Settle any `unknown` 
 loopwright closure --verify-failures --json
 ```
 
-Closure audits the 23-capability matrix and 14-case failure suite, exiting `0` when valid, `3` on unsupported/falsified capability, `4` on failure-matrix failure, and `8` on integrity failure.
+Closure audits the 26-capability matrix and 14-case failure suite, exiting `0` when valid, `3` on unsupported/falsified capability, `4` on failure-matrix failure, and `8` on integrity failure.
 
 | Disposition | Evidence scope | Meaning |
 | --- | --- | --- |

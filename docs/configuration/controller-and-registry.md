@@ -275,11 +275,15 @@ Each `handlers[]` entry pins `id`, `version: 1`, `digest` (from `installedHandle
 | `pi.agent.v1` / `pi.compact.v1` | `agent` | `['pi']` / `['pi', 'compaction']` |
 | `scope.v1` / `no-change.v1` | `check` | `['inert_bytes', 'read_only']` |
 | `json-artifact.v1` / `json-keys-guard.v1` / `line-section-guard.v1` | `check` | `['inert_bytes', 'read_only']` |
+| `command.v1` | `check` | `['host_execution']` |
 | `gate.v1` / `benchmark-gate.v1` | `check` | `['external_service', 'read_only']` / `['hardware_execution', 'read_only']` |
+
+- **Direct check attestation (`spec.host.localChecks`)**: Registries declaring `command.v1` must set `host.localChecks.backend: direct` (`CONFIG_SCHEMA` otherwise). `command.v1` accepts `checkId`, `script` (executable file inside a `scope.protected` directory), `args` (`0..64`), `env` (`0..32`, uppercase, `LOOPWRIGHT_*` refused), `toolchainPaths` (`0..32`), and `timeoutMs` (`1000..3600000`, fitting inside `wallTimeMs - drainReserveMs`), producing `host_execution` evidence.
 
 ### Role and runtime profiles
 
-- **Adapter choice**: `roleProfiles[]` accepts `adapter: pi` (with `runtimeRef` and `mcp`) or `adapter: delegated` (`runtimeRef: null`, `mcp: null`). Unattended `run`/`resume` refuse delegated roles (`CAPABILITY_UNSUPPORTED`).
+- **Adapter choice**: `roleProfiles[]` accepts `adapter: pi` (with `runtimeRef` and `mcp`), `adapter: delegated` (`runtimeRef: null`, `mcp: null`), or `adapter: exec` (`runtimeRef: null`, `providerCredentialRef: null`, `mcp: null`, and `exec.{command,args,env,credentialRefs,timeoutMs,captureBytes}`).
+- **Plan mixing rules**: Unattended `run`/`resume` admit all-`pi` or all-`exec` plans (refusing `delegated` and mixed `exec` plans); `step` admits `delegated` only and refuses `exec` (`CAPABILITY_UNSUPPORTED`).
 - **Model selection**: Configure `selection` (see [Model configuration](taskpack.md#model-configuration)); CLI `--role-model` overrides take precedence and persist in `run.json`.
 - **Runtime identity**: `runtimeProfiles[]` locks `dockerExecutable`, `dockerSocket`, `sdkIntegrity`, `graphDigest`, `imageDigest`, `configDigest`, and `profile` via `describePiAdapterFiles()`.
 
@@ -294,7 +298,7 @@ Secrets resolve exclusively in memory into a `CredentialVault` (`vault.assertCle
 
 - **Escape & safety**: Use `$$` for a literal `$`. Shell `$(...)`, `!command`, and `${NAME:-default}` fail closed (`CONFIG_ENV_SYNTAX`).
 - **JSON Pointer allowlist**: Every `${NAME}` must match `environmentBindings[]` at that exact pointer (`CONFIG_ENV_DENIED` / `CONFIG_ENV_MISSING`): `credential` only under `/spec/credentials/<n>/template`, `nonsecret` under task fields.
-- **Scoped endpoints**: `gateEndpoints[]` (`consumer: gate`) and `publicationEndpoints[]` (`consumer: publisher`) require `https://` or loopback URLs with HMAC `signingCredentialRef` and optional bearer `authCredentialRef`.
+- **Scoped consumers & endpoints**: `credentialBindings[]` binds `consumer` (`provider`, `mcp`, `gate`, `publisher`, or `exec` for `roleProfiles[].exec.credentialRefs`). `gateEndpoints[]` and `publicationEndpoints[]` require `https://` or loopback URLs with HMAC `signingCredentialRef` and optional bearer `authCredentialRef`.
 
 ## Controller controls
 
@@ -317,6 +321,6 @@ Run `loopwright check` or `loopwright run --dry-run` before execution. When an e
 
 ---
 
-**See also** — [Managed Controller](../walkthroughs/managed-controller.md) (relationship diagram, setup, and digest commands) · [Task Contract](task-contract.md) (`TaskContract` fields and budget rules)
+**See also** — [Managed Controller](../walkthroughs/managed-controller.md) (relationship diagram, setup, and digest commands) · [Managed Controller in Isolated Host](../walkthroughs/managed-controller-in-isolated-host.md) (`direct` checks and `exec` roles) · [Task Contract](task-contract.md) (`TaskContract` fields and budget rules)
 
 **Next** → [CLI](../operations/cli.md) — run `check`, `run`, `inspect`, and `reconcile` with your controller files.

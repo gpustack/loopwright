@@ -13,7 +13,8 @@ export type ClosureCapabilityId =
   | 'trusted-config-interpolation-and-mcp-token' | 'mcp-nested-deadline-and-limits-accounting' | 'retained-store-clock-drift-and-reopen-guard'
   | 'controller-recovery-cancellation-and-cli-surface' | 'external-build-and-accelerator-matrix' | 'remote-host-loss-and-durable-wake'
   | 'interactive-mcp-oauth-browser-flow' | 'deployed-github-app-and-webhook-ingress' | 'live-provider-billing-and-effort-attestation'
-  | 'reviewed-memory-and-cas-compaction' | 'system-one-decision-routing-and-benchmark';
+  | 'reviewed-memory-and-cas-compaction' | 'system-one-decision-routing-and-benchmark'
+  | 'managed-controller-command-v1-direct' | 'managed-controller-exec-role-adapter' | 'in-process-benchmark-gate-hardware';
 export type ClosureDisposition = 'closed_local' | 'deferred_owned' | 'blocked_external';
 export type ClosureEvidenceLevel = 'unit_and_integration' | 'controlled_local_qualification' | 'frozen_offline_parity' | 'unprovisioned_external';
 export type ClosureOwnerPackage = '@loopwright/core' | '@loopwright/state' | '@loopwright/agent-pi' | '@loopwright/controller' | '@loopwright/cli'
@@ -122,7 +123,7 @@ const CLOSED = (id: ClosureCapabilityId, title: string, subsystem: ClosureSubsys
   ledgerEntry({ id, title, subsystem, ownerPackage, disposition: 'closed_local', verificationStatus: 'passed', evidenceLevel, closureCriterion: criterion, residualBoundary: residual, unlockPrerequisite: null, evidencePaths });
 const EXTERNAL = (id: ClosureCapabilityId, title: string, subsystem: ClosureSubsystem, ownerPackage: ClosureOwnerPackage, disposition: ClosureDisposition, status: ClosureCapabilityEntry['verificationStatus'], criterion: string, residual: string, unlock: string, evidencePaths: readonly string[]): ClosureCapabilityEntry =>
   ledgerEntry({ id, title, subsystem, ownerPackage, disposition, verificationStatus: status, evidenceLevel: 'unprovisioned_external', closureCriterion: criterion, residualBoundary: residual, unlockPrerequisite: unlock, evidencePaths });
-/** The frozen 23-row Capability Closure Ledger; every evidence path is a committed repository file. */
+/** The frozen 26-row Capability Closure Ledger; every evidence path is a committed repository file. */
 export const CLOSURE_CAPABILITY_LEDGER: readonly ClosureCapabilityEntry[] = freezeEntries([
   CLOSED('exclusive-owner-and-unknown-usage', 'Exclusive owner fencing and unknown-usage retention', 'controller-execution', '@loopwright/controller', 'controlled_local_qualification',
     'A single active owner survives recovery and every unknown-outcome dispatch retains its reservation until reconciled.',
@@ -205,6 +206,34 @@ export const CLOSURE_CAPABILITY_LEDGER: readonly ClosureCapabilityEntry[] = free
   CLOSED('system-one-decision-routing-and-benchmark', 'System-One decision routing and benchmark', 'decision-routing', '@loopwright/decisions', 'unit_and_integration',
     'Decision authority boundaries refuse non-delegable intents and the controlled benchmark pins routing quality.',
     'Live provider routing quality beyond the frozen benchmark corpus stays unmeasured.', ['packages/decisions/src/router.ts', 'packages/decisions/src/benchmark.ts', 'packages/decisions/test/benchmark.test.ts']),
+  CLOSED('managed-controller-command-v1-direct', 'Managed Controller command.v1 under direct', 'controller-local-checks', '@loopwright/controller', 'unit_and_integration',
+    'Protected command.v1 scripts execute under registry-attested direct mode with host_execution evidence, process-group timeout cleanup, and fail-closed crash recovery.',
+    'Scripts run under the controller UID without OS containment; host isolation is attested by the digest-pinned registry (host_execution evidence level).',
+    [
+      'packages/core/src/local-check-contract.ts',
+      'packages/controller/src/local-check.ts',
+      'packages/controller/test/local-check.test.ts',
+      'packages/controller/test/local-check-integration.test.ts',
+      'packages/controller/test/recovery-cycle.test.ts',
+    ]),
+  CLOSED('managed-controller-exec-role-adapter', 'Managed Controller exec role adapter', 'controller-exec-role', '@loopwright/controller', 'unit_and_integration',
+    'Exec role profiles run local commands with allowlisted environment, consumer: exec credentials, delegated overlay checks, usage aggregation, and unknown-outcome recovery.',
+    'Child processes share the controller UID and own provider calls; host isolation and external provider billing stay outside local tests.',
+    [
+      'packages/controller/src/exec-role.ts',
+      'packages/controller/test/exec-role.test.ts',
+      'packages/controller/test/exec-role-integration.test.ts',
+      'packages/controller/test/exec-usage.test.ts',
+      'packages/controller/test/recovery-owner.test.ts',
+    ]),
+  EXTERNAL('in-process-benchmark-gate-hardware', 'In-process benchmark-gate.v1 hardware gate', 'hardware-in-process-gate', '@loopwright/hardware-runner', 'blocked_external', 'blocked',
+    'In-process benchmark-gate.v1 execution under native_os requires user-namespace support in the target Pod profile and physical CUDA host qualification.',
+    'native_os bubblewrap namespaces are blocked (namespaces_blocked) under Pod Security Admission restricted (RuntimeDefault seccomp denies clone(CLONE_NEWUSER)); physical CUDA qualification stays unprovisioned.',
+    'Qualify a target host or Pod profile permitting native_os isolation with physical CUDA hardware and attach a signed ExternalQualificationReceipt.',
+    [
+      'packages/hardware-runner/test/bwrap-namespace-probe.test.ts',
+      'packages/hardware-runner/test/fixtures/bwrap-namespace-probe/evidence/restricted-probe-output.jsonl',
+    ]),
 ]);
 function receiptErrors(receipt: ExternalQualificationReceipt): string | null {
   if (typeof receipt.capabilityId !== 'string' || receipt.capabilityId.length === 0) return 'receipt names no capability';
