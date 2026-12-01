@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
   API_VERSION,
+  SecretScrubber,
   validateDocument,
   type BucketMetricEntry,
   type Digest,
@@ -514,8 +515,42 @@ function readJsonlMember(bundleDir: string, relPath: string): readonly Record<st
     .map(line => JSON.parse(line) as Record<string, unknown>);
 }
 
+function rewriteManifestMember(
+  bundleDir: string,
+  relPath: string,
+  content: Buffer | string,
+  mediaType?: string,
+): void {
+  const bytes = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
+  const fullPath = join(bundleDir, relPath);
+  mkdirSync(dirname(fullPath), { recursive: true });
+  writeFileSync(fullPath, bytes);
+  const manifestPath = join(bundleDir, 'manifest.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+    members: Array<{ path: string; digest: Digest; byteLength: number; mediaType?: string }>;
+  };
+  const nextEntry = {
+    path: relPath,
+    digest: { algorithm: 'sha256' as const, hex: sha256Hex(bytes) },
+    byteLength: bytes.byteLength,
+    ...(mediaType !== undefined ? { mediaType } : {}),
+  };
+  const existingIdx = manifest.members.findIndex(m => m.path === relPath);
+  if (existingIdx >= 0) {
+    manifest.members[existingIdx] = {
+      ...manifest.members[existingIdx]!,
+      digest: nextEntry.digest,
+      byteLength: nextEntry.byteLength,
+    };
+  } else {
+    manifest.members.push(nextEntry);
+    manifest.members.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  }
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+}
+
 // ---------------------------------------------------------------------------
-// isolation: optional HardwareProvenance field (landed first; T11 produces it)
+// isolation: optional HardwareProvenance field
 // ---------------------------------------------------------------------------
 
 test('isolation: parseHardwareProvenanceJson accepts the optional key, both values, and refuses others', () => {
@@ -791,9 +826,6 @@ test('snapshot: export, verify, import on a lower-clock host, and continue the c
       assert.deepEqual(bundle.exportedIndividualIds, ['ind-win-1', 'ind-win-2']);
 
       // Continue the campaign under a new lease: no EVOLUTION_CLOCK_DRIFT.
-      // shortcut: continuation is proven at store level plus a bundle export from the restored CAS; the
-      // real `evolve run` continuation needs a repository and taskpack and is asserted by T10's CLI test.
-      // Revisit here only if the store-level proof stops covering a path `evolve run` depends on.
       const lease = await resumed.acquireLease('resume-owner');
       assert.equal(lease.fenceEpoch, 2);
       await resumed.recordIndividual(lease, {
@@ -1050,6 +1082,703 @@ test('snapshot: import refuses a non-empty state directory without touching it a
     } finally {
       await migrated.close();
     }
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('snapshot: SecretScrubber rejects secrets on export, verify, and import across scratchpads and textual blobs', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'evo-snapshot-secrets-'));
+  try {
+    const customSecret = 'my-snapshot-custom-secret-value-998877';
+    const customScrubber = new SecretScrubber();
+    customScrubber.register(customSecret);
+
+    // 1. Secret in scratchpad markdown is refused on writeCampaignSnapshot
+    const scratchpadRoot = join(tempDir, 'camp-scratchpad-secret');
+    const seededScratchpad = await seedSnapshotCampaign(scratchpadRoot, { clock: makeSteppingClock(HIGH_MONO_MS) });
+    try {
+      const lease = await seededScratchpad.store.acquireLease('secret-scratchpad-owner');
+      const leakBytes = Buffer.from('# Scratchpad\nleaked token ghp_1234567890abcdefghijklmnopqrstuvwxyz\n', 'utf8');
+      const leakCas = await seededScratchpad.store.writeCasBlob(leakBytes);
+      await seededScratchpad.store.recordScratchpadSnapshot(lease, {
+        snapshotId: 'snap-leak',
+        campaignId: seededScratchpad.campaignId,
+        generation: 2,
+        casDigest: leakCas.digest,
+        byteLength: leakCas.byteLength,
+        casRelPath: leakCas.casRelPath,
+        topGainsCount: 0,
+        failurePatternsCount: 1,
+      });
+      await seededScratchpad.store.releaseLease(lease);
+
+      const outLeak = join(tempDir, 'out-scratchpad-leak');
+      await assertEvolutionErrorAsync(
+        () => writeCampaignSnapshot({
+          store: seededScratchpad.store,
+          campaignId: seededScratchpad.campaignId,
+          outDir: outLeak,
+          receiptSigningSecret: TEST_HMAC_SECRET,
+        }),
+        'SECRET_LEAK_DETECTED',
+      );
+      assert.equal(existsSync(outLeak), false);
+    } finally {
+      await seededScratchpad.store.close();
+    }
+
+    // 2. Secret in codeSliceCasDigest blob is refused on writeCampaignSnapshot
+    const codeRoot = join(tempDir, 'camp-code-secret');
+    const seededCode = await seedSnapshotCampaign(codeRoot, { clock: makeSteppingClock(HIGH_MONO_MS) });
+    try {
+      const lease = await seededCode.store.acquireLease('secret-code-owner');
+      const leakCode = await seededCode.store.writeCasBlob(`// token=${customSecret}\n`);
+      await seededCode.store.recordIndividual(lease, {
+        individualId: 'ind-code-leak',
+        campaignId: seededCode.campaignId,
+        islandId: 0,
+        generation: 2,
+        bucketId: null,
+        teamConfigId: seededCode.source.islands[0]!.activeTeamConfigId,
+        modelId: 'model-a',
+        trackId: 'cute',
+        mutationKind: 'diff_tune',
+        status: 'failed',
+        failureReason: 'RUN_FAILED',
+        nicheKey: null,
+        paretoRank: null,
+        crowdingDistance: null,
+        scalarFitness: null,
+        codeSliceCasDigest: leakCode.digest,
+        evidenceDigest: null,
+        verdictReceiptCasDigest: null,
+        outputArtifacts: [],
+        metrics: {},
+      });
+      await seededCode.store.releaseLease(lease);
+
+      // Default scrubber allows the custom token to export so we can also test verify/import refusal with customScrubber
+      const outWithCustom = join(tempDir, 'snapshot-with-custom');
+      await writeCampaignSnapshot({
+        store: seededCode.store,
+        campaignId: seededCode.campaignId,
+        outDir: outWithCustom,
+        receiptSigningSecret: TEST_HMAC_SECRET,
+      });
+
+      // Export with customScrubber refuses the textual code blob
+      await assertEvolutionErrorAsync(
+        () => writeCampaignSnapshot({
+          store: seededCode.store,
+          campaignId: seededCode.campaignId,
+          outDir: join(tempDir, 'out-code-leak'),
+          receiptSigningSecret: TEST_HMAC_SECRET,
+          scrubber: customScrubber,
+        }),
+        'SECRET_LEAK_DETECTED',
+      );
+
+      // Verify & import with customScrubber refuse the textual code blob
+      await assertEvolutionErrorAsync(
+        () => verifyCampaignSnapshot({
+          bundleDir: outWithCustom,
+          receiptSigningSecret: TEST_HMAC_SECRET,
+          scrubber: customScrubber,
+        }),
+        'SECRET_LEAK_DETECTED',
+      );
+      await assertEvolutionErrorAsync(
+        () => importCampaignSnapshot({
+          bundleDir: outWithCustom,
+          stateDir: join(tempDir, 'state-code-leak'),
+          receiptSigningSecret: TEST_HMAC_SECRET,
+          scrubber: customScrubber,
+          clock: makeSteppingClock(LOW_MONO_MS),
+        }),
+        'SECRET_LEAK_DETECTED',
+      );
+      assert.equal(existsSync(join(tempDir, 'state-code-leak')), false);
+    } finally {
+      await seededCode.store.close();
+    }
+
+    // 3. Secret injected into scratchpad/*.md in a snapshot bundle is refused on verify/import
+    const cleanRoot = join(tempDir, 'camp-clean-for-tamper');
+    const clean = await seedSnapshotCampaign(cleanRoot, { clock: makeSteppingClock(HIGH_MONO_MS) });
+    const bundleDir = join(tempDir, 'snapshot-clean');
+    try {
+      await writeCampaignSnapshot({
+        store: clean.store,
+        campaignId: clean.campaignId,
+        outDir: bundleDir,
+        receiptSigningSecret: TEST_HMAC_SECRET,
+      });
+    } finally {
+      await clean.store.close();
+    }
+
+    const leakScratchBytes = Buffer.from('# Tampered\nghp_1234567890abcdefghijklmnopqrstuvwxyz\n', 'utf8');
+    const leakScratchHex = sha256Hex(leakScratchBytes);
+    const oldScratchPath = `scratchpad/${clean.scratchpadDigest.hex}.md`;
+    const newScratchPath = `scratchpad/${leakScratchHex}.md`;
+    unlinkSync(join(bundleDir, oldScratchPath));
+    const scratchIndex = readJsonlMember(bundleDir, 'scratchpad.jsonl').map(row => ({
+      ...row,
+      casDigest: { algorithm: 'sha256', hex: leakScratchHex },
+      byteLength: leakScratchBytes.byteLength,
+    }));
+    const manifestObj = JSON.parse(readFileSync(join(bundleDir, 'manifest.json'), 'utf8')) as {
+      members: Array<{ path: string; digest: Digest; byteLength: number; mediaType?: string }>;
+    };
+    manifestObj.members = manifestObj.members.filter(m => m.path !== oldScratchPath);
+    writeFileSync(join(bundleDir, 'manifest.json'), JSON.stringify(manifestObj));
+    rewriteManifestMember(bundleDir, newScratchPath, leakScratchBytes, 'text/markdown');
+    rewriteManifestMember(bundleDir, 'scratchpad.jsonl', `${scratchIndex.map(r => JSON.stringify(r)).join('\n')}\n`);
+
+    await assertEvolutionErrorAsync(
+      () => verifyCampaignSnapshot({ bundleDir, receiptSigningSecret: TEST_HMAC_SECRET }),
+      'SECRET_LEAK_DETECTED',
+    );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('snapshot: >512 manifest members and negative scalarFitness round-trip export, verify, and import', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'evo-snapshot-scale-negfit-'));
+  try {
+    const campaignRoot = join(tempDir, 'campaign');
+    const store = await EvolutionCampaignStore.open({ campaignRoot, clock: makeSteppingClock(HIGH_MONO_MS) });
+    const campaignId = 'camp-scale-1';
+    const outDir = join(tempDir, 'snapshot');
+    try {
+      const lease = await store.acquireLease('scale-owner');
+      const bigYaml = SINGLE_TARGET_CAMPAIGN_YAML.replace('maxEvaluations: 40', 'maxEvaluations: 600');
+      const manifest = parseEvolutionCampaignDocument(bigYaml);
+      await store.createCampaign(lease, {
+        campaignId,
+        manifest,
+        manifestDigest: makeDigest(bigYaml),
+        baseRevision: 'c'.repeat(40),
+        lockHash: makeDigest('lock-scale-1'),
+        modelIds: ['model-a'],
+      });
+      const islands = await store.listIslands(campaignId);
+      const team0 = islands[0]!.activeTeamConfigId;
+
+      // Record 520 individuals with distinct code slices -> 527 manifest members (>512), including negative scalarFitness
+      for (let i = 0; i < 520; i++) {
+        const codeCas = await store.writeCasBlob(`// candidate ${i}\n`);
+        await store.recordIndividual(lease, {
+          individualId: `ind-${String(i).padStart(4, '0')}`,
+          campaignId,
+          islandId: 0,
+          generation: Math.floor(i / 100),
+          bucketId: null,
+          teamConfigId: team0,
+          modelId: 'model-a',
+          trackId: 'cute',
+          mutationKind: i === 0 ? 'baseline' : 'diff_tune',
+          status: 'passed',
+          failureReason: null,
+          nicheKey: 'bound_pipeline=hbm',
+          paretoRank: 1,
+          crowdingDistance: i === 0 ? Number.POSITIVE_INFINITY : 0.25,
+          scalarFitness: i === 0 ? -42.5 : -0.5 * (i + 1),
+          codeSliceCasDigest: codeCas.digest,
+          evidenceDigest: null,
+          verdictReceiptCasDigest: null,
+          outputArtifacts: [],
+          metrics: { latency_us_p50: 40 + i, goodput_rps: 2000 },
+        });
+      }
+      await store.releaseLease(lease);
+
+      const written = await writeCampaignSnapshot({ store, campaignId, outDir });
+      assert.equal(written.individualCount, 520);
+      assert.equal(written.blobCount, 520);
+
+      const verified = await verifyCampaignSnapshot({ bundleDir: outDir });
+      assert.ok(verified.manifest.members.length >= 527);
+      assert.equal(verified.manifestDigest.hex, written.manifestDigest.hex);
+    } finally {
+      await store.close();
+    }
+
+    const stateDir = join(tempDir, 'state');
+    const importClock = makeSteppingClock(LOW_MONO_MS);
+    const imported = await importCampaignSnapshot({
+      bundleDir: outDir,
+      stateDir,
+      clock: importClock,
+    });
+    assert.equal(imported.individualCount, 520);
+    assert.equal(imported.blobCount, 520);
+
+    const resumed = await EvolutionCampaignStore.open({ campaignRoot: stateDir, createIfMissing: false, clock: importClock });
+    try {
+      const ind0 = await resumed.getIndividual('ind-0000');
+      assert.equal(ind0?.scalarFitness, -42.5);
+      const ind519 = await resumed.getIndividual('ind-0519');
+      assert.equal(ind519?.scalarFitness, -260);
+    } finally {
+      await resumed.close();
+    }
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('snapshot: rejects tampered individual metrics, unreceipted hardwareProvenance, and unreferenced manifest members', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'evo-snapshot-binding-'));
+  try {
+    const campaignRoot = join(tempDir, 'campaign');
+    const seeded = await seedSnapshotCampaign(campaignRoot, { clock: makeSteppingClock(HIGH_MONO_MS) });
+    const cleanBundle = join(tempDir, 'snapshot-clean');
+    try {
+      await writeCampaignSnapshot({
+        store: seeded.store,
+        campaignId: seeded.campaignId,
+        outDir: cleanBundle,
+        receiptSigningSecret: TEST_HMAC_SECRET,
+      });
+    } finally {
+      await seeded.store.close();
+    }
+
+    // 1. Tampered metrics on receipt-bearing individual with updated manifest digest is rejected
+    const tamperMetricsDir = join(tempDir, 'tamper-metrics');
+    cpSync(cleanBundle, tamperMetricsDir, { recursive: true });
+    const rows1 = readJsonlMember(tamperMetricsDir, 'individuals.jsonl').map(r =>
+      r['individualId'] === 'ind-win-1'
+        ? { ...r, metrics: { latency_us_p50: 1.0, goodput_rps: 999_999 } }
+        : r,
+    );
+    rewriteManifestMember(tamperMetricsDir, 'individuals.jsonl', `${rows1.map(r => JSON.stringify(r)).join('\n')}\n`);
+    await assertEvolutionErrorAsync(
+      () => verifyCampaignSnapshot({ bundleDir: tamperMetricsDir, receiptSigningSecret: TEST_HMAC_SECRET }),
+      'ARTIFACT_INVALID',
+    );
+
+    // 2. Non-passed status on receipt-bearing individual with updated manifest digest is rejected
+    const tamperStatusDir = join(tempDir, 'tamper-status');
+    cpSync(cleanBundle, tamperStatusDir, { recursive: true });
+    const rowsStatus = readJsonlMember(tamperStatusDir, 'individuals.jsonl').map(r =>
+      r['individualId'] === 'ind-win-1'
+        ? { ...r, status: 'failed' }
+        : r,
+    );
+    rewriteManifestMember(tamperStatusDir, 'individuals.jsonl', `${rowsStatus.map(r => JSON.stringify(r)).join('\n')}\n`);
+    await assertEvolutionErrorAsync(
+      () => verifyCampaignSnapshot({ bundleDir: tamperStatusDir, receiptSigningSecret: TEST_HMAC_SECRET }),
+      'ARTIFACT_INVALID',
+    );
+
+    // 3. Unreceipted individual (receipt: null) declaring hardwareProvenance is rejected
+    const smuggleProvDir = join(tempDir, 'smuggle-provenance');
+    cpSync(cleanBundle, smuggleProvDir, { recursive: true });
+    const rows2 = readJsonlMember(smuggleProvDir, 'individuals.jsonl').map(r =>
+      r['individualId'] === 'ind-fail-1'
+        ? { ...r, hardwareProvenance: makeProvenance({ probeKind: 'synthetic_fixture', isolation: 'host_attested' }) }
+        : r,
+    );
+    rewriteManifestMember(smuggleProvDir, 'individuals.jsonl', `${rows2.map(r => JSON.stringify(r)).join('\n')}\n`);
+    await assertEvolutionErrorAsync(
+      () => verifyCampaignSnapshot({ bundleDir: smuggleProvDir, receiptSigningSecret: TEST_HMAC_SECRET }),
+      'ARTIFACT_INVALID',
+    );
+
+    // 4. Unreferenced blob listed in manifest.json is rejected
+    const unrefBlobDir = join(tempDir, 'unref-blob');
+    cpSync(cleanBundle, unrefBlobDir, { recursive: true });
+    const rogueBlob = Buffer.from('rogue-unreferenced-payload\n', 'utf8');
+    rewriteManifestMember(unrefBlobDir, `blobs/sha256/${sha256Hex(rogueBlob)}`, rogueBlob, 'application/octet-stream');
+    await assertEvolutionErrorAsync(
+      () => verifyCampaignSnapshot({ bundleDir: unrefBlobDir, receiptSigningSecret: TEST_HMAC_SECRET }),
+      'ARTIFACT_INVALID',
+    );
+
+    // 5. Unreferenced receipt listed in manifest.json is rejected
+    const unrefReceiptDir = join(tempDir, 'unref-receipt');
+    cpSync(cleanBundle, unrefReceiptDir, { recursive: true });
+    rewriteManifestMember(unrefReceiptDir, 'receipts/ind-rogue.verdict.json', '{"status":"denied"}\n', 'application/vnd.loopwright.benchmark-verdict.v1+json');
+    await assertEvolutionErrorAsync(
+      () => verifyCampaignSnapshot({ bundleDir: unrefReceiptDir, receiptSigningSecret: TEST_HMAC_SECRET }),
+      'ARTIFACT_INVALID',
+    );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('snapshot: topological team_configs import handles out-of-order same-generation child IDs and rejects parent cycles', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'evo-snapshot-team-topo-'));
+  try {
+    const campaignRoot = join(tempDir, 'campaign');
+    const seeded = await seedSnapshotCampaign(campaignRoot, { clock: makeSteppingClock(HIGH_MONO_MS) });
+    const bundleDir = join(tempDir, 'snapshot');
+    try {
+      const lease = await seeded.store.acquireLease('topo-owner');
+      const baseTeam0 = seeded.source.islands[0]!.activeTeamConfigId;
+      // Same generation (gen 2), where child ID ('team-alpha-child') sorts alphabetically BEFORE parent ID ('team-zeta-parent')
+      await seeded.store.createTrialTeamConfig(lease, {
+        teamConfigId: 'team-zeta-parent',
+        campaignId: seeded.campaignId,
+        islandId: 0,
+        parentTeamConfigId: baseTeam0,
+        createdGeneration: 2,
+        trialBudgetGenerations: 2,
+        diagnosis: { summary: 'parent team', plateauCategory: 'other', rationale: 'parent rationale' },
+        patchCasDigest: seeded.patchDigest,
+      });
+      await seeded.store.createTrialTeamConfig(lease, {
+        teamConfigId: 'team-alpha-child',
+        campaignId: seeded.campaignId,
+        islandId: 0,
+        parentTeamConfigId: 'team-zeta-parent',
+        createdGeneration: 2,
+        trialBudgetGenerations: 2,
+        diagnosis: { summary: 'child team', plateauCategory: 'other', rationale: 'child rationale' },
+        patchCasDigest: seeded.patchDigest,
+      });
+      await seeded.store.releaseLease(lease);
+
+      await writeCampaignSnapshot({
+        store: seeded.store,
+        campaignId: seeded.campaignId,
+        outDir: bundleDir,
+        receiptSigningSecret: TEST_HMAC_SECRET,
+      });
+    } finally {
+      await seeded.store.close();
+    }
+
+    // Export -> verify -> import succeeds despite child ID < parent ID in the same generation
+    const stateDir = join(tempDir, 'state-ok');
+    const importClock = makeSteppingClock(LOW_MONO_MS);
+    const imported = await importCampaignSnapshot({
+      bundleDir,
+      stateDir,
+      receiptSigningSecret: TEST_HMAC_SECRET,
+      clock: importClock,
+    });
+    assert.equal(imported.campaignId, seeded.campaignId);
+    const resumed = await EvolutionCampaignStore.open({ campaignRoot: stateDir, createIfMissing: false, clock: importClock });
+    try {
+      const teams = await resumed.listTeamConfigs(seeded.campaignId);
+      assert.equal(teams.find(t => t.teamConfigId === 'team-alpha-child')?.parentTeamConfigId, 'team-zeta-parent');
+    } finally {
+      await resumed.close();
+    }
+
+    // Parent cycle in team_configs.jsonl is rejected on verifyCampaignSnapshot
+    const cycleDir = join(tempDir, 'snapshot-cycle');
+    cpSync(bundleDir, cycleDir, { recursive: true });
+    const cyclicRows = readJsonlMember(cycleDir, 'team_configs.jsonl').map(r =>
+      r['teamConfigId'] === 'team-zeta-parent'
+        ? { ...r, parentTeamConfigId: 'team-alpha-child' }
+        : r,
+    );
+    rewriteManifestMember(cycleDir, 'team_configs.jsonl', `${cyclicRows.map(r => JSON.stringify(r)).join('\n')}\n`);
+    await assertEvolutionErrorAsync(
+      () => verifyCampaignSnapshot({ bundleDir: cycleDir, receiptSigningSecret: TEST_HMAC_SECRET }),
+      'ARTIFACT_INVALID',
+    );
+
+    // Direct store.importCampaignState also rejects a parent cycle with EVOLUTION_SCHEMA_INVALID
+    const directRoot = join(tempDir, 'direct-cycle-store');
+    const directStore = await EvolutionCampaignStore.open({ campaignRoot: directRoot, clock: makeSteppingClock(LOW_MONO_MS) });
+    try {
+      const lease = await directStore.acquireLease('direct-cycle');
+      const manifest = parseEvolutionCampaignDocument(SINGLE_TARGET_CAMPAIGN_YAML);
+      await assertEvolutionErrorAsync(
+        () => directStore.importCampaignState(lease, {
+          campaign: {
+            campaignId: 'camp-cycle',
+            name: manifest.metadata.name,
+            status: 'paused',
+            stagePhase: 'single-target',
+            activeBucketId: null,
+            manifest,
+            manifestDigest: makeDigest(SINGLE_TARGET_CAMPAIGN_YAML),
+            baseRevision: 'a'.repeat(40),
+            lockHash: makeDigest('lock-cycle'),
+            driverConstraint: null,
+            currentGeneration: 0,
+            evaluationsUsed: 0,
+            preemptionsCount: 0,
+          },
+          islands: [],
+          teamConfigs: [
+            {
+              teamConfigId: 'team-a',
+              campaignId: 'camp-cycle',
+              islandId: 0,
+              parentTeamConfigId: 'team-b',
+              createdGeneration: 0,
+              status: 'trial',
+              trialBudgetGenerations: 2,
+              trialUsedGenerations: 0,
+              diagnosis: null,
+              patchCasDigest: null,
+              paretoAdvances: 0,
+              nicheDiscoveries: 0,
+            },
+            {
+              teamConfigId: 'team-b',
+              campaignId: 'camp-cycle',
+              islandId: 0,
+              parentTeamConfigId: 'team-a',
+              createdGeneration: 0,
+              status: 'trial',
+              trialBudgetGenerations: 2,
+              trialUsedGenerations: 0,
+              diagnosis: null,
+              patchCasDigest: null,
+              paretoAdvances: 0,
+              nicheDiscoveries: 0,
+            },
+          ],
+          individuals: [],
+          lineageEdges: [],
+          modelBanditArms: [],
+          scratchpadSnapshots: [],
+          snapshotDigest: makeDigest('snap-cycle'),
+        }),
+        'EVOLUTION_SCHEMA_INVALID',
+      );
+      await directStore.releaseLease(lease);
+    } finally {
+      await directStore.close();
+    }
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('snapshot & bundle: host_attested refusal/opt-in across snapshot APIs and mixed isolation refusal in bundle export', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'evo-snapshot-host-attested-'));
+  try {
+    const attestedRoot = join(tempDir, 'camp-attested');
+    const attested = await seedSnapshotCampaign(attestedRoot, {
+      clock: makeSteppingClock(HIGH_MONO_MS),
+      winReceipt: individualId => ({ operationId: `op-${individualId}`, isolation: 'host_attested' }),
+    });
+    const outDir = join(tempDir, 'snapshot-attested');
+    try {
+      await assertEvolutionErrorAsync(
+        () => writeCampaignSnapshot({
+          store: attested.store,
+          campaignId: attested.campaignId,
+          outDir,
+          receiptSigningSecret: TEST_HMAC_SECRET,
+        }),
+        'EXPORT_UNVERIFIED_FORBIDDEN',
+      );
+      assert.equal(existsSync(outDir), false);
+
+      const written = await writeCampaignSnapshot({
+        store: attested.store,
+        campaignId: attested.campaignId,
+        outDir,
+        allowHostAttested: true,
+        receiptSigningSecret: TEST_HMAC_SECRET,
+      });
+      assert.equal(written.receiptCount, 2);
+
+      await assertEvolutionErrorAsync(
+        () => verifyCampaignSnapshot({ bundleDir: outDir, receiptSigningSecret: TEST_HMAC_SECRET }),
+        'EXPORT_UNVERIFIED_FORBIDDEN',
+      );
+      const verified = await verifyCampaignSnapshot({
+        bundleDir: outDir,
+        allowHostAttested: true,
+        receiptSigningSecret: TEST_HMAC_SECRET,
+      });
+      assert.equal(verified.receiptCount, 2);
+
+      await assertEvolutionErrorAsync(
+        () => importCampaignSnapshot({
+          bundleDir: outDir,
+          stateDir: join(tempDir, 'state-refused'),
+          receiptSigningSecret: TEST_HMAC_SECRET,
+          clock: makeSteppingClock(LOW_MONO_MS),
+        }),
+        'EXPORT_UNVERIFIED_FORBIDDEN',
+      );
+      assert.equal(existsSync(join(tempDir, 'state-refused')), false);
+
+      const imported = await importCampaignSnapshot({
+        bundleDir: outDir,
+        stateDir: join(tempDir, 'state-allowed'),
+        allowHostAttested: true,
+        receiptSigningSecret: TEST_HMAC_SECRET,
+        clock: makeSteppingClock(LOW_MONO_MS),
+      });
+      assert.equal(imported.receiptCount, 2);
+    } finally {
+      await attested.store.close();
+    }
+
+    // Mixing docker and host_attested receipts in a single bundle export is refused
+    const mixedRoot = join(tempDir, 'camp-mixed-isolation');
+    const mixed = await seedSnapshotCampaign(mixedRoot, {
+      clock: makeSteppingClock(HIGH_MONO_MS),
+      winReceipt: individualId => ({
+        operationId: `op-${individualId}`,
+        isolation: individualId === 'ind-win-1' ? 'docker' : 'host_attested',
+      }),
+    });
+    try {
+      await assertEvolutionErrorAsync(
+        () => exportEvolutionBundle({
+          store: mixed.store,
+          campaignId: mixed.campaignId,
+          outputDir: join(tempDir, 'bundle-mixed'),
+          allowHostAttested: true,
+          receiptSigningSecret: TEST_HMAC_SECRET,
+        }),
+        'ARTIFACT_INVALID',
+      );
+    } finally {
+      await mixed.store.close();
+    }
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('snapshot: symlink refusal on outDir, bundleDir, stateDir, and snapshot members', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'evo-snapshot-symlink-'));
+  try {
+    const campaignRoot = join(tempDir, 'campaign');
+    const seeded = await seedSnapshotCampaign(campaignRoot, { clock: makeSteppingClock(HIGH_MONO_MS) });
+    const bundleDir = join(tempDir, 'snapshot-real');
+    try {
+      const realOut = join(tempDir, 'real-out');
+      mkdirSync(realOut);
+      const outLink = join(tempDir, 'out-link');
+      symlinkSync(realOut, outLink);
+      await assertEvolutionErrorAsync(
+        () => writeCampaignSnapshot({
+          store: seeded.store,
+          campaignId: seeded.campaignId,
+          outDir: outLink,
+          receiptSigningSecret: TEST_HMAC_SECRET,
+        }),
+        'EVOLUTION_SYMLINK_FORBIDDEN',
+      );
+
+      await writeCampaignSnapshot({
+        store: seeded.store,
+        campaignId: seeded.campaignId,
+        outDir: bundleDir,
+        receiptSigningSecret: TEST_HMAC_SECRET,
+      });
+    } finally {
+      await seeded.store.close();
+    }
+
+    const bundleLink = join(tempDir, 'bundle-link');
+    symlinkSync(bundleDir, bundleLink);
+    await assertEvolutionErrorAsync(
+      () => verifyCampaignSnapshot({ bundleDir: bundleLink, receiptSigningSecret: TEST_HMAC_SECRET }),
+      'EVOLUTION_SYMLINK_FORBIDDEN',
+    );
+
+    const realState = join(tempDir, 'real-state');
+    mkdirSync(realState);
+    const stateLink = join(tempDir, 'state-link');
+    symlinkSync(realState, stateLink);
+    await assertEvolutionErrorAsync(
+      () => importCampaignSnapshot({
+        bundleDir,
+        stateDir: stateLink,
+        receiptSigningSecret: TEST_HMAC_SECRET,
+        clock: makeSteppingClock(LOW_MONO_MS),
+      }),
+      'EVOLUTION_SYMLINK_FORBIDDEN',
+    );
+
+    // Symlinked snapshot member (manifest.json and campaign.json)
+    const memberSymlinkDir = join(tempDir, 'snapshot-member-symlink');
+    cpSync(bundleDir, memberSymlinkDir, { recursive: true });
+    const outsideCampaign = join(tempDir, 'outside-campaign.json');
+    writeFileSync(outsideCampaign, readFileSync(join(memberSymlinkDir, 'campaign.json')));
+    unlinkSync(join(memberSymlinkDir, 'campaign.json'));
+    symlinkSync(outsideCampaign, join(memberSymlinkDir, 'campaign.json'));
+    await assertEvolutionErrorAsync(
+      () => verifyCampaignSnapshot({ bundleDir: memberSymlinkDir, receiptSigningSecret: TEST_HMAC_SECRET }),
+      'EVOLUTION_SYMLINK_FORBIDDEN',
+    );
+
+    const manifestSymlinkDir = join(tempDir, 'snapshot-manifest-symlink');
+    cpSync(bundleDir, manifestSymlinkDir, { recursive: true });
+    const outsideManifest = join(tempDir, 'outside-manifest.json');
+    writeFileSync(outsideManifest, readFileSync(join(manifestSymlinkDir, 'manifest.json')));
+    unlinkSync(join(manifestSymlinkDir, 'manifest.json'));
+    symlinkSync(outsideManifest, join(manifestSymlinkDir, 'manifest.json'));
+    await assertEvolutionErrorAsync(
+      () => verifyCampaignSnapshot({ bundleDir: manifestSymlinkDir, receiptSigningSecret: TEST_HMAC_SECRET }),
+      'EVOLUTION_SYMLINK_FORBIDDEN',
+    );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('snapshot: prototype-pollution keys and forbidden modelId labels are rejected in snapshot JSON and JSONL', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'evo-snapshot-proto-'));
+  try {
+    const campaignRoot = join(tempDir, 'campaign');
+    const seeded = await seedSnapshotCampaign(campaignRoot, { clock: makeSteppingClock(HIGH_MONO_MS) });
+    const cleanBundle = join(tempDir, 'snapshot-clean');
+    try {
+      await writeCampaignSnapshot({
+        store: seeded.store,
+        campaignId: seeded.campaignId,
+        outDir: cleanBundle,
+        receiptSigningSecret: TEST_HMAC_SECRET,
+      });
+    } finally {
+      await seeded.store.close();
+    }
+
+    for (const badKey of ['__proto__', 'constructor', 'prototype']) {
+      // 1. Forbidden key in manifest.json
+      const badManifestDir = join(tempDir, `proto-manifest-${badKey}`);
+      cpSync(cleanBundle, badManifestDir, { recursive: true });
+      const rawManifest = readFileSync(join(badManifestDir, 'manifest.json'), 'utf8');
+      const pollutedManifest = `{"${badKey}":{"polluted":true},${rawManifest.slice(1)}`;
+      writeFileSync(join(badManifestDir, 'manifest.json'), pollutedManifest);
+      await assertEvolutionErrorAsync(
+        () => verifyCampaignSnapshot({ bundleDir: badManifestDir, receiptSigningSecret: TEST_HMAC_SECRET }),
+        'ARTIFACT_INVALID',
+      );
+
+      // 2. Forbidden key in individuals.jsonl
+      const badIndDir = join(tempDir, `proto-ind-${badKey}`);
+      cpSync(cleanBundle, badIndDir, { recursive: true });
+      const rawLines = readFileSync(join(badIndDir, 'individuals.jsonl'), 'utf8').split('\n').filter(Boolean);
+      rawLines[0] = `{"${badKey}":1,${rawLines[0]!.slice(1)}`;
+      rewriteManifestMember(badIndDir, 'individuals.jsonl', `${rawLines.join('\n')}\n`);
+      await assertEvolutionErrorAsync(
+        () => verifyCampaignSnapshot({ bundleDir: badIndDir, receiptSigningSecret: TEST_HMAC_SECRET }),
+        'ARTIFACT_INVALID',
+      );
+    }
+
+    // 3. Forbidden prototype key as bandit.json modelId
+    const badBanditDir = join(tempDir, 'proto-bandit-model');
+    cpSync(cleanBundle, badBanditDir, { recursive: true });
+    const arms = JSON.parse(readFileSync(join(badBanditDir, 'bandit.json'), 'utf8')) as Array<Record<string, unknown>>;
+    arms[0] = { ...arms[0]!, modelId: '__proto__' };
+    rewriteManifestMember(badBanditDir, 'bandit.json', JSON.stringify(arms));
+    await assertEvolutionErrorAsync(
+      () => verifyCampaignSnapshot({ bundleDir: badBanditDir, receiptSigningSecret: TEST_HMAC_SECRET }),
+      'ARTIFACT_INVALID',
+    );
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }

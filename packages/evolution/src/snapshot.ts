@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { lstat, mkdir, readdir, rm } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   SecretScrubber,
@@ -23,20 +24,23 @@ import {
   SAFE_ID_RE,
   SHA256_HEX_RE,
   assertCleanSecretText,
-  assertIndividualArtifactsBoundToReceipt,
   assertNoSymlinkPath,
+  assertWritableOutputDir,
   compareUtf16,
   createNullRecord,
   decodeUtf8Strict,
   ensureDirectoryChainNoSymlink,
+  expectRecord,
+  isTextualArtifact,
   makeDigest,
-  parseAndVerifyReceiptBytes,
   parseDigestValue,
   publishStagingDirectoryAtomically,
   readVerifiedCasBlob,
   readVerifiedRegularFileNoFollow,
   sha256Hex,
+  sortTeamConfigsTopologically,
   validateAbsoluteFilesystemPath,
+  verifyIndividualReceiptBytes,
   verifyNonSymlinkDirectoryFd,
   writeNewFileNoFollow,
 } from './bundle-fs.js';
@@ -52,6 +56,7 @@ import {
   parseStructuredFindingsJson,
   parseTeamDiagnosisValue,
   type NullProtoJson,
+  type ParseNullProtoJsonOptions,
 } from './schema.js';
 import { CAMPAIGN_SQLITE_FILENAME, DEFAULT_CAMPAIGN_CLOCK, EvolutionCampaignStore } from './store.js';
 import {
@@ -68,9 +73,11 @@ import {
   type IndividualStatus,
   type IslandRecord,
   type LineageEdgeRecord,
+  type LineageRole,
   type ModelBanditArmRecord,
   type ScratchpadSnapshotRecord,
   type TeamConfigRecord,
+  type TeamConfigStatus,
   type TeamPatchDiagnosis,
 } from './types.js';
 
@@ -81,8 +88,15 @@ export const CAMPAIGN_SNAPSHOT_JSON_MEDIA_TYPE = 'application/json' as const;
 export const CAMPAIGN_SNAPSHOT_SCRATCHPAD_MEDIA_TYPE = 'text/markdown' as const;
 
 const MAX_SNAPSHOT_MANIFEST_BYTES = 1_048_576;
+const MAX_SNAPSHOT_MEMBERS = 16_384;
+const MAX_SNAPSHOT_MANIFEST_NODES = 131_072;
 const MAX_SNAPSHOT_MEMBER_BYTES = 16_777_216; // 16 MiB per JSON / JSONL member
 const MODEL_LABEL_RE = /^[\x21-\x7E]{1,128}$/;
+
+const SNAPSHOT_MANIFEST_PARSE_OPTIONS: ParseNullProtoJsonOptions = Object.freeze({
+  maxCollection: MAX_SNAPSHOT_MEMBERS,
+  maxNodes: MAX_SNAPSHOT_MANIFEST_NODES,
+});
 
 const CAMPAIGN_STATUSES = ['active', 'paused', 'completed', 'failed'] as const;
 const STAGE_PHASES = ['single-target', 'specialist', 'portfolio'] as const;
@@ -244,6 +258,14 @@ export interface ImportCampaignSnapshotResult {
   readonly blobCount: number;
 }
 
+interface ResolvedSnapshotOptions {
+  readonly scrubber: SecretScrubber;
+  readonly allowSyntheticProbe: boolean;
+  readonly allowHostAttested: boolean;
+  readonly maxBlobBytes: number;
+  readonly receiptSigningSecret: string | undefined;
+}
+
 interface VerifiedCampaignSnapshot {
   readonly bundleDir: string;
   readonly manifest: CampaignSnapshotManifestV1;
@@ -268,30 +290,6 @@ function invalid(message: string, path: string): never {
   throw new EvolutionError('ARTIFACT_INVALID', message, path);
 }
 
-function expectObject(
-  value: NullProtoJson | undefined,
-  allowedKeys: ReadonlySet<string>,
-  requiredKeys: readonly string[],
-  path: string,
-): Record<string, NullProtoJson> {
-  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
-    invalid('expected object record', path);
-  }
-  const obj = value as Record<string, NullProtoJson>;
-  for (const key of Object.keys(obj)) {
-    if (!Object.hasOwn(obj, key)) continue;
-    if (FORBIDDEN_PROTOTYPE_KEYS.has(key) || !allowedKeys.has(key)) {
-      invalid(`unknown or forbidden field "${key}"`, `${path}/${key}`);
-    }
-  }
-  for (const req of requiredKeys) {
-    if (!Object.hasOwn(obj, req) || obj[req] === undefined) {
-      invalid(`missing required field "${req}"`, `${path}/${req}`);
-    }
-  }
-  return obj;
-}
-
 function expectString(value: NullProtoJson | undefined, minLen: number, maxLen: number, path: string): string {
   if (typeof value !== 'string') invalid('expected string', path);
   if (value.length < minLen || value.length > maxLen || LONE_SURROGATE_RE.test(value)) {
@@ -312,6 +310,14 @@ function expectSafeId(value: NullProtoJson | undefined, path: string): string {
 
 function expectNullableSafeId(value: NullProtoJson | undefined, path: string): string | null {
   return value === null || value === undefined ? null : expectSafeId(value, path);
+}
+
+function expectModelLabel(value: NullProtoJson | undefined, path: string): string {
+  const s = expectString(value, 1, 128, path);
+  if (FORBIDDEN_PROTOTYPE_KEYS.has(s) || !MODEL_LABEL_RE.test(s)) {
+    invalid(`invalid modelId "${s}"`, path);
+  }
+  return s;
 }
 
 function expectInteger(value: NullProtoJson | undefined, min: number, max: number, path: string): number {
@@ -336,6 +342,17 @@ function expectNullableFinite(value: NullProtoJson | undefined, path: string): n
   return value === null || value === undefined ? null : expectFinite(value, path);
 }
 
+function expectSignedFinite(value: NullProtoJson | undefined, path: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || Object.is(value, -0)) {
+    invalid('expected finite non-negative-zero number', path);
+  }
+  return value;
+}
+
+function expectNullableSignedFinite(value: NullProtoJson | undefined, path: string): number | null {
+  return value === null || value === undefined ? null : expectSignedFinite(value, path);
+}
+
 function expectBoolean(value: NullProtoJson | undefined, path: string): boolean {
   if (typeof value !== 'boolean') invalid('expected boolean', path);
   return value;
@@ -356,9 +373,14 @@ function expectNullableDigest(value: NullProtoJson | undefined, path: string): D
   return value === null || value === undefined ? null : parseDigestValue(value, 'ARTIFACT_INVALID', path);
 }
 
-function parseJsonMember(text: string, diagPath: string, maxBytes: number): NullProtoJson {
+function parseJsonMember(
+  text: string,
+  diagPath: string,
+  maxBytes: number,
+  parseOptions?: ParseNullProtoJsonOptions,
+): NullProtoJson {
   try {
-    return parseNullProtoJson(text, maxBytes, diagPath);
+    return parseNullProtoJson(text, maxBytes, diagPath, parseOptions);
   } catch (err: unknown) {
     throw new EvolutionError(
       'ARTIFACT_INVALID',
@@ -388,7 +410,7 @@ function parseManifest(obj: Record<string, NullProtoJson>, path: string): Campai
     invalid(`manifest.json must have kind: "${CAMPAIGN_SNAPSHOT_KIND}" and version: ${CAMPAIGN_SNAPSHOT_VERSION}`, path);
   }
   const campaignId = expectSafeId(obj['campaignId'], `${path}/campaignId`);
-  const genObj = expectObject(obj['generations'], GENERATIONS_KEYS, ['min', 'max'], `${path}/generations`);
+  const genObj = expectRecord(obj['generations'], GENERATIONS_KEYS, ['min', 'max'], 'ARTIFACT_INVALID', `${path}/generations`);
   const min = expectInteger(genObj['min'], 0, Number.MAX_SAFE_INTEGER, `${path}/generations/min`);
   const max = expectInteger(genObj['max'], min, Number.MAX_SAFE_INTEGER, `${path}/generations/max`);
   let parentDigest: Digest | undefined;
@@ -398,11 +420,14 @@ function parseManifest(obj: Record<string, NullProtoJson>, path: string): Campai
   if (!Array.isArray(obj['members']) || obj['members'].length === 0) {
     invalid('members must be a non-empty array', `${path}/members`);
   }
+  if (obj['members'].length > MAX_SNAPSHOT_MEMBERS) {
+    invalid(`members exceeds maximum count ${MAX_SNAPSHOT_MEMBERS}`, `${path}/members`);
+  }
   const seenPaths = new Set<string>();
   const members: BundleMemberDigest[] = [];
   for (let i = 0; i < obj['members'].length; i++) {
     const mPath = `${path}/members/${i}`;
-    const mObj = expectObject(obj['members'][i], MEMBER_KEYS, ['path', 'digest', 'byteLength'], mPath);
+    const mObj = expectRecord(obj['members'][i], MEMBER_KEYS, ['path', 'digest', 'byteLength'], 'ARTIFACT_INVALID', mPath);
     const relPath = expectString(mObj['path'], 1, 512, `${mPath}/path`);
     if (!validateRelativePath(relPath).ok || !isAllowedMemberPath(relPath)) {
       invalid(`invalid snapshot member path "${relPath}"`, `${mPath}/path`);
@@ -435,15 +460,13 @@ function parseManifest(obj: Record<string, NullProtoJson>, path: string): Campai
   out.generations = Object.freeze({ min, max });
   if (parentDigest !== undefined) out.parentDigest = parentDigest;
   out.members = Object.freeze(members.sort((a, b) => compareUtf16(a.path, b.path)));
-  return out as CampaignSnapshotManifestV1;
+  return out;
 }
 
 function isAllowedMemberPath(relPath: string): boolean {
   if (REQUIRED_MEMBERS.includes(relPath)) return true;
-  const blob = /^blobs\/sha256\/([0-9a-f]{64})$/.exec(relPath);
-  if (blob !== null) return true;
-  const scratchpad = /^scratchpad\/([0-9a-f]{64})\.md$/.exec(relPath);
-  if (scratchpad !== null) return true;
+  if (/^blobs\/sha256\/([0-9a-f]{64})$/.test(relPath)) return true;
+  if (/^scratchpad\/([0-9a-f]{64})\.md$/.test(relPath)) return true;
   const receipt = /^receipts\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.verdict\.json$/.exec(relPath);
   return receipt !== null && receipt[1] !== '.' && receipt[1] !== '..';
 }
@@ -452,7 +475,11 @@ function scratchpadPath(hex: string): string {
   return `scratchpad/${hex}.md`;
 }
 
-function parseCampaign(obj: Record<string, NullProtoJson>, path: string): SnapshotCampaignRecordV1 {
+function parseCampaign(
+  obj: Record<string, NullProtoJson>,
+  path: string,
+  scrubber: SecretScrubber,
+): SnapshotCampaignRecordV1 {
   const campaignId = expectSafeId(obj['campaignId'], `${path}/campaignId`);
   const manifestValue = obj['manifest'];
   if (manifestValue === null || typeof manifestValue !== 'object' || Array.isArray(manifestValue)) {
@@ -460,8 +487,9 @@ function parseCampaign(obj: Record<string, NullProtoJson>, path: string): Snapsh
   }
   let manifest: EvolutionCampaignManifest;
   try {
-    manifest = parseEvolutionCampaignDocument(manifestValue);
+    manifest = parseEvolutionCampaignDocument(manifestValue, { scrubber });
   } catch (err: unknown) {
+    if (err instanceof EvolutionError && err.code === 'SECRET_LEAK_DETECTED') throw err;
     throw new EvolutionError(
       'ARTIFACT_INVALID',
       `invalid ${path}/manifest: ${err instanceof Error ? err.message : String(err)}`,
@@ -500,19 +528,49 @@ function parseCampaign(obj: Record<string, NullProtoJson>, path: string): Snapsh
   out.currentGeneration = expectInteger(obj['currentGeneration'], 0, Number.MAX_SAFE_INTEGER, `${path}/currentGeneration`);
   out.evaluationsUsed = expectInteger(obj['evaluationsUsed'], 0, Number.MAX_SAFE_INTEGER, `${path}/evaluationsUsed`);
   out.preemptionsCount = expectInteger(obj['preemptionsCount'], 0, Number.MAX_SAFE_INTEGER, `${path}/preemptionsCount`);
-  return out as SnapshotCampaignRecordV1;
+  return out;
 }
 
-function parseIndividual(obj: Record<string, NullProtoJson>, path: string): SnapshotIndividualRecordV1 {
-  const out = createNullRecord<Record<string, unknown>>();
+function parseIndividual(
+  obj: Record<string, NullProtoJson>,
+  path: string,
+  scrubber: SecretScrubber,
+): SnapshotIndividualRecordV1 {
+  const out = createNullRecord<{
+    individualId: string;
+    campaignId: string;
+    islandId: number;
+    generation: number;
+    bucketId: string | null;
+    teamConfigId: string;
+    modelId: string;
+    trackId: string | null;
+    mutationKind: IndividualMutationKind;
+    status: IndividualStatus;
+    failureReason: string | null;
+    nicheKey: string | null;
+    paretoRank: number | null;
+    crowdingDistance: number | null;
+    crowdingIsBoundary: boolean;
+    scalarFitness: number | null;
+    offspringCount: number;
+    codeSliceCasDigest: Digest | null;
+    evidenceDigest: Digest | null;
+    receipt: Digest | null;
+    outputArtifacts: readonly ArtifactRef[];
+    metrics: Readonly<Record<string, number>>;
+    bucketMetrics?: readonly BucketMetricEntry[];
+    hardwareDiagnostics?: HardwareDiagnostics;
+    hardwareProvenance?: HardwareProvenance;
+    findings?: readonly StructuredFinding[];
+  }>();
   out.individualId = expectSafeId(obj['individualId'], `${path}/individualId`);
   out.campaignId = expectSafeId(obj['campaignId'], `${path}/campaignId`);
   out.islandId = expectInteger(obj['islandId'], 0, 15, `${path}/islandId`);
   out.generation = expectInteger(obj['generation'], 0, Number.MAX_SAFE_INTEGER, `${path}/generation`);
   out.bucketId = expectNullableString(obj['bucketId'], 1, 128, `${path}/bucketId`);
   out.teamConfigId = expectSafeId(obj['teamConfigId'], `${path}/teamConfigId`);
-  out.modelId = expectString(obj['modelId'], 1, 128, `${path}/modelId`);
-  if (!MODEL_LABEL_RE.test(out.modelId as string)) invalid('modelId must be printable ASCII', `${path}/modelId`);
+  out.modelId = expectModelLabel(obj['modelId'], `${path}/modelId`);
   out.trackId = expectNullableString(obj['trackId'], 1, 128, `${path}/trackId`);
   out.mutationKind = expectEnum(obj['mutationKind'], MUTATION_KINDS, `${path}/mutationKind`);
   out.status = expectEnum(obj['status'], INDIVIDUAL_STATUSES, `${path}/status`);
@@ -526,25 +584,25 @@ function parseIndividual(obj: Record<string, NullProtoJson>, path: string): Snap
   }
   out.crowdingIsBoundary = crowdingIsBoundary;
   out.crowdingDistance = crowdingDistance;
-  out.scalarFitness = expectNullableFinite(obj['scalarFitness'], `${path}/scalarFitness`);
+  out.scalarFitness = expectNullableSignedFinite(obj['scalarFitness'], `${path}/scalarFitness`);
   out.offspringCount = expectInteger(obj['offspringCount'], 0, Number.MAX_SAFE_INTEGER, `${path}/offspringCount`);
   out.codeSliceCasDigest = expectNullableDigest(obj['codeSliceCasDigest'], `${path}/codeSliceCasDigest`);
   out.evidenceDigest = expectNullableDigest(obj['evidenceDigest'], `${path}/evidenceDigest`);
   out.receipt = expectNullableDigest(obj['receipt'], `${path}/receipt`);
   try {
-    out.outputArtifacts = parseArtifactRefsJson(obj['outputArtifacts'] as unknown as readonly ArtifactRef[], `${path}/outputArtifacts`);
-    out.metrics = parseMetricsRecordJson(obj['metrics'] as Readonly<Record<string, number>>, `${path}/metrics`);
+    out.outputArtifacts = parseArtifactRefsJson(obj['outputArtifacts'], `${path}/outputArtifacts`);
+    out.metrics = parseMetricsRecordJson(obj['metrics'], `${path}/metrics`);
     if (obj['bucketMetrics'] !== undefined && obj['bucketMetrics'] !== null) {
-      out.bucketMetrics = parseBucketMetricsJson(obj['bucketMetrics'] as unknown as readonly BucketMetricEntry[]);
+      out.bucketMetrics = parseBucketMetricsJson(obj['bucketMetrics'], scrubber);
     }
     if (obj['hardwareDiagnostics'] !== undefined && obj['hardwareDiagnostics'] !== null) {
-      out.hardwareDiagnostics = parseHardwareDiagnosticsJson(obj['hardwareDiagnostics'] as unknown as HardwareDiagnostics);
+      out.hardwareDiagnostics = parseHardwareDiagnosticsJson(obj['hardwareDiagnostics'], scrubber);
     }
     if (obj['hardwareProvenance'] !== undefined && obj['hardwareProvenance'] !== null) {
-      out.hardwareProvenance = parseHardwareProvenanceJson(obj['hardwareProvenance'] as unknown as HardwareProvenance, `${path}/hardwareProvenance`);
+      out.hardwareProvenance = parseHardwareProvenanceJson(obj['hardwareProvenance'], `${path}/hardwareProvenance`);
     }
     if (obj['findings'] !== undefined && obj['findings'] !== null) {
-      out.findings = parseStructuredFindingsJson(obj['findings'] as unknown as readonly StructuredFinding[], `${path}/findings`);
+      out.findings = parseStructuredFindingsJson(obj['findings'], `${path}/findings`);
     }
   } catch (err: unknown) {
     if (err instanceof EvolutionError && err.code === 'SECRET_LEAK_DETECTED') throw err;
@@ -554,11 +612,20 @@ function parseIndividual(obj: Record<string, NullProtoJson>, path: string): Snap
       path,
     );
   }
-  return out as unknown as SnapshotIndividualRecordV1;
+  return out;
 }
 
 function parseIsland(obj: Record<string, NullProtoJson>, path: string): IslandRecord {
-  const out = createNullRecord<Record<string, unknown>>();
+  const out = createNullRecord<{
+    campaignId: string;
+    islandId: number;
+    activeTeamConfigId: string;
+    currentGeneration: number;
+    consecutiveNoGainGenerations: number;
+    consecutivePathologyRuns: number;
+    lastHypervolume: number;
+    bestRooflineHeadroom: number | null;
+  }>();
   out.campaignId = expectSafeId(obj['campaignId'], `${path}/campaignId`);
   out.islandId = expectInteger(obj['islandId'], 0, 15, `${path}/islandId`);
   out.activeTeamConfigId = expectSafeId(obj['activeTeamConfigId'], `${path}/activeTeamConfigId`);
@@ -567,12 +634,12 @@ function parseIsland(obj: Record<string, NullProtoJson>, path: string): IslandRe
   out.consecutivePathologyRuns = expectInteger(obj['consecutivePathologyRuns'], 0, Number.MAX_SAFE_INTEGER, `${path}/consecutivePathologyRuns`);
   out.lastHypervolume = expectFinite(obj['lastHypervolume'], `${path}/lastHypervolume`);
   out.bestRooflineHeadroom = expectNullableFinite(obj['bestRooflineHeadroom'], `${path}/bestRooflineHeadroom`);
-  return out as unknown as IslandRecord;
+  return out;
 }
 
 function parseTeamDiagnosis(value: NullProtoJson | undefined, path: string): TeamPatchDiagnosis | null {
   if (value === null || value === undefined) return null;
-  const obj = expectObject(value, DIAGNOSIS_KEYS, ['summary', 'plateauCategory', 'rationale'], path);
+  const obj = expectRecord(value, DIAGNOSIS_KEYS, ['summary', 'plateauCategory', 'rationale'], 'ARTIFACT_INVALID', path);
   try {
     return parseTeamDiagnosisValue(obj, path);
   } catch (err: unknown) {
@@ -581,7 +648,20 @@ function parseTeamDiagnosis(value: NullProtoJson | undefined, path: string): Tea
 }
 
 function parseTeamConfig(obj: Record<string, NullProtoJson>, path: string): TeamConfigRecord {
-  const out = createNullRecord<Record<string, unknown>>();
+  const out = createNullRecord<{
+    teamConfigId: string;
+    campaignId: string;
+    islandId: number;
+    parentTeamConfigId: string | null;
+    createdGeneration: number;
+    status: TeamConfigStatus;
+    trialBudgetGenerations: number;
+    trialUsedGenerations: number;
+    diagnosis: TeamPatchDiagnosis | null;
+    patchCasDigest: Digest | null;
+    paretoAdvances: number;
+    nicheDiscoveries: number;
+  }>();
   out.teamConfigId = expectSafeId(obj['teamConfigId'], `${path}/teamConfigId`);
   out.campaignId = expectSafeId(obj['campaignId'], `${path}/campaignId`);
   out.islandId = expectInteger(obj['islandId'], 0, 15, `${path}/islandId`);
@@ -594,11 +674,18 @@ function parseTeamConfig(obj: Record<string, NullProtoJson>, path: string): Team
   out.patchCasDigest = expectNullableDigest(obj['patchCasDigest'], `${path}/patchCasDigest`);
   out.paretoAdvances = expectInteger(obj['paretoAdvances'], 0, Number.MAX_SAFE_INTEGER, `${path}/paretoAdvances`);
   out.nicheDiscoveries = expectInteger(obj['nicheDiscoveries'], 0, Number.MAX_SAFE_INTEGER, `${path}/nicheDiscoveries`);
-  return out as unknown as TeamConfigRecord;
+  return out;
 }
 
 function parseLineageEdge(obj: Record<string, NullProtoJson>, path: string): LineageEdgeRecord {
-  const out = createNullRecord<Record<string, unknown>>();
+  const out = createNullRecord<{
+    campaignId: string;
+    childIndividualId: string;
+    parentIndividualId: string;
+    role: LineageRole;
+    sourceIslandId: number;
+    createdGeneration: number;
+  }>();
   out.campaignId = expectSafeId(obj['campaignId'], `${path}/campaignId`);
   out.childIndividualId = expectSafeId(obj['childIndividualId'], `${path}/childIndividualId`);
   out.parentIndividualId = expectSafeId(obj['parentIndividualId'], `${path}/parentIndividualId`);
@@ -606,22 +693,37 @@ function parseLineageEdge(obj: Record<string, NullProtoJson>, path: string): Lin
   out.role = expectEnum(obj['role'], LINEAGE_ROLES, `${path}/role`);
   out.sourceIslandId = expectInteger(obj['sourceIslandId'], 0, 15, `${path}/sourceIslandId`);
   out.createdGeneration = expectInteger(obj['createdGeneration'], 0, Number.MAX_SAFE_INTEGER, `${path}/createdGeneration`);
-  return out as unknown as LineageEdgeRecord;
+  return out;
 }
 
 function parseBanditArm(obj: Record<string, NullProtoJson>, path: string): ModelBanditArmRecord {
-  const out = createNullRecord<Record<string, unknown>>();
+  const out = createNullRecord<{
+    campaignId: string;
+    modelId: string;
+    pullCount: number;
+    totalReward: number;
+    meanReward: number;
+    lastPulledGeneration: number | null;
+  }>();
   out.campaignId = expectSafeId(obj['campaignId'], `${path}/campaignId`);
-  out.modelId = expectString(obj['modelId'], 1, 128, `${path}/modelId`);
+  out.modelId = expectModelLabel(obj['modelId'], `${path}/modelId`);
   out.pullCount = expectInteger(obj['pullCount'], 0, Number.MAX_SAFE_INTEGER, `${path}/pullCount`);
   out.totalReward = expectFinite(obj['totalReward'], `${path}/totalReward`);
   out.meanReward = expectFinite(obj['meanReward'], `${path}/meanReward`);
   out.lastPulledGeneration = expectNullableInteger(obj['lastPulledGeneration'], 0, Number.MAX_SAFE_INTEGER, `${path}/lastPulledGeneration`);
-  return out as unknown as ModelBanditArmRecord;
+  return out;
 }
 
 function parseScratchpad(obj: Record<string, NullProtoJson>, path: string): SnapshotScratchpadRecordV1 {
-  const out = createNullRecord<Record<string, unknown>>();
+  const out = createNullRecord<{
+    snapshotId: string;
+    campaignId: string;
+    generation: number;
+    casDigest: Digest;
+    byteLength: number;
+    topGainsCount: number;
+    failurePatternsCount: number;
+  }>();
   out.snapshotId = expectSafeId(obj['snapshotId'], `${path}/snapshotId`);
   out.campaignId = expectSafeId(obj['campaignId'], `${path}/campaignId`);
   out.generation = expectInteger(obj['generation'], 0, Number.MAX_SAFE_INTEGER, `${path}/generation`);
@@ -629,15 +731,47 @@ function parseScratchpad(obj: Record<string, NullProtoJson>, path: string): Snap
   out.byteLength = expectInteger(obj['byteLength'], 0, SCRATCHPAD_MAX_BYTES, `${path}/byteLength`);
   out.topGainsCount = expectInteger(obj['topGainsCount'], 0, Number.MAX_SAFE_INTEGER, `${path}/topGainsCount`);
   out.failurePatternsCount = expectInteger(obj['failurePatternsCount'], 0, Number.MAX_SAFE_INTEGER, `${path}/failurePatternsCount`);
-  return out as unknown as SnapshotScratchpadRecordV1;
+  return out;
 }
 
 // ---------------------------------------------------------------------------
-// Serialization (deterministic canonical JSON; no timestamps)
+// Serialization & shared helpers (deterministic canonical JSON; no timestamps)
 // ---------------------------------------------------------------------------
 
 function serializeJsonl(records: readonly object[]): string {
   return records.length === 0 ? '' : `${records.map(r => canonicalizeJson(r)).join('\n')}\n`;
+}
+
+function computeGenerationRange(
+  individuals: readonly Pick<IndividualRecord, 'generation'>[],
+): { readonly min: number; readonly max: number } {
+  if (individuals.length === 0) return Object.freeze({ min: 0, max: 0 });
+  let min = individuals[0]!.generation;
+  let max = min;
+  for (let i = 1; i < individuals.length; i++) {
+    const gen = individuals[i]!.generation;
+    if (gen < min) min = gen;
+    if (gen > max) max = gen;
+  }
+  return Object.freeze({ min, max });
+}
+
+function toCampaignV1(campaign: CampaignRecord): SnapshotCampaignRecordV1 {
+  return {
+    campaignId: campaign.campaignId,
+    name: campaign.name,
+    status: campaign.status,
+    stagePhase: campaign.stagePhase,
+    activeBucketId: campaign.activeBucketId,
+    manifest: campaign.manifest,
+    manifestDigest: campaign.manifestDigest,
+    baseRevision: campaign.baseRevision,
+    lockHash: campaign.lockHash,
+    driverConstraint: campaign.driverConstraint,
+    currentGeneration: campaign.currentGeneration,
+    evaluationsUsed: campaign.evaluationsUsed,
+    preemptionsCount: campaign.preemptionsCount,
+  };
 }
 
 /** `crowdingDistance: +Infinity` becomes `crowdingIsBoundary: true`; `verdictReceiptCasDigest` becomes `receipt`. */
@@ -668,7 +802,7 @@ function toIndividualV1(ind: IndividualRecord, receipt: Digest | null): Snapshot
     metrics: ind.metrics,
     ...(ind.bucketMetrics !== undefined ? { bucketMetrics: ind.bucketMetrics } : {}),
     ...(ind.hardwareDiagnostics !== undefined ? { hardwareDiagnostics: ind.hardwareDiagnostics } : {}),
-    ...(ind.hardwareProvenance !== undefined ? { hardwareProvenance: ind.hardwareProvenance } : {}),
+    ...(receipt !== null && ind.hardwareProvenance !== undefined ? { hardwareProvenance: ind.hardwareProvenance } : {}),
     ...(ind.findings !== undefined ? { findings: ind.findings } : {}),
   };
 }
@@ -706,27 +840,7 @@ function peekReceiptStatus(rawBytes: Uint8Array, individualId: string): string {
   return status;
 }
 
-async function readVerifiedCasBlobIfExists(
-  campaignRoot: string,
-  digestHex: string,
-  maxBlobBytes: number,
-): Promise<number | null> {
-  try {
-    const bytes = await readVerifiedCasBlob(campaignRoot, digestHex, { maxBytes: maxBlobBytes });
-    return bytes.byteLength;
-  } catch (err: unknown) {
-    if (err instanceof EvolutionError && err.code === 'ARTIFACT_MISSING') return null;
-    throw err;
-  }
-}
-
-function resolveOptions(options: CampaignSnapshotCommonOptions): {
-  readonly scrubber: SecretScrubber;
-  readonly allowSyntheticProbe: boolean;
-  readonly allowHostAttested: boolean;
-  readonly maxBlobBytes: number;
-  readonly receiptSigningSecret: string | undefined;
-} {
+function resolveOptions(options: CampaignSnapshotCommonOptions): ResolvedSnapshotOptions {
   if (!options || typeof options !== 'object') {
     throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'campaign snapshot options must be an object');
   }
@@ -756,26 +870,7 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
   const overwrite = options.overwrite !== false;
   const campaignRoot = options.store.campaignRoot;
 
-  const outDir = validateAbsoluteFilesystemPath(options.outDir, 'outDir');
-  await assertNoSymlinkPath(outDir, { checkLeaf: true, diagPath: outDir });
-  const preOutStat = await lstat(outDir).catch((err: NodeJS.ErrnoException) => {
-    if (err.code === 'ENOENT') return null;
-    if (err.code === 'ELOOP') {
-      throw new EvolutionError('EVOLUTION_SYMLINK_FORBIDDEN', `symlink forbidden at outDir: ${outDir}`, outDir);
-    }
-    throw err;
-  });
-  if (preOutStat !== null) {
-    if (preOutStat.isSymbolicLink()) {
-      throw new EvolutionError('EVOLUTION_SYMLINK_FORBIDDEN', `outDir cannot be a symlink: ${outDir}`, outDir);
-    }
-    if (!preOutStat.isDirectory()) {
-      throw new EvolutionError('ARTIFACT_INVALID', `outDir exists and is not a directory: ${outDir}`, outDir);
-    }
-    if (!overwrite) {
-      throw new EvolutionError('EVOLUTION_CONFLICT', `outDir already exists: ${outDir}`, outDir);
-    }
-  }
+  const outDir = await assertWritableOutputDir(options.outDir, 'outDir', overwrite);
 
   const campaign = await options.store.getCampaign(options.campaignId);
   if (!campaign) {
@@ -807,29 +902,68 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
   const banditArms = await options.store.listModelBanditArms(options.campaignId);
   const scratchpads = await options.store.listScratchpadSnapshots(options.campaignId);
 
-  // Receipts: only approved verdicts travel; every other stored verdict exports as receipt: null.
+  // Receipts: only approved verdicts on passed individuals travel; all others export as receipt: null.
   const receiptBytes = new Map<string, Buffer>();
   const blobByteLengths = new Map<string, number>();
+  const textCheckedBlobs = new Set<string>();
   const scratchpadByteLengths = new Map<string, number>();
-  const requireCasBlob = async (digest: Digest, memberPath: string): Promise<number> => {
-    const byteLength = await readVerifiedCasBlobIfExists(campaignRoot, digest.hex, resolved.maxBlobBytes);
-    if (byteLength === null) {
-      throw new EvolutionError('ARTIFACT_MISSING', `CAS blob ${digest.hex} not found in campaign store`, memberPath);
-    }
-    return byteLength;
+
+  const scanTextBlob = (bytes: Buffer, diagPath: string): void => {
+    assertCleanSecretText(decodeUtf8Strict(bytes, diagPath), resolved.scrubber, diagPath);
   };
-  const requireBlob = async (digest: Digest): Promise<void> => {
-    blobByteLengths.set(digest.hex, await requireCasBlob(digest, `/blobs/sha256/${digest.hex}`));
+
+  const requireBlob = async (digest: Digest, textual: boolean, expectedByteLength?: number): Promise<void> => {
+    const diagPath = `/blobs/sha256/${digest.hex}`;
+    const existing = blobByteLengths.get(digest.hex);
+    if (existing !== undefined) {
+      if (expectedByteLength !== undefined && existing !== expectedByteLength) {
+        throw new EvolutionError('ARTIFACT_INVALID', `conflicting byteLength for CAS blob ${digest.hex}`, diagPath);
+      }
+      if (!textual || textCheckedBlobs.has(digest.hex)) return;
+    }
+    const bytes = await readVerifiedCasBlob(campaignRoot, digest.hex, {
+      ...(expectedByteLength !== undefined ? { expectedByteLength } : {}),
+      maxBytes: resolved.maxBlobBytes,
+    });
+    if (textual) {
+      scanTextBlob(bytes, diagPath);
+      textCheckedBlobs.add(digest.hex);
+    }
+    blobByteLengths.set(digest.hex, bytes.byteLength);
+  };
+
+  const includeBlobIfExists = async (digest: Digest, textual: boolean, expectedByteLength: number): Promise<void> => {
+    const diagPath = `/blobs/sha256/${digest.hex}`;
+    const existing = blobByteLengths.get(digest.hex);
+    if (existing !== undefined) {
+      if (existing !== expectedByteLength) {
+        throw new EvolutionError('ARTIFACT_INVALID', `conflicting byteLength for CAS blob ${digest.hex}`, diagPath);
+      }
+      if (!textual || textCheckedBlobs.has(digest.hex)) return;
+    }
+    let bytes: Buffer;
+    try {
+      bytes = await readVerifiedCasBlob(campaignRoot, digest.hex, {
+        expectedByteLength,
+        maxBytes: resolved.maxBlobBytes,
+      });
+    } catch (err: unknown) {
+      if (err instanceof EvolutionError && err.code === 'ARTIFACT_MISSING') return;
+      throw err;
+    }
+    if (textual) {
+      scanTextBlob(bytes, diagPath);
+      textCheckedBlobs.add(digest.hex);
+    }
+    blobByteLengths.set(digest.hex, bytes.byteLength);
   };
 
   const individualDocs: SnapshotIndividualRecordV1[] = [];
-  let minGeneration = 0;
-  let maxGeneration = 0;
   for (const ind of individuals) {
     const { codeSliceCasDigest, verdictReceiptCasDigest } = ind;
-    if (codeSliceCasDigest !== null) await requireBlob(codeSliceCasDigest);
+    if (codeSliceCasDigest !== null) await requireBlob(codeSliceCasDigest, true);
     let receipt: Digest | null = null;
-    if (verdictReceiptCasDigest !== null) {
+    if (ind.status === 'passed' && verdictReceiptCasDigest !== null) {
       if (!SAFE_FILENAME_ID_RE.test(ind.individualId) || ind.individualId === '.' || ind.individualId === '..') {
         throw new EvolutionError('ARTIFACT_INVALID', `unsafe individualId for receipt filename: "${ind.individualId}"`);
       }
@@ -844,8 +978,7 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
             '/receiptSigningSecret',
           );
         }
-        const parsed = await parseAndVerifyReceiptBytes(rawBytes, {
-          individualId: ind.individualId,
+        const parsed = await verifyIndividualReceiptBytes(rawBytes, ind, {
           expectedLockHash: campaign.lockHash,
           expectedTargetCellId: campaign.manifest.spec.targetCellId,
           allowSyntheticProbe: resolved.allowSyntheticProbe,
@@ -853,23 +986,11 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
           receiptSigningSecret: resolved.receiptSigningSecret,
           scrubber: resolved.scrubber,
           maxBlobBytes: resolved.maxBlobBytes,
+          bindReceiptFields: true,
         });
-        if (parsed.receipt.runId.startsWith('ind-') && parsed.receipt.runId !== ind.individualId) {
-          throw new EvolutionError(
-            'EXPORT_UNVERIFIED_FORBIDDEN',
-            `receipt runId "${parsed.receipt.runId}" does not match individual "${ind.individualId}"`,
-            `/receipts/${ind.individualId}/runId`,
-          );
+        for (const art of parsed.outputArtifacts) {
+          await requireBlob(art.digest, isTextualArtifact(art.name, art.mediaType), art.byteLength);
         }
-        if (ind.hardwareProvenance !== undefined
-          && canonicalizeJson(ind.hardwareProvenance) !== canonicalizeJson(parsed.provenance)) {
-          throw new EvolutionError(
-            'ARTIFACT_INVALID',
-            `individual "${ind.individualId}" persisted hardwareProvenance diverges from signed verdict receipt`,
-          );
-        }
-        assertIndividualArtifactsBoundToReceipt(ind, parsed.outputArtifacts);
-        for (const art of parsed.outputArtifacts) await requireBlob(art.digest);
         receiptBytes.set(ind.individualId, rawBytes);
         receipt = makeDigest(verdictReceiptCasDigest.hex);
       }
@@ -877,33 +998,31 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
     if (receipt === null) {
       // Without a signed claim, artifact blobs travel only when the store still holds them.
       for (const art of ind.outputArtifacts) {
-        const byteLength = await readVerifiedCasBlobIfExists(campaignRoot, art.digest.hex, resolved.maxBlobBytes);
-        if (byteLength !== null) blobByteLengths.set(art.digest.hex, byteLength);
+        await includeBlobIfExists(art.digest, isTextualArtifact(art.name, art.mediaType), art.byteLength);
       }
     }
     individualDocs.push(toIndividualV1(ind, receipt));
-    if (individualDocs.length === 1) {
-      minGeneration = ind.generation;
-      maxGeneration = ind.generation;
-    } else {
-      minGeneration = Math.min(minGeneration, ind.generation);
-      maxGeneration = Math.max(maxGeneration, ind.generation);
-    }
-  }
-  for (const tc of teamConfigs) {
-    const { patchCasDigest } = tc;
-    if (patchCasDigest !== null) await requireBlob(patchCasDigest);
-  }
-  for (const snap of scratchpads) {
-    scratchpadByteLengths.set(snap.casDigest.hex, await requireCasBlob(snap.casDigest, scratchpadPath(snap.casDigest.hex)));
   }
 
-  const campaignDoc: Record<string, unknown> = {};
-  for (const key of [
-    'campaignId', 'name', 'status', 'stagePhase', 'activeBucketId', 'manifest', 'manifestDigest',
-    'baseRevision', 'lockHash', 'driverConstraint', 'currentGeneration', 'evaluationsUsed', 'preemptionsCount',
-  ] as const) {
-    campaignDoc[key] = campaign[key];
+  for (const tc of teamConfigs) {
+    if (tc.patchCasDigest !== null) await requireBlob(tc.patchCasDigest, true);
+  }
+
+  for (const snap of scratchpads) {
+    const relPath = scratchpadPath(snap.casDigest.hex);
+    const existingLen = scratchpadByteLengths.get(snap.casDigest.hex);
+    if (existingLen !== undefined) {
+      if (existingLen !== snap.byteLength) {
+        throw new EvolutionError('ARTIFACT_INVALID', `conflicting byteLength for scratchpad ${snap.casDigest.hex}`, `/${relPath}`);
+      }
+      continue;
+    }
+    const bytes = await readVerifiedCasBlob(campaignRoot, snap.casDigest.hex, {
+      expectedByteLength: snap.byteLength,
+      maxBytes: SCRATCHPAD_MAX_BYTES,
+    });
+    scanTextBlob(bytes, `/${relPath}`);
+    scratchpadByteLengths.set(snap.casDigest.hex, bytes.byteLength);
   }
 
   const members: BundleMemberDigest[] = [];
@@ -912,7 +1031,7 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
     assertCleanSecretText(text, resolved.scrubber, `/${relPath}`);
     stagedFiles.push({ relPath, bytes: Buffer.from(text, 'utf8'), mediaType });
   };
-  pushText(CAMPAIGN_MEMBER, canonicalizeJson(campaignDoc), CAMPAIGN_SNAPSHOT_JSON_MEDIA_TYPE);
+  pushText(CAMPAIGN_MEMBER, canonicalizeJson(toCampaignV1(campaign)), CAMPAIGN_SNAPSHOT_JSON_MEDIA_TYPE);
   pushText(INDIVIDUALS_MEMBER, serializeJsonl(individualDocs), CAMPAIGN_SNAPSHOT_NDJSON_MEDIA_TYPE);
   pushText(LINEAGE_MEMBER, serializeJsonl(lineageEdges), CAMPAIGN_SNAPSHOT_NDJSON_MEDIA_TYPE);
   pushText(ISLANDS_MEMBER, canonicalizeJson(islands), CAMPAIGN_SNAPSHOT_JSON_MEDIA_TYPE);
@@ -949,17 +1068,36 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
     });
   }
   members.sort((a, b) => compareUtf16(a.path, b.path));
+  if (members.length > MAX_SNAPSHOT_MEMBERS) {
+    throw new EvolutionError('ARTIFACT_INVALID', `snapshot member count ${members.length} exceeds ${MAX_SNAPSHOT_MEMBERS}`, '/manifest.json/members');
+  }
 
-  const manifest = createNullRecord<Record<string, unknown>>();
+  const manifest = createNullRecord<{
+    kind: typeof CAMPAIGN_SNAPSHOT_KIND;
+    version: typeof CAMPAIGN_SNAPSHOT_VERSION;
+    campaignId: string;
+    generations: { readonly min: number; readonly max: number };
+    parentDigest?: Digest;
+    members: readonly BundleMemberDigest[];
+  }>();
   manifest.kind = CAMPAIGN_SNAPSHOT_KIND;
   manifest.version = CAMPAIGN_SNAPSHOT_VERSION;
   manifest.campaignId = campaign.campaignId;
-  manifest.generations = { min: minGeneration, max: maxGeneration };
+  manifest.generations = computeGenerationRange(individuals);
   if (parentDigest !== undefined) manifest.parentDigest = parentDigest;
   manifest.members = members;
-  const manifestText = canonicalizeJson(manifest);
+
+  const manifestText = canonicalizeJson(manifest, {
+    maxBytes: MAX_SNAPSHOT_MANIFEST_BYTES,
+    maxCollection: MAX_SNAPSHOT_MEMBERS,
+    maxNodes: MAX_SNAPSHOT_MANIFEST_NODES,
+    path: '/manifest.json',
+  });
   assertCleanSecretText(manifestText, resolved.scrubber, '/manifest.json');
   const manifestBytes = Buffer.from(manifestText, 'utf8');
+  if (manifestBytes.byteLength > MAX_SNAPSHOT_MANIFEST_BYTES) {
+    throw new EvolutionError('ARTIFACT_INVALID', `manifest.json exceeds ${MAX_SNAPSHOT_MANIFEST_BYTES} bytes`, '/manifest.json');
+  }
   const manifestDigest = makeDigest(sha256Hex(manifestBytes));
 
   const parentDir = dirname(outDir);
@@ -975,11 +1113,18 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
     for (const rec of stagedFiles) await writeNewFileNoFollow(join(stagingDir, rec.relPath), rec.bytes, 0o644);
     for (const relPath of scratchpadRelPaths) {
       const hex = relPath.slice('scratchpad/'.length, -'.md'.length);
-      const bytes = await readVerifiedCasBlob(campaignRoot, hex, { maxBytes: resolved.maxBlobBytes });
+      const bytes = await readVerifiedCasBlob(campaignRoot, hex, {
+        expectedByteLength: scratchpadByteLengths.get(hex)!,
+        maxBytes: SCRATCHPAD_MAX_BYTES,
+      });
       await writeNewFileNoFollow(join(stagingDir, relPath), bytes, 0o644);
     }
     for (const relPath of blobRelPaths) {
-      const bytes = await readVerifiedCasBlob(campaignRoot, relPath.slice('blobs/sha256/'.length), { maxBytes: resolved.maxBlobBytes });
+      const hex = relPath.slice('blobs/sha256/'.length);
+      const bytes = await readVerifiedCasBlob(campaignRoot, hex, {
+        expectedByteLength: blobByteLengths.get(hex)!,
+        maxBytes: resolved.maxBlobBytes,
+      });
       await writeNewFileNoFollow(join(stagingDir, relPath), bytes, 0o644);
     }
     for (const id of receiptBytes.keys()) {
@@ -993,14 +1138,14 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
     }
   }
 
-  const result = createNullRecord<Record<string, unknown>>();
-  result.outDir = outDir;
-  result.manifestDigest = manifestDigest;
-  if (parentDigest !== undefined) result.parentDigest = parentDigest;
-  result.individualCount = individuals.length;
-  result.receiptCount = receiptBytes.size;
-  result.blobCount = blobByteLengths.size;
-  return result as unknown as WriteCampaignSnapshotResult;
+  return Object.freeze({
+    outDir,
+    manifestDigest,
+    ...(parentDigest !== undefined ? { parentDigest } : {}),
+    individualCount: individuals.length,
+    receiptCount: receiptBytes.size,
+    blobCount: blobByteLengths.size,
+  });
 }
 
 /**
@@ -1010,14 +1155,14 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
  */
 export async function verifyCampaignSnapshot(options: VerifyCampaignSnapshotOptions): Promise<VerifyCampaignSnapshotResult> {
   const verified = await loadAndVerifySnapshot(options);
-  const result = createNullRecord<Record<string, unknown>>();
-  result.bundleDir = verified.bundleDir;
-  result.manifest = verified.manifest;
-  result.manifestDigest = verified.manifestDigest;
-  result.individualCount = verified.individuals.length;
-  result.receiptCount = verified.receiptBytes.size;
-  result.blobCount = verified.blobByteLengths.size;
-  return result as unknown as VerifyCampaignSnapshotResult;
+  return Object.freeze({
+    bundleDir: verified.bundleDir,
+    manifest: verified.manifest,
+    manifestDigest: verified.manifestDigest,
+    individualCount: verified.individuals.length,
+    receiptCount: verified.receiptBytes.size,
+    blobCount: verified.blobByteLengths.size,
+  });
 }
 
 async function loadAndVerifySnapshot(options: VerifyCampaignSnapshotOptions): Promise<VerifiedCampaignSnapshot> {
@@ -1026,59 +1171,86 @@ async function loadAndVerifySnapshot(options: VerifyCampaignSnapshotOptions): Pr
   await assertNoSymlinkPath(bundleDir, { checkLeaf: true, diagPath: bundleDir });
   await verifyNonSymlinkDirectoryFd(bundleDir);
 
-  const manifestBytes = await readVerifiedRegularFileNoFollow(join(bundleDir, 'manifest.json'), {
+  const manifestPath = join(bundleDir, 'manifest.json');
+  await assertNoSymlinkPath(manifestPath, { checkLeaf: true, diagPath: manifestPath });
+  const manifestBytes = await readVerifiedRegularFileNoFollow(manifestPath, {
     maxBytes: MAX_SNAPSHOT_MANIFEST_BYTES,
     missingCode: 'ARTIFACT_MISSING',
   });
   const manifestDigest = makeDigest(sha256Hex(manifestBytes));
-  const manifestObj = expectObject(
-    parseJsonMember(decodeUtf8Strict(manifestBytes, '/manifest.json'), '/manifest.json', MAX_SNAPSHOT_MANIFEST_BYTES),
+  const manifestText = decodeUtf8Strict(manifestBytes, '/manifest.json');
+  assertCleanSecretText(manifestText, resolved.scrubber, '/manifest.json');
+  const manifestObj = expectRecord(
+    parseJsonMember(manifestText, '/manifest.json', MAX_SNAPSHOT_MANIFEST_BYTES, SNAPSHOT_MANIFEST_PARSE_OPTIONS),
     MANIFEST_KEYS,
     ['kind', 'version', 'campaignId', 'generations', 'members'],
+    'ARTIFACT_INVALID',
     '/manifest.json',
   );
   const manifest = parseManifest(manifestObj, '/manifest.json');
 
   // Verify every member digest and length; keep only the small text members in memory.
   const memberBytes = new Map<string, Buffer>();
+  const memberByPath = new Map<string, BundleMemberDigest>();
   const blobByteLengths = new Map<string, number>();
-  for (const member of manifest.members) {
-    const absPath = join(bundleDir, member.path);
+  for (const entry of manifest.members) {
+    memberByPath.set(entry.path, entry);
+    const absPath = join(bundleDir, entry.path);
     await assertNoSymlinkPath(absPath, { checkLeaf: true, diagPath: absPath });
-    const isBlob = member.path.startsWith('blobs/sha256/');
+    const isBlob = entry.path.startsWith('blobs/sha256/');
+    const isReceipt = entry.path.startsWith('receipts/');
+    const isScratchpad = entry.path.startsWith('scratchpad/');
+    const maxBytes = isBlob
+      ? resolved.maxBlobBytes
+      : isReceipt
+        ? MAX_RECEIPT_FILE_BYTES
+        : isScratchpad
+          ? SCRATCHPAD_MAX_BYTES
+          : MAX_SNAPSHOT_MEMBER_BYTES;
     const bytes = await readVerifiedRegularFileNoFollow(absPath, {
-      expectedSha256Hex: member.digest.hex,
-      expectedByteLength: member.byteLength,
-      maxBytes: isBlob ? resolved.maxBlobBytes : MAX_SNAPSHOT_MEMBER_BYTES,
+      expectedSha256Hex: entry.digest.hex,
+      expectedByteLength: entry.byteLength,
+      maxBytes,
       missingCode: 'ARTIFACT_MISSING',
     });
     if (isBlob) {
-      const hexFromPath = member.path.slice('blobs/sha256/'.length);
-      if (hexFromPath !== member.digest.hex) {
-        throw new EvolutionError('ARTIFACT_INVALID', `blob path "${member.path}" does not match digest ${member.digest.hex}`, member.path);
+      const hexFromPath = entry.path.slice('blobs/sha256/'.length);
+      if (hexFromPath !== entry.digest.hex) {
+        throw new EvolutionError('ARTIFACT_INVALID', `blob path "${entry.path}" does not match digest ${entry.digest.hex}`, entry.path);
       }
-      blobByteLengths.set(member.digest.hex, member.byteLength);
+      blobByteLengths.set(entry.digest.hex, entry.byteLength);
+    } else if (isScratchpad) {
+      const hexFromPath = entry.path.slice('scratchpad/'.length, -'.md'.length);
+      if (hexFromPath !== entry.digest.hex) {
+        throw new EvolutionError('ARTIFACT_INVALID', `scratchpad path "${entry.path}" does not match digest ${entry.digest.hex}`, entry.path);
+      }
+      assertCleanSecretText(decodeUtf8Strict(bytes, `/${entry.path}`), resolved.scrubber, `/${entry.path}`);
+      memberBytes.set(entry.path, bytes);
     } else {
-      memberBytes.set(member.path, bytes);
+      memberBytes.set(entry.path, bytes);
     }
   }
 
-  const member = (relPath: string): Buffer => {
+  const memberText = (relPath: string): string => {
     const bytes = memberBytes.get(relPath);
     if (bytes === undefined) {
       throw new EvolutionError('ARTIFACT_MISSING', `manifest.json does not list ${relPath}`, `/${relPath}`);
     }
-    return bytes;
+    const text = decodeUtf8Strict(bytes, `/${relPath}`);
+    assertCleanSecretText(text, resolved.scrubber, `/${relPath}`);
+    return text;
   };
 
   const campaign = parseCampaign(
-    expectObject(
-      parseJsonMember(decodeUtf8Strict(member(CAMPAIGN_MEMBER), `/${CAMPAIGN_MEMBER}`), `/${CAMPAIGN_MEMBER}`, MAX_SNAPSHOT_MEMBER_BYTES),
+    expectRecord(
+      parseJsonMember(memberText(CAMPAIGN_MEMBER), `/${CAMPAIGN_MEMBER}`, MAX_SNAPSHOT_MEMBER_BYTES),
       CAMPAIGN_KEYS,
       [...CAMPAIGN_KEYS],
+      'ARTIFACT_INVALID',
       `/${CAMPAIGN_MEMBER}`,
     ),
     `/${CAMPAIGN_MEMBER}`,
+    resolved.scrubber,
   );
   if (campaign.campaignId !== manifest.campaignId) {
     throw new EvolutionError('ARTIFACT_INVALID', `campaign.json campaignId "${campaign.campaignId}" does not match manifest "${manifest.campaignId}"`, `/${CAMPAIGN_MEMBER}/campaignId`);
@@ -1090,45 +1262,51 @@ async function loadAndVerifySnapshot(options: VerifyCampaignSnapshotOptions): Pr
     }
   };
 
-  const individuals = parseJsonLines(decodeUtf8Strict(member(INDIVIDUALS_MEMBER), `/${INDIVIDUALS_MEMBER}`), INDIVIDUALS_MEMBER, MAX_SNAPSHOT_MEMBER_BYTES)
-    .map((line, i) => parseIndividual(expectObject(line, INDIVIDUAL_KEYS, INDIVIDUAL_REQUIRED_KEYS, `/${INDIVIDUALS_MEMBER}/${i}`), `/${INDIVIDUALS_MEMBER}/${i}`));
-  const lineageEdges = parseJsonLines(decodeUtf8Strict(member(LINEAGE_MEMBER), `/${LINEAGE_MEMBER}`), LINEAGE_MEMBER, MAX_SNAPSHOT_MEMBER_BYTES)
-    .map((line, i) => parseLineageEdge(expectObject(line, LINEAGE_KEYS, [...LINEAGE_KEYS], `/${LINEAGE_MEMBER}/${i}`), `/${LINEAGE_MEMBER}/${i}`));
-  const islands = parseArrayMember(decodeUtf8Strict(member(ISLANDS_MEMBER), `/${ISLANDS_MEMBER}`), ISLANDS_MEMBER)
-    .map((entry, i) => parseIsland(expectObject(entry, ISLAND_KEYS, [...ISLAND_KEYS], `/${ISLANDS_MEMBER}/${i}`), `/${ISLANDS_MEMBER}/${i}`));
-  const banditArms = parseArrayMember(decodeUtf8Strict(member(BANDIT_MEMBER), `/${BANDIT_MEMBER}`), BANDIT_MEMBER)
-    .map((entry, i) => parseBanditArm(expectObject(entry, BANDIT_KEYS, [...BANDIT_KEYS], `/${BANDIT_MEMBER}/${i}`), `/${BANDIT_MEMBER}/${i}`));
-  const teamConfigs = parseJsonLines(decodeUtf8Strict(member(TEAM_CONFIGS_MEMBER), `/${TEAM_CONFIGS_MEMBER}`), TEAM_CONFIGS_MEMBER, MAX_SNAPSHOT_MEMBER_BYTES)
-    .map((line, i) => parseTeamConfig(expectObject(line, TEAM_CONFIG_KEYS, [...TEAM_CONFIG_KEYS], `/${TEAM_CONFIGS_MEMBER}/${i}`), `/${TEAM_CONFIGS_MEMBER}/${i}`));
-  const scratchpads = parseJsonLines(decodeUtf8Strict(member(SCRATCHPAD_INDEX_MEMBER), `/${SCRATCHPAD_INDEX_MEMBER}`), SCRATCHPAD_INDEX_MEMBER, MAX_SNAPSHOT_MEMBER_BYTES)
-    .map((line, i) => parseScratchpad(expectObject(line, SCRATCHPAD_KEYS, [...SCRATCHPAD_KEYS], `/${SCRATCHPAD_INDEX_MEMBER}/${i}`), `/${SCRATCHPAD_INDEX_MEMBER}/${i}`));
+  const individuals = parseJsonLines(memberText(INDIVIDUALS_MEMBER), INDIVIDUALS_MEMBER, MAX_SNAPSHOT_MEMBER_BYTES)
+    .map((line, i) => parseIndividual(
+      expectRecord(line, INDIVIDUAL_KEYS, INDIVIDUAL_REQUIRED_KEYS, 'ARTIFACT_INVALID', `/${INDIVIDUALS_MEMBER}/${i}`),
+      `/${INDIVIDUALS_MEMBER}/${i}`,
+      resolved.scrubber,
+    ));
+  const lineageEdges = parseJsonLines(memberText(LINEAGE_MEMBER), LINEAGE_MEMBER, MAX_SNAPSHOT_MEMBER_BYTES)
+    .map((line, i) => parseLineageEdge(
+      expectRecord(line, LINEAGE_KEYS, [...LINEAGE_KEYS], 'ARTIFACT_INVALID', `/${LINEAGE_MEMBER}/${i}`),
+      `/${LINEAGE_MEMBER}/${i}`,
+    ));
+  const islands = parseArrayMember(memberText(ISLANDS_MEMBER), ISLANDS_MEMBER)
+    .map((entry, i) => parseIsland(
+      expectRecord(entry, ISLAND_KEYS, [...ISLAND_KEYS], 'ARTIFACT_INVALID', `/${ISLANDS_MEMBER}/${i}`),
+      `/${ISLANDS_MEMBER}/${i}`,
+    ));
+  const banditArms = parseArrayMember(memberText(BANDIT_MEMBER), BANDIT_MEMBER)
+    .map((entry, i) => parseBanditArm(
+      expectRecord(entry, BANDIT_KEYS, [...BANDIT_KEYS], 'ARTIFACT_INVALID', `/${BANDIT_MEMBER}/${i}`),
+      `/${BANDIT_MEMBER}/${i}`,
+    ));
+  const rawTeamConfigs = parseJsonLines(memberText(TEAM_CONFIGS_MEMBER), TEAM_CONFIGS_MEMBER, MAX_SNAPSHOT_MEMBER_BYTES)
+    .map((line, i) => parseTeamConfig(
+      expectRecord(line, TEAM_CONFIG_KEYS, [...TEAM_CONFIG_KEYS], 'ARTIFACT_INVALID', `/${TEAM_CONFIGS_MEMBER}/${i}`),
+      `/${TEAM_CONFIGS_MEMBER}/${i}`,
+    ));
+  const scratchpads = parseJsonLines(memberText(SCRATCHPAD_INDEX_MEMBER), SCRATCHPAD_INDEX_MEMBER, MAX_SNAPSHOT_MEMBER_BYTES)
+    .map((line, i) => parseScratchpad(
+      expectRecord(line, SCRATCHPAD_KEYS, [...SCRATCHPAD_KEYS], 'ARTIFACT_INVALID', `/${SCRATCHPAD_INDEX_MEMBER}/${i}`),
+      `/${SCRATCHPAD_INDEX_MEMBER}/${i}`,
+    ));
 
   // Generations in the manifest must describe the individuals actually present.
-  let minGeneration = 0;
-  let maxGeneration = 0;
-  individuals.forEach((ind, index) => {
-    if (index === 0) {
-      minGeneration = ind.generation;
-      maxGeneration = ind.generation;
-    } else {
-      minGeneration = Math.min(minGeneration, ind.generation);
-      maxGeneration = Math.max(maxGeneration, ind.generation);
-    }
-  });
-  if (manifest.generations.min !== minGeneration || manifest.generations.max !== maxGeneration) {
+  const observedRange = computeGenerationRange(individuals);
+  if (manifest.generations.min !== observedRange.min || manifest.generations.max !== observedRange.max) {
     throw new EvolutionError('ARTIFACT_INVALID', 'manifest.json generations do not match individuals.jsonl', '/manifest.json/generations');
   }
 
-  // Cross-references: unique keys, every campaignId, and every foreign reference resolvable.
-  const teamConfigIds = new Set<string>();
-  for (const tc of teamConfigs) {
+  // Cross-references: unique keys, every campaignId, topological team_configs, and every foreign reference resolvable.
+  for (const tc of rawTeamConfigs) {
     assertCampaignId(tc.campaignId, `/${TEAM_CONFIGS_MEMBER}`);
-    if (teamConfigIds.has(tc.teamConfigId)) invalid(`duplicate teamConfigId "${tc.teamConfigId}"`, `/${TEAM_CONFIGS_MEMBER}`);
-    teamConfigIds.add(tc.teamConfigId);
-    if (tc.parentTeamConfigId !== null && !teamConfigIds.has(tc.parentTeamConfigId) && !teamConfigs.some(t => t.teamConfigId === tc.parentTeamConfigId)) {
-      invalid(`team_config "${tc.teamConfigId}" references unknown parent "${tc.parentTeamConfigId}"`, `/${TEAM_CONFIGS_MEMBER}`);
-    }
   }
+  const teamConfigs = sortTeamConfigsTopologically(rawTeamConfigs, 'ARTIFACT_INVALID', `/${TEAM_CONFIGS_MEMBER}`);
+  const teamConfigIds = new Set(teamConfigs.map(tc => tc.teamConfigId));
+
   const islandIds = new Set<number>();
   for (const island of islands) {
     assertCampaignId(island.campaignId, `/${ISLANDS_MEMBER}`);
@@ -1138,6 +1316,9 @@ async function loadAndVerifySnapshot(options: VerifyCampaignSnapshotOptions): Pr
       invalid(`island ${island.islandId} references unknown team_config "${island.activeTeamConfigId}"`, `/${ISLANDS_MEMBER}`);
     }
   }
+
+  const referencedMemberPaths = new Set<string>(REQUIRED_MEMBERS);
+  const textualBlobHexes = new Set<string>();
   const individualIds = new Set<string>();
   for (const ind of individuals) {
     assertCampaignId(ind.campaignId, `/${INDIVIDUALS_MEMBER}`);
@@ -1149,16 +1330,27 @@ async function loadAndVerifySnapshot(options: VerifyCampaignSnapshotOptions): Pr
     if (!islandIds.has(ind.islandId)) {
       invalid(`individual "${ind.individualId}" references unknown island ${ind.islandId}`, `/${INDIVIDUALS_MEMBER}`);
     }
-    if (ind.codeSliceCasDigest !== null && !blobByteLengths.has(ind.codeSliceCasDigest.hex)) {
-      invalid(`individual "${ind.individualId}" code slice ${ind.codeSliceCasDigest.hex} is missing from blobs`, `/${INDIVIDUALS_MEMBER}`);
+    if (ind.codeSliceCasDigest !== null) {
+      if (!blobByteLengths.has(ind.codeSliceCasDigest.hex)) {
+        invalid(`individual "${ind.individualId}" code slice ${ind.codeSliceCasDigest.hex} is missing from blobs`, `/${INDIVIDUALS_MEMBER}`);
+      }
+      referencedMemberPaths.add(`blobs/sha256/${ind.codeSliceCasDigest.hex}`);
+      textualBlobHexes.add(ind.codeSliceCasDigest.hex);
     }
     for (const art of ind.outputArtifacts) {
       const present = blobByteLengths.get(art.digest.hex);
-      if (present !== undefined && present !== art.byteLength) {
-        invalid(`individual "${ind.individualId}" outputArtifact "${art.name}" byteLength does not match blob`, `/${INDIVIDUALS_MEMBER}`);
+      if (present !== undefined) {
+        if (present !== art.byteLength) {
+          invalid(`individual "${ind.individualId}" outputArtifact "${art.name}" byteLength does not match blob`, `/${INDIVIDUALS_MEMBER}`);
+        }
+        referencedMemberPaths.add(`blobs/sha256/${art.digest.hex}`);
+        if (isTextualArtifact(art.name, art.mediaType)) {
+          textualBlobHexes.add(art.digest.hex);
+        }
       }
     }
   }
+
   const lineageKeys = new Set<string>();
   for (const edge of lineageEdges) {
     assertCampaignId(edge.campaignId, `/${LINEAGE_MEMBER}`);
@@ -1169,17 +1361,24 @@ async function loadAndVerifySnapshot(options: VerifyCampaignSnapshotOptions): Pr
       if (!individualIds.has(id)) invalid(`lineage edge references unknown individual "${id}"`, `/${LINEAGE_MEMBER}`);
     }
   }
+
   const banditKeys = new Set<string>();
   for (const arm of banditArms) {
     assertCampaignId(arm.campaignId, `/${BANDIT_MEMBER}`);
     if (banditKeys.has(arm.modelId)) invalid(`duplicate bandit arm "${arm.modelId}"`, `/${BANDIT_MEMBER}`);
     banditKeys.add(arm.modelId);
   }
+
   for (const tc of teamConfigs) {
-    if (tc.patchCasDigest !== null && !blobByteLengths.has(tc.patchCasDigest.hex)) {
-      invalid(`team_config "${tc.teamConfigId}" patch ${tc.patchCasDigest.hex} is missing from blobs`, `/${TEAM_CONFIGS_MEMBER}`);
+    if (tc.patchCasDigest !== null) {
+      if (!blobByteLengths.has(tc.patchCasDigest.hex)) {
+        invalid(`team_config "${tc.teamConfigId}" patch ${tc.patchCasDigest.hex} is missing from blobs`, `/${TEAM_CONFIGS_MEMBER}`);
+      }
+      referencedMemberPaths.add(`blobs/sha256/${tc.patchCasDigest.hex}`);
+      textualBlobHexes.add(tc.patchCasDigest.hex);
     }
   }
+
   const scratchpadBytes = new Map<string, Buffer>();
   const snapshotIds = new Set<string>();
   for (const snap of scratchpads) {
@@ -1192,17 +1391,26 @@ async function loadAndVerifySnapshot(options: VerifyCampaignSnapshotOptions): Pr
     if (bytes.byteLength !== snap.byteLength || sha256Hex(bytes) !== snap.casDigest.hex) {
       invalid(`scratchpad "${snap.snapshotId}" content does not match its CAS digest`, `/${SCRATCHPAD_INDEX_MEMBER}`);
     }
+    referencedMemberPaths.add(relPath);
     scratchpadBytes.set(snap.casDigest.hex, bytes);
   }
 
-  // Receipts: every approved receipt is verified fail-closed exactly as bundle export verifies it.
+  // Receipts: every approved receipt is verified fail-closed and bound to the individual record.
   const receiptBytes = new Map<string, Buffer>();
   for (const ind of individuals) {
-    if (ind.receipt === null) continue;
+    if (ind.receipt === null) {
+      if (ind.hardwareProvenance !== undefined) {
+        invalid(
+          `individual "${ind.individualId}" cannot declare hardwareProvenance without a signed receipt`,
+          `/${INDIVIDUALS_MEMBER}`,
+        );
+      }
+      continue;
+    }
     const relPath = `receipts/${ind.individualId}.verdict.json`;
     const bytes = memberBytes.get(relPath);
     if (bytes === undefined) invalid(`individual "${ind.individualId}" has a receipt digest but no receipt member`, `/${relPath}`);
-    const listed = manifest.members.find(m => m.path === relPath)!;
+    const listed = memberByPath.get(relPath)!;
     if (listed.digest.hex !== ind.receipt.hex) {
       invalid(`receipt member "${relPath}" digest does not match individual "${ind.individualId}"`, `/${relPath}`);
     }
@@ -1213,8 +1421,7 @@ async function loadAndVerifySnapshot(options: VerifyCampaignSnapshotOptions): Pr
         '/receiptSigningSecret',
       );
     }
-    const parsed = await parseAndVerifyReceiptBytes(bytes, {
-      individualId: ind.individualId,
+    const parsed = await verifyIndividualReceiptBytes(bytes, ind, {
       expectedLockHash: campaign.lockHash,
       expectedTargetCellId: campaign.manifest.spec.targetCellId,
       allowSyntheticProbe: resolved.allowSyntheticProbe,
@@ -1222,51 +1429,117 @@ async function loadAndVerifySnapshot(options: VerifyCampaignSnapshotOptions): Pr
       receiptSigningSecret: resolved.receiptSigningSecret,
       scrubber: resolved.scrubber,
       maxBlobBytes: resolved.maxBlobBytes,
+      bindReceiptFields: true,
     });
-    if (parsed.rawDigest.hex !== ind.receipt.hex) {
-      invalid(`receipt "${relPath}" does not match the receipt digest of individual "${ind.individualId}"`, `/${relPath}`);
-    }
-    if (parsed.receipt.runId.startsWith('ind-') && parsed.receipt.runId !== ind.individualId) {
-      throw new EvolutionError(
-        'EXPORT_UNVERIFIED_FORBIDDEN',
-        `receipt runId "${parsed.receipt.runId}" does not match individual "${ind.individualId}"`,
-        `/${relPath}/runId`,
-      );
-    }
-    if (ind.hardwareProvenance !== undefined && canonicalizeJson(ind.hardwareProvenance) !== canonicalizeJson(parsed.provenance)) {
-      invalid(`individual "${ind.individualId}" hardwareProvenance diverges from its signed verdict receipt`, `/${INDIVIDUALS_MEMBER}`);
-    }
-    assertIndividualArtifactsBoundToReceipt(ind, parsed.outputArtifacts);
+    referencedMemberPaths.add(relPath);
     for (const art of parsed.outputArtifacts) {
-      if (!blobByteLengths.has(art.digest.hex)) {
+      const presentLen = blobByteLengths.get(art.digest.hex);
+      if (presentLen === undefined) {
         invalid(`receipt "${ind.individualId}" references blob ${art.digest.hex} missing from snapshot members`, `/${relPath}/outputArtifacts`);
+      }
+      if (presentLen !== art.byteLength) {
+        invalid(`receipt "${ind.individualId}" outputArtifact "${art.name}" byteLength does not match blob`, `/${relPath}/outputArtifacts`);
+      }
+      referencedMemberPaths.add(`blobs/sha256/${art.digest.hex}`);
+      if (isTextualArtifact(art.name, art.mediaType)) {
+        textualBlobHexes.add(art.digest.hex);
       }
     }
     receiptBytes.set(ind.individualId, bytes);
   }
 
-  const result = createNullRecord<Record<string, unknown>>();
-  result.bundleDir = bundleDir;
-  result.manifest = manifest;
-  result.manifestDigest = manifestDigest;
-  result.campaign = campaign;
-  result.individuals = individuals;
-  result.lineageEdges = lineageEdges;
-  result.islands = islands;
-  result.modelBanditArms = banditArms;
-  result.teamConfigs = teamConfigs;
-  result.scratchpadSnapshots = scratchpads;
-  result.scratchpadBytes = scratchpadBytes;
-  result.receiptBytes = receiptBytes;
-  result.blobByteLengths = blobByteLengths;
-  return result as unknown as VerifiedCampaignSnapshot;
+  // Reject any unreferenced member so rogue receipts, scratchpads, or blobs cannot bypass verification.
+  for (const entry of manifest.members) {
+    if (!referencedMemberPaths.has(entry.path)) {
+      invalid(`manifest.json lists unreferenced member "${entry.path}"`, '/manifest.json/members');
+    }
+  }
+
+  // Secret-scan all textual CAS blobs one at a time so peak memory stays O(1) blob.
+  for (const hex of [...textualBlobHexes].sort(compareUtf16)) {
+    const relPath = `blobs/sha256/${hex}`;
+    const bytes = await readVerifiedRegularFileNoFollow(join(bundleDir, relPath), {
+      expectedSha256Hex: hex,
+      expectedByteLength: blobByteLengths.get(hex)!,
+      maxBytes: resolved.maxBlobBytes,
+      missingCode: 'ARTIFACT_MISSING',
+    });
+    assertCleanSecretText(decodeUtf8Strict(bytes, `/${relPath}`), resolved.scrubber, `/${relPath}`);
+  }
+
+  return Object.freeze({
+    bundleDir,
+    manifest,
+    manifestDigest,
+    campaign,
+    individuals,
+    lineageEdges,
+    islands,
+    modelBanditArms: banditArms,
+    teamConfigs,
+    scratchpadSnapshots: scratchpads,
+    scratchpadBytes,
+    receiptBytes,
+    blobByteLengths,
+  });
 }
 
-async function removeImportedState(stateDir: string, createdStateDir: boolean): Promise<void> {
-  if (createdStateDir) {
-    await rm(stateDir, { recursive: true, force: true }).catch(() => undefined);
-    return;
+async function populateImportedStore(
+  targetDir: string,
+  verified: VerifiedCampaignSnapshot,
+  resolved: ResolvedSnapshotOptions,
+  clock: CampaignClockSource,
+): Promise<void> {
+  const store = await EvolutionCampaignStore.open({
+    campaignRoot: targetDir,
+    clock,
+    createIfMissing: true,
+  });
+  try {
+    const lease = await store.acquireLease(`import-${randomBytes(6).toString('hex')}`);
+
+    for (const hex of [...verified.blobByteLengths.keys()].sort(compareUtf16)) {
+      const bytes = await readVerifiedRegularFileNoFollow(join(verified.bundleDir, 'blobs', 'sha256', hex), {
+        expectedSha256Hex: hex,
+        expectedByteLength: verified.blobByteLengths.get(hex)!,
+        maxBytes: resolved.maxBlobBytes,
+        missingCode: 'ARTIFACT_MISSING',
+      });
+      await store.writeCasBlob(bytes);
+    }
+    for (const id of [...verified.receiptBytes.keys()].sort(compareUtf16)) {
+      await store.writeCasBlob(verified.receiptBytes.get(id)!);
+    }
+    for (const hex of [...verified.scratchpadBytes.keys()].sort(compareUtf16)) {
+      await store.writeCasBlob(verified.scratchpadBytes.get(hex)!);
+    }
+
+    await store.importCampaignState(lease, {
+      campaign: verified.campaign,
+      islands: verified.islands,
+      teamConfigs: verified.teamConfigs,
+      individuals: verified.individuals.map(ind => {
+        const { crowdingIsBoundary, receipt, ...rest } = ind;
+        return {
+          ...rest,
+          crowdingDistance: crowdingIsBoundary ? Number.POSITIVE_INFINITY : rest.crowdingDistance,
+          verdictReceiptCasDigest: receipt,
+        };
+      }),
+      lineageEdges: verified.lineageEdges,
+      modelBanditArms: verified.modelBanditArms,
+      scratchpadSnapshots: verified.scratchpadSnapshots,
+      snapshotDigest: verified.manifestDigest,
+    });
+    await store.releaseLease(lease);
+  } catch (err: unknown) {
+    await store.close().catch(() => undefined);
+    throw err;
   }
+  await store.close();
+}
+
+async function removeImportedFilesInExistingDir(stateDir: string): Promise<void> {
   for (const name of [CAMPAIGN_SQLITE_FILENAME, `${CAMPAIGN_SQLITE_FILENAME}-journal`]) {
     await rm(join(stateDir, name), { force: true }).catch(() => undefined);
   }
@@ -1281,6 +1554,7 @@ async function removeImportedState(stateDir: string, createdStateDir: boolean): 
  */
 export async function importCampaignSnapshot(options: ImportCampaignSnapshotOptions): Promise<ImportCampaignSnapshotResult> {
   const resolved = resolveOptions(options);
+  const clock = options.clock ?? DEFAULT_CAMPAIGN_CLOCK;
   const stateDir = validateAbsoluteFilesystemPath(options.stateDir, 'stateDir');
   await assertNoSymlinkPath(stateDir, { checkLeaf: true, diagPath: stateDir });
   const existing = await lstat(stateDir).catch((err: NodeJS.ErrnoException) => {
@@ -1308,84 +1582,99 @@ export async function importCampaignSnapshot(options: ImportCampaignSnapshotOpti
   }
 
   const verified = await loadAndVerifySnapshot(options);
-  const createdStateDir = existing === null;
-  await ensureDirectoryChainNoSymlink(dirname(stateDir), 0o755);
+  const parentDir = dirname(stateDir);
+  await ensureDirectoryChainNoSymlink(parentDir, 0o755);
 
-  const store = await EvolutionCampaignStore.open({
-    campaignRoot: stateDir,
-    clock: options.clock ?? DEFAULT_CAMPAIGN_CLOCK,
-    createIfMissing: true,
-  });
-  try {
-    const lease = await store.acquireLease(`import-${randomBytes(6).toString('hex')}`);
+  if (existing === null) {
+    const stagingDir = join(parentDir, `.evolution-import-stage-${randomBytes(8).toString('hex')}`);
+    let published = false;
+    try {
+      await mkdir(stagingDir, { mode: 0o700, recursive: false });
+      await populateImportedStore(stagingDir, verified, resolved, clock);
 
-    for (const hex of [...verified.blobByteLengths.keys()].sort(compareUtf16)) {
-      const bytes = await readVerifiedRegularFileNoFollow(join(verified.bundleDir, 'blobs', 'sha256', hex), {
-        expectedSha256Hex: hex,
-        expectedByteLength: verified.blobByteLengths.get(hex)!,
-        maxBytes: resolved.maxBlobBytes,
-        missingCode: 'ARTIFACT_MISSING',
+      const concurrent = await lstat(stateDir).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') return null;
+        if (err.code === 'ELOOP') {
+          throw new EvolutionError('EVOLUTION_SYMLINK_FORBIDDEN', `symlink forbidden at stateDir: ${stateDir}`, stateDir);
+        }
+        throw err;
       });
-      await store.writeCasBlob(bytes);
+      if (concurrent !== null) {
+        if (concurrent.isSymbolicLink()) {
+          throw new EvolutionError('EVOLUTION_SYMLINK_FORBIDDEN', `stateDir cannot be a symlink: ${stateDir}`, stateDir);
+        }
+        throw new EvolutionError('EVOLUTION_CONFLICT', `stateDir was created concurrently during import: ${stateDir}`, '/stateDir');
+      }
+
+      await rename(stagingDir, stateDir).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === 'EEXIST' || err.code === 'ENOTEMPTY' || err.code === 'ENOTDIR') {
+          throw new EvolutionError('EVOLUTION_CONFLICT', `stateDir already exists: ${stateDir}`, '/stateDir');
+        }
+        throw err;
+      });
+      published = true;
+    } finally {
+      if (!published) {
+        await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+      }
     }
-    for (const id of [...verified.receiptBytes.keys()].sort(compareUtf16)) {
-      await store.writeCasBlob(verified.receiptBytes.get(id)!);
-    }
-    for (const hex of [...verified.scratchpadBytes.keys()].sort(compareUtf16)) {
-      await store.writeCasBlob(verified.scratchpadBytes.get(hex)!);
+  } else {
+    // stateDir already existed and was empty; claim campaign.sqlite exclusively before writing.
+    await assertNoSymlinkPath(stateDir, { checkLeaf: true, diagPath: stateDir });
+    await verifyNonSymlinkDirectoryFd(stateDir);
+    const entriesBefore = await readdir(stateDir);
+    if (entriesBefore.length > 0) {
+      throw new EvolutionError(
+        'EVOLUTION_CONFLICT',
+        `stateDir already holds state (${entriesBefore.length} entries); import requires an empty directory`,
+        '/stateDir',
+      );
     }
 
-    await store.importCampaignState(lease, {
-      campaign: verified.campaign,
-      islands: verified.islands,
-      teamConfigs: verified.teamConfigs,
-      individuals: verified.individuals.map(ind => ({
-        individualId: ind.individualId,
-        campaignId: ind.campaignId,
-        islandId: ind.islandId,
-        generation: ind.generation,
-        bucketId: ind.bucketId,
-        teamConfigId: ind.teamConfigId,
-        modelId: ind.modelId,
-        trackId: ind.trackId,
-        mutationKind: ind.mutationKind,
-        status: ind.status,
-        failureReason: ind.failureReason,
-        nicheKey: ind.nicheKey,
-        paretoRank: ind.paretoRank,
-        crowdingDistance: ind.crowdingIsBoundary ? Number.POSITIVE_INFINITY : ind.crowdingDistance,
-        scalarFitness: ind.scalarFitness,
-        offspringCount: ind.offspringCount,
-        codeSliceCasDigest: ind.codeSliceCasDigest,
-        evidenceDigest: ind.evidenceDigest,
-        verdictReceiptCasDigest: ind.receipt,
-        outputArtifacts: ind.outputArtifacts,
-        metrics: ind.metrics,
-        ...(ind.bucketMetrics !== undefined ? { bucketMetrics: ind.bucketMetrics } : {}),
-        ...(ind.hardwareDiagnostics !== undefined ? { hardwareDiagnostics: ind.hardwareDiagnostics } : {}),
-        ...(ind.hardwareProvenance !== undefined ? { hardwareProvenance: ind.hardwareProvenance } : {}),
-        ...(ind.findings !== undefined ? { findings: ind.findings } : {}),
-      })),
-      lineageEdges: verified.lineageEdges,
-      modelBanditArms: verified.modelBanditArms,
-      scratchpadSnapshots: verified.scratchpadSnapshots,
-      snapshotDigest: verified.manifestDigest,
+    const dbPath = join(stateDir, CAMPAIGN_SQLITE_FILENAME);
+    const noFollow = 'O_NOFOLLOW' in fsConstants ? fsConstants.O_NOFOLLOW : 0;
+    const claimHandle = await open(
+      dbPath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_RDWR | noFollow,
+      0o600,
+    ).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'EEXIST') {
+        throw new EvolutionError('EVOLUTION_CONFLICT', `stateDir already holds ${CAMPAIGN_SQLITE_FILENAME}`, '/stateDir');
+      }
+      if (err.code === 'ELOOP' || err.code === 'EFTYPE') {
+        throw new EvolutionError('EVOLUTION_SYMLINK_FORBIDDEN', `symlink forbidden at ${dbPath}`, dbPath);
+      }
+      throw err;
     });
-    await store.releaseLease(lease);
-  } catch (err: unknown) {
-    await store.close().catch(() => undefined);
-    await removeImportedState(stateDir, createdStateDir);
-    throw err;
-  }
-  await store.close();
+    await claimHandle.close();
 
-  const result = createNullRecord<Record<string, unknown>>();
-  result.stateDir = stateDir;
-  result.dbPath = join(stateDir, CAMPAIGN_SQLITE_FILENAME);
-  result.campaignId = verified.campaign.campaignId;
-  result.snapshotDigest = verified.manifestDigest;
-  result.individualCount = verified.individuals.length;
-  result.receiptCount = verified.receiptBytes.size;
-  result.blobCount = verified.blobByteLengths.size;
-  return result as unknown as ImportCampaignSnapshotResult;
+    const entriesAfterClaim = await readdir(stateDir);
+    if (entriesAfterClaim.some(entry => entry !== CAMPAIGN_SQLITE_FILENAME)) {
+      await rm(dbPath, { force: true }).catch(() => undefined);
+      throw new EvolutionError(
+        'EVOLUTION_CONFLICT',
+        'stateDir became non-empty concurrently during import',
+        '/stateDir',
+      );
+    }
+
+    try {
+      await populateImportedStore(stateDir, verified, resolved, clock);
+    } catch (err: unknown) {
+      if (!(err instanceof EvolutionError && err.code === 'EVOLUTION_CONFLICT')) {
+        await removeImportedFilesInExistingDir(stateDir);
+      }
+      throw err;
+    }
+  }
+
+  return Object.freeze({
+    stateDir,
+    dbPath: join(stateDir, CAMPAIGN_SQLITE_FILENAME),
+    campaignId: verified.campaign.campaignId,
+    snapshotDigest: verified.manifestDigest,
+    individualCount: verified.individuals.length,
+    receiptCount: verified.receiptBytes.size,
+    blobCount: verified.blobByteLengths.size,
+  });
 }

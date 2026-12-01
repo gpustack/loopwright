@@ -11,6 +11,7 @@ import type {
   HardwareProvenance,
   StructuredFinding,
 } from '@loopwright/core';
+import { sortTeamConfigsTopologically } from './bundle-fs.js';
 import {
   canonicalizeJson,
   parseArtifactRefsJson,
@@ -650,23 +651,23 @@ export class EvolutionCampaignStore {
           }
         }
         // Stores created before campaign snapshots have no provenance table; add it idempotently.
-        const tableRows = db
-          .prepare("SELECT name FROM pragma_table_list WHERE schema = 'main' AND name = 'snapshot_provenance';")
-          .all() as SqlRow[];
-        if (tableRows.length === 0) {
-          db.exec('BEGIN IMMEDIATE;');
-          try {
-            db.exec(`CREATE TABLE snapshot_provenance (
+        db.exec('BEGIN IMMEDIATE;');
+        try {
+          const tableRows = db
+            .prepare("SELECT name FROM pragma_table_list WHERE schema = 'main' AND name = 'snapshot_provenance';")
+            .all() as SqlRow[];
+          if (tableRows.length === 0) {
+            db.exec(`CREATE TABLE IF NOT EXISTS snapshot_provenance (
   campaign_id TEXT PRIMARY KEY,
   snapshot_digest_hex TEXT NOT NULL,
   imported_wall_ms INTEGER NOT NULL CHECK (imported_wall_ms >= 0),
   FOREIGN KEY (campaign_id) REFERENCES campaigns(campaign_id) ON DELETE RESTRICT
 ) STRICT;`);
-            db.exec('COMMIT;');
-          } catch (err) {
-            if (db.isTransaction) db.exec('ROLLBACK;');
-            throw err;
           }
+          db.exec('COMMIT;');
+        } catch (err) {
+          if (db.isTransaction) db.exec('ROLLBACK;');
+          throw err;
         }
       }
 
@@ -2173,20 +2174,24 @@ export class EvolutionCampaignStore {
       assertDriverConstraint(campaign.driverConstraint, '/driverConstraint');
       const manifest = parseEvolutionCampaignDocument(campaign.manifest);
 
-      const teamConfigRows = [...input.teamConfigs]
-        .sort((a, b) => a.createdGeneration - b.createdGeneration || (a.teamConfigId < b.teamConfigId ? -1 : 1))
-        .map(tc => {
-          assertSafeId(tc.teamConfigId, 'teamConfigId');
-          if (tc.parentTeamConfigId !== null) assertSafeId(tc.parentTeamConfigId, 'parentTeamConfigId');
-          if (tc.patchCasDigest !== null) assertDigest(tc.patchCasDigest, 'patchCasDigest');
-          const diagnosisJson = tc.diagnosis === null
-            ? null
-            : canonicalizeJson(parseTeamDiagnosisValue(
-              sanitizeUntrustedValue(tc.diagnosis, { maxBytes: 4_096, path: '/diagnosis' }),
-              '/diagnosis',
-            ));
-          return { tc, diagnosisJson };
-        });
+      for (const tc of input.teamConfigs) {
+        assertSafeId(tc.teamConfigId, 'teamConfigId');
+        if (tc.parentTeamConfigId !== null) assertSafeId(tc.parentTeamConfigId, 'parentTeamConfigId');
+        if (tc.patchCasDigest !== null) assertDigest(tc.patchCasDigest, 'patchCasDigest');
+      }
+      const teamConfigRows = sortTeamConfigsTopologically(
+        input.teamConfigs,
+        'EVOLUTION_SCHEMA_INVALID',
+        '/teamConfigs',
+      ).map(tc => {
+        const diagnosisJson = tc.diagnosis === null
+          ? null
+          : canonicalizeJson(parseTeamDiagnosisValue(
+            sanitizeUntrustedValue(tc.diagnosis, { maxBytes: 4_096, path: '/diagnosis' }),
+            '/diagnosis',
+          ));
+        return { tc, diagnosisJson };
+      });
 
       const individualRows = [...input.individuals]
         .sort((a, b) => a.generation - b.generation || (a.individualId < b.individualId ? -1 : 1))

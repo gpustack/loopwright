@@ -46,13 +46,14 @@ import {
   SAFE_ID_RE,
   SHA256_HEX_RE,
   assertCleanSecretText,
-  assertIndividualArtifactsBoundToReceipt,
   assertNoSymlinkPath,
+  assertWritableOutputDir,
   compareUtf16,
   createNullRecord,
   decodeUtf8Strict,
   ensureDirectoryChainNoSymlink,
   expectRecord,
+  isTextualArtifact,
   makeDigest,
   parseAndVerifyReceiptBytes,
   parseDigestValue,
@@ -61,6 +62,7 @@ import {
   readVerifiedRegularFileNoFollow,
   sha256Hex,
   validateAbsoluteFilesystemPath,
+  verifyIndividualReceiptBytes,
   verifyNonSymlinkDirectoryFd,
   writeNewFileNoFollow,
   type ParsedReceiptBundle,
@@ -95,16 +97,6 @@ const BINARY_ARTIFACT_EXTENSIONS: readonly string[] = Object.freeze([
   '.hsaco',
   '.om',
   '.bin',
-]);
-
-const TEXT_ARTIFACT_EXTENSIONS: readonly string[] = Object.freeze([
-  '.json',
-  '.yaml',
-  '.yml',
-  '.txt',
-  '.md',
-  '.toml',
-  '.cfg',
 ]);
 
 const BUNDLE_MANIFEST_KEYS: ReadonlySet<string> = new Set([
@@ -206,20 +198,6 @@ interface VerifiedStageABlob {
   textChecked: boolean;
 }
 
-function isTextualArtifact(name: string, mediaType: string | null | undefined): boolean {
-  const lowerName = name.toLowerCase();
-  if (TEXT_ARTIFACT_EXTENSIONS.some(ext => lowerName.endsWith(ext))) {
-    return true;
-  }
-  if (typeof mediaType === 'string') {
-    const lowerMt = mediaType.toLowerCase();
-    if (lowerMt.startsWith('text/') || lowerMt.includes('json') || lowerMt.includes('yaml')) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function inferBlobMediaType(name: string, declaredMediaType?: string | null): string {
   if (
     typeof declaredMediaType === 'string'
@@ -248,6 +226,7 @@ function assertCompatibleHardwareProvenance(
   if (
     base.accelerator !== other.accelerator
     || base.isolationMode !== other.isolationMode
+    || (base.isolation ?? 'docker') !== (other.isolation ?? 'docker')
     || base.deviceCount !== other.deviceCount
     || base.driverVersion !== other.driverVersion
     || base.runtimeVersion !== other.runtimeVersion
@@ -814,28 +793,7 @@ export async function exportEvolutionBundle(
     throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'maxBlobBytes must be a positive integer', '/maxBlobBytes');
   }
 
-  const resolvedOutputDir = validateAbsoluteFilesystemPath(options.outputDir, 'outputDir');
-  await assertNoSymlinkPath(resolvedOutputDir, { checkLeaf: true, diagPath: resolvedOutputDir });
-
-  // Pre-check existing outputDir state before doing staging work
-  const preOutStat = await lstat(resolvedOutputDir).catch((err: NodeJS.ErrnoException) => {
-    if (err.code === 'ENOENT') return null;
-    if (err.code === 'ELOOP') {
-      throw new EvolutionError('EVOLUTION_SYMLINK_FORBIDDEN', `symlink forbidden at outputDir: ${resolvedOutputDir}`, resolvedOutputDir);
-    }
-    throw err;
-  });
-  if (preOutStat !== null) {
-    if (preOutStat.isSymbolicLink()) {
-      throw new EvolutionError('EVOLUTION_SYMLINK_FORBIDDEN', `outputDir cannot be a symlink: ${resolvedOutputDir}`, resolvedOutputDir);
-    }
-    if (!preOutStat.isDirectory()) {
-      throw new EvolutionError('ARTIFACT_INVALID', `outputDir exists and is not a directory: ${resolvedOutputDir}`, resolvedOutputDir);
-    }
-    if (!overwrite) {
-      throw new EvolutionError('EVOLUTION_CONFLICT', `outputDir already exists: ${resolvedOutputDir}`, resolvedOutputDir);
-    }
-  }
+  const resolvedOutputDir = await assertWritableOutputDir(options.outputDir, 'outputDir', overwrite);
 
   const campaign = await options.store.getCampaign(options.campaignId);
   if (!campaign) {
@@ -884,8 +842,7 @@ export async function exportEvolutionBundle(
     const rawBytes = await readVerifiedCasBlob(options.store.campaignRoot, ind.verdictReceiptCasDigest.hex, {
       maxBytes: MAX_RECEIPT_FILE_BYTES,
     });
-    const parsed = await parseAndVerifyReceiptBytes(rawBytes, {
-      individualId: ind.individualId,
+    const parsed = await verifyIndividualReceiptBytes(rawBytes, ind, {
       expectedTargetCellId: campaign.manifest.spec.targetCellId,
       allowSyntheticProbe,
       allowHostAttested,
@@ -894,23 +851,6 @@ export async function exportEvolutionBundle(
       scrubber,
       maxBlobBytes,
     });
-
-    if (parsed.receipt.runId.startsWith('ind-') && parsed.receipt.runId !== ind.individualId) {
-      throw new EvolutionError(
-        'EXPORT_UNVERIFIED_FORBIDDEN',
-        `receipt runId "${parsed.receipt.runId}" does not match individual "${ind.individualId}"`,
-        `/receipts/${ind.individualId}/runId`,
-      );
-    }
-
-    if (ind.hardwareProvenance !== undefined) {
-      if (canonicalizeJson(ind.hardwareProvenance) !== canonicalizeJson(parsed.provenance)) {
-        throw new EvolutionError(
-          'ARTIFACT_INVALID',
-          `individual "${ind.individualId}" persisted hardwareProvenance diverges from signed verdict receipt`,
-        );
-      }
-    }
 
     receiptCache.set(ind.individualId, parsed);
     return parsed;
@@ -1104,8 +1044,6 @@ export async function exportEvolutionBundle(
         ind.individualId,
       );
     }
-
-    assertIndividualArtifactsBoundToReceipt(ind, receiptBundle.outputArtifacts);
 
     const sortedReceiptArtifacts = [...receiptBundle.outputArtifacts].sort((a, b) => {
       const nameCmp = compareUtf16(a.name, b.name);
@@ -1544,6 +1482,7 @@ export async function verifyEvolutionBundle(
 
   // Verify every receipt listed in manifest.lineage.individualIds
   const verifiedReceiptDigests = new Map<string, string>();
+  let anchorIsolation: 'docker' | 'host_attested' | null = null;
   for (const individualId of manifest.lineage.individualIds) {
     const relPath = `receipts/${individualId}.verdict.json`;
     const receiptBytes = verifiedMemberBytes.get(relPath);
@@ -1559,9 +1498,14 @@ export async function verifyEvolutionBundle(
       scrubber,
       maxBlobBytes,
     });
+    const receiptIsolation = parsedReceipt.provenance.isolation ?? 'docker';
+    if (anchorIsolation === null) {
+      anchorIsolation = receiptIsolation;
+    }
     if (
       parsedReceipt.provenance.accelerator !== manifest.compatibility.accelerator
       || parsedReceipt.provenance.isolationMode !== manifest.compatibility.isolationMode
+      || receiptIsolation !== anchorIsolation
       || parsedReceipt.provenance.deviceCount !== manifest.compatibility.deviceCount
       || parsedReceipt.provenance.driverVersion !== manifest.compatibility.driverVersion
       || parsedReceipt.provenance.runtimeVersion !== manifest.compatibility.runtimeVersion

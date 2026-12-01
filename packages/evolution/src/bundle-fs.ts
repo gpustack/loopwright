@@ -18,13 +18,15 @@ import {
   type SignedBenchmarkVerdictReceipt,
 } from '@loopwright/hardware-runner';
 import {
+  canonicalizeJson,
   parseBucketMetricsJson,
   parseHardwareDiagnosticsJson,
   parseHardwareProvenanceJson,
+  parseMetricsRecordJson,
   parseNullProtoJson,
   type NullProtoJson,
 } from './schema.js';
-import { EvolutionError, type IndividualRecord } from './types.js';
+import { EvolutionError, type IndividualRecord, type TeamConfigRecord } from './types.js';
 
 /**
  * Internal helpers shared by `bundle.ts` and `snapshot.ts`: symlink-hardened filesystem and CAS
@@ -113,9 +115,34 @@ export interface ParsedReceiptBundle {
   readonly rawDigest: Digest;
   readonly provenance: HardwareProvenance;
   readonly outputArtifacts: readonly BenchmarkOutputArtifact[];
+  readonly metrics?: Readonly<Record<string, number>>;
   readonly bucketMetrics?: readonly BucketMetricEntry[];
   readonly hardwareDiagnostics?: HardwareDiagnostics;
   readonly heldOutWorkloadId?: string;
+}
+
+const TEXT_ARTIFACT_EXTENSIONS: readonly string[] = Object.freeze([
+  '.json',
+  '.yaml',
+  '.yml',
+  '.txt',
+  '.md',
+  '.toml',
+  '.cfg',
+]);
+
+export function isTextualArtifact(name: string, mediaType: string | null | undefined): boolean {
+  const lowerName = name.toLowerCase();
+  if (TEXT_ARTIFACT_EXTENSIONS.some(ext => lowerName.endsWith(ext))) {
+    return true;
+  }
+  if (typeof mediaType === 'string') {
+    const lowerMt = mediaType.toLowerCase();
+    if (lowerMt.startsWith('text/') || lowerMt.includes('json') || lowerMt.includes('yaml')) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function createNullRecord<T extends Record<string, unknown>>(): T {
@@ -714,7 +741,7 @@ export async function parseAndVerifyReceiptBytes(
   let provenance: HardwareProvenance;
   try {
     provenance = parseHardwareProvenanceJson(
-      obj['hardwareProvenance'] as unknown as HardwareProvenance,
+      obj['hardwareProvenance'],
       `${diagPath}/hardwareProvenance`,
     );
   } catch (err: unknown) {
@@ -755,20 +782,27 @@ export async function parseAndVerifyReceiptBytes(
     `${diagPath}/outputArtifacts`,
   );
 
+  let metrics: Readonly<Record<string, number>> | undefined;
+  if (Object.hasOwn(obj, 'metrics') && obj['metrics'] !== undefined) {
+    try {
+      metrics = parseMetricsRecordJson(obj['metrics'], `${diagPath}/metrics`);
+    } catch (err: unknown) {
+      throw new EvolutionError(
+        'ARTIFACT_INVALID',
+        `invalid metrics on receipt for ${options.individualId}: ${err instanceof Error ? err.message : String(err)}`,
+        `${diagPath}/metrics`,
+      );
+    }
+  }
+
   let bucketMetrics: readonly BucketMetricEntry[] | undefined;
   if (Object.hasOwn(obj, 'bucketMetrics') && obj['bucketMetrics'] !== undefined) {
-    bucketMetrics = parseBucketMetricsJson(
-      obj['bucketMetrics'] as unknown as readonly BucketMetricEntry[],
-      options.scrubber,
-    );
+    bucketMetrics = parseBucketMetricsJson(obj['bucketMetrics'], options.scrubber);
   }
 
   let hardwareDiagnostics: HardwareDiagnostics | undefined;
   if (Object.hasOwn(obj, 'hardwareDiagnostics') && obj['hardwareDiagnostics'] !== undefined) {
-    hardwareDiagnostics = parseHardwareDiagnosticsJson(
-      obj['hardwareDiagnostics'] as unknown as HardwareDiagnostics,
-      options.scrubber,
-    );
+    hardwareDiagnostics = parseHardwareDiagnosticsJson(obj['hardwareDiagnostics'], options.scrubber);
   }
 
   let heldOutWorkloadId: string | undefined;
@@ -786,10 +820,88 @@ export async function parseAndVerifyReceiptBytes(
     rawDigest: makeDigest(sha256Hex(rawBytes)),
     provenance,
     outputArtifacts,
+    ...(metrics !== undefined ? { metrics } : {}),
     ...(bucketMetrics !== undefined ? { bucketMetrics } : {}),
     ...(hardwareDiagnostics !== undefined ? { hardwareDiagnostics } : {}),
     ...(heldOutWorkloadId !== undefined ? { heldOutWorkloadId } : {}),
   };
+}
+
+export async function verifyIndividualReceiptBytes(
+  rawBytes: Buffer,
+  individual: Pick<
+    IndividualRecord,
+    'individualId' | 'status' | 'outputArtifacts' | 'hardwareProvenance' | 'metrics' | 'bucketMetrics' | 'hardwareDiagnostics'
+  >,
+  options: Omit<ReceiptVerificationOptions, 'individualId'> & {
+    readonly bindReceiptFields?: boolean;
+  },
+): Promise<ParsedReceiptBundle> {
+  const parsed = await parseAndVerifyReceiptBytes(rawBytes, {
+    ...options,
+    individualId: individual.individualId,
+  });
+
+  if (parsed.receipt.runId.startsWith('ind-') && parsed.receipt.runId !== individual.individualId) {
+    throw new EvolutionError(
+      'EXPORT_UNVERIFIED_FORBIDDEN',
+      `receipt runId "${parsed.receipt.runId}" does not match individual "${individual.individualId}"`,
+      `/receipts/${individual.individualId}/runId`,
+    );
+  }
+
+  if (
+    individual.hardwareProvenance !== undefined
+    && canonicalizeJson(individual.hardwareProvenance) !== canonicalizeJson(parsed.provenance)
+  ) {
+    throw new EvolutionError(
+      'ARTIFACT_INVALID',
+      `individual "${individual.individualId}" persisted hardwareProvenance diverges from signed verdict receipt`,
+    );
+  }
+
+  assertIndividualArtifactsBoundToReceipt(individual, parsed.outputArtifacts);
+
+  if (options.bindReceiptFields === true) {
+    if (individual.status !== 'passed') {
+      throw new EvolutionError(
+        'ARTIFACT_INVALID',
+        `individual "${individual.individualId}" has status "${individual.status}" with a signed receipt (expected "passed")`,
+        '/individuals.jsonl',
+      );
+    }
+    if (parsed.metrics !== undefined && canonicalizeJson(individual.metrics) !== canonicalizeJson(parsed.metrics)) {
+      throw new EvolutionError(
+        'ARTIFACT_INVALID',
+        `individual "${individual.individualId}" metrics diverge from its signed verdict receipt`,
+        '/individuals.jsonl',
+      );
+    }
+    if (
+      parsed.bucketMetrics !== undefined
+      && (individual.bucketMetrics === undefined
+        || canonicalizeJson(individual.bucketMetrics) !== canonicalizeJson(parsed.bucketMetrics))
+    ) {
+      throw new EvolutionError(
+        'ARTIFACT_INVALID',
+        `individual "${individual.individualId}" bucketMetrics diverge from its signed verdict receipt`,
+        '/individuals.jsonl',
+      );
+    }
+    if (
+      parsed.hardwareDiagnostics !== undefined
+      && (individual.hardwareDiagnostics === undefined
+        || canonicalizeJson(individual.hardwareDiagnostics) !== canonicalizeJson(parsed.hardwareDiagnostics))
+    ) {
+      throw new EvolutionError(
+        'ARTIFACT_INVALID',
+        `individual "${individual.individualId}" hardwareDiagnostics diverge from its signed verdict receipt`,
+        '/individuals.jsonl',
+      );
+    }
+  }
+
+  return parsed;
 }
 
 export function assertIndividualArtifactsBoundToReceipt(
@@ -810,6 +922,97 @@ export function assertIndividualArtifactsBoundToReceipt(
       );
     }
   }
+}
+
+export async function assertWritableOutputDir(
+  rawDir: string,
+  label: string,
+  overwrite: boolean,
+): Promise<string> {
+  const resolvedDir = validateAbsoluteFilesystemPath(rawDir, label);
+  await assertNoSymlinkPath(resolvedDir, { checkLeaf: true, diagPath: resolvedDir });
+
+  const preOutStat = await lstat(resolvedDir).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return null;
+    if (err.code === 'ELOOP') {
+      throw new EvolutionError('EVOLUTION_SYMLINK_FORBIDDEN', `symlink forbidden at ${label}: ${resolvedDir}`, resolvedDir);
+    }
+    throw err;
+  });
+  if (preOutStat !== null) {
+    if (preOutStat.isSymbolicLink()) {
+      throw new EvolutionError('EVOLUTION_SYMLINK_FORBIDDEN', `${label} cannot be a symlink: ${resolvedDir}`, resolvedDir);
+    }
+    if (!preOutStat.isDirectory()) {
+      throw new EvolutionError('ARTIFACT_INVALID', `${label} exists and is not a directory: ${resolvedDir}`, resolvedDir);
+    }
+    if (!overwrite) {
+      throw new EvolutionError('EVOLUTION_CONFLICT', `${label} already exists: ${resolvedDir}`, resolvedDir);
+    }
+  }
+  return resolvedDir;
+}
+
+function compareTeamConfigOrder(a: TeamConfigRecord, b: TeamConfigRecord): number {
+  if (a.createdGeneration !== b.createdGeneration) return a.createdGeneration - b.createdGeneration;
+  return compareUtf16(a.teamConfigId, b.teamConfigId);
+}
+
+/**
+ * Topologically order `team_configs` so every parent precedes its children, breaking ties
+ * deterministically by `(createdGeneration, teamConfigId)`, and reject duplicates, unknown
+ * parents, self-parents, or parent cycles.
+ */
+export function sortTeamConfigsTopologically(
+  teamConfigs: readonly TeamConfigRecord[],
+  errorCode: 'ARTIFACT_INVALID' | 'EVOLUTION_SCHEMA_INVALID',
+  diagPath: string,
+): readonly TeamConfigRecord[] {
+  const byId = new Map<string, TeamConfigRecord>();
+  const children = new Map<string, TeamConfigRecord[]>();
+  for (const tc of teamConfigs) {
+    if (byId.has(tc.teamConfigId)) {
+      throw new EvolutionError(errorCode, `duplicate teamConfigId "${tc.teamConfigId}"`, diagPath);
+    }
+    byId.set(tc.teamConfigId, tc);
+    children.set(tc.teamConfigId, []);
+  }
+
+  const ready: TeamConfigRecord[] = [];
+  for (const tc of teamConfigs) {
+    if (tc.parentTeamConfigId === null) {
+      ready.push(tc);
+    } else {
+      if (tc.parentTeamConfigId === tc.teamConfigId) {
+        throw new EvolutionError(errorCode, `team_config "${tc.teamConfigId}" cannot be its own parent`, diagPath);
+      }
+      if (!byId.has(tc.parentTeamConfigId)) {
+        throw new EvolutionError(
+          errorCode,
+          `team_config "${tc.teamConfigId}" references unknown parent "${tc.parentTeamConfigId}"`,
+          diagPath,
+        );
+      }
+      children.get(tc.parentTeamConfigId)!.push(tc);
+    }
+  }
+
+  ready.sort(compareTeamConfigOrder);
+  const ordered: TeamConfigRecord[] = [];
+  while (ready.length > 0) {
+    const current = ready.shift()!;
+    ordered.push(current);
+    const next = children.get(current.teamConfigId);
+    if (next !== undefined && next.length > 0) {
+      ready.push(...next);
+      ready.sort(compareTeamConfigOrder);
+    }
+  }
+
+  if (ordered.length !== teamConfigs.length) {
+    throw new EvolutionError(errorCode, 'team_configs contains a parent cycle', diagPath);
+  }
+  return ordered;
 }
 
 export async function publishStagingDirectoryAtomically(
