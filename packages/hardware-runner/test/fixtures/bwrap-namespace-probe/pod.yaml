@@ -1,4 +1,4 @@
-# T11 feasibility probe Pod: runs probe.sh under the TARGET profile, exactly.
+# bwrap-namespace-probe Pod: runs probe.sh under the TARGET profile, exactly.
 #
 # Profile (the F5 "host profile" from the spec Notes): non-root, ALL capabilities dropped,
 # allowPrivilegeEscalation: false, RuntimeDefault seccomp, no service account token, no host paths
@@ -12,13 +12,13 @@
 # The script comes from a ConfigMap created with --from-file so it is not duplicated here:
 #
 #   NS=<namespace that may pull debian:bookworm-slim and reach deb.debian.org>
-#   kubectl -n "$NS" create configmap t11-bwrap-probe-script \
+#   kubectl -n "$NS" create configmap bwrap-namespace-probe-script \
 #     --from-file=probe.sh=packages/hardware-runner/test/fixtures/bwrap-namespace-probe/probe.sh \
 #     --dry-run=client -o yaml | kubectl apply -f -
 #   kubectl -n "$NS" apply -f packages/hardware-runner/test/fixtures/bwrap-namespace-probe/pod.yaml
-#   kubectl -n "$NS" wait --for=jsonpath='{.status.phase}'=Succeeded pod/t11-bwrap-probe --timeout=15m \
-#     || kubectl -n "$NS" wait --for=jsonpath='{.status.phase}'=Failed pod/t11-bwrap-probe --timeout=15m
-#   kubectl -n "$NS" logs pod/t11-bwrap-probe > t11-bwrap-probe.jsonl
+#   kubectl -n "$NS" wait --for=jsonpath='{.status.phase}'=Succeeded pod/bwrap-namespace-probe --timeout=15m \
+#     || kubectl -n "$NS" wait --for=jsonpath='{.status.phase}'=Failed pod/bwrap-namespace-probe --timeout=15m
+#   kubectl -n "$NS" logs pod/bwrap-namespace-probe > bwrap-namespace-probe.jsonl
 #
 # The image ships no bubblewrap, so probe.sh fetches a user-space copy of bubblewrap and libcap2
 # into /probe-out with apt-get download (non-root, redirected apt state). That needs egress to
@@ -29,9 +29,9 @@
 apiVersion: v1
 kind: Pod
 metadata:
-  name: t11-bwrap-probe
+  name: bwrap-namespace-probe
   labels:
-    app.kubernetes.io/name: t11-bwrap-probe
+    app.kubernetes.io/name: bwrap-namespace-probe
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/enforce-version: latest
     pod-security.kubernetes.io/audit: restricted
@@ -86,7 +86,7 @@ spec:
   volumes:
     - name: script
       configMap:
-        name: t11-bwrap-probe-script
+        name: bwrap-namespace-probe-script
         defaultMode: 0555
     - name: out
       emptyDir: {}

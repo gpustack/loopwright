@@ -1,5 +1,5 @@
 #!/bin/sh
-# bwrap-namespace-probe: feasibility probe for T11 / F5 (`native_os` under `deviceOwnership: host`).
+# bwrap-namespace-probe: feasibility probe for `native_os` under `deviceOwnership: host`.
 #
 # What it measures: whether bubblewrap can create the user, pid, mount, and network namespaces,
 # mount --proc / --dev, bind --ro-bind / --bind paths, chdir, and install the Stage B socket-denial
@@ -30,11 +30,16 @@
 #                       with this file as evidence.
 #                       Measured (a kind cluster on a developer Linux host, not a GPU node): under
 #                       this profile every attempt fails with EPERM before any namespace exists.
-#                       RuntimeDefault seccomp is the first barrier; with seccomp Unconfined the
-#                       drop-ALL bounding set (CapBnd=0, inherited into any user namespace the
-#                       process creates) still stops bwrap (uid map EACCES, RTM_NEWADDR EPERM), and
-#                       relaxing the host AppArmor userns rule changes nothing. A restricted Pod
-#                       cannot relax seccomp (PodSecurity refuses type Unconfined).
+#                       RuntimeDefault seccomp is the PSA restricted-enforced barrier that blocks
+#                       clone(CLONE_NEWUSER) with EPERM before any namespace exists. With seccomp
+#                       Unconfined, namespace creation proceeds, and on Ubuntu 6.8+ with
+#                       kernel.apparmor_restrict_unprivileged_userns=1, unconfined processes
+#                       creating a user namespace are restricted by the host's unprivileged_userns
+#                       AppArmor transition (so Variant B with appArmorProfile.type: Unconfined
+#                       remained identical to Variant A: uid map EACCES, RTM_NEWADDR EPERM). A
+#                       restricted Pod cannot relax seccomp to Unconfined (PodSecurity refuses it),
+#                       though PSA restricted permits a node-installed Localhost seccomp profile if
+#                       evaluated on a bare-metal GPU node in the future.
 #   netns_blocked       User and mount namespaces work but --unshare-net fails. buildStrictLinuxBwrapArgs
 #                       always emits --unshare-all, so the feature is blocked unless the lead accepts
 #                       a --share-net variant (a design change: seccomp socket denial would become
@@ -56,9 +61,9 @@
 #   attempt "negotiate-probe" runs exactly that command. The bootstrap below fetches a user-space
 #   copy into the emptyDir so the probe measures the kernel, not the image; the controller image
 #   must still ship a root-owned /usr/bin/bwrap.
-# - The strict filter returns SECCOMP_RET_KILL_PROCESS, so a socket() call inside the sandbox is
-#   expected to kill the calling process with SIGSYS ("Bad system call"), not to fail with EPERM.
-#   Both observations count as "socket denied"; ENETUNREACH or ECONNREFUSED do not.
+# - The strict filter returns SECCOMP_RET_ERRNO | EPERM (0x00050001), so a socket() call inside
+#   the sandbox is expected to fail with EPERM ("Operation not permitted"), not ENETUNREACH or
+#   ECONNREFUSED. (SIGSYS / "Bad system call" would also count as socket denied if a filter killed.)
 # - bwrap always creates a mount namespace; "userns-mount-proc-dev" is therefore the smallest
 #   namespace set it can attempt.
 set -u
@@ -217,6 +222,7 @@ bootstrap_apt() { # user-space bubblewrap + libcap2 into the emptyDir (needs egr
 ARCH="$(uname -m)"; KERNEL="$(uname -r)"
 BWRAP_ARCH=""
 case "$ARCH" in x86_64) BWRAP_ARCH=x64 ;; aarch64|arm64) BWRAP_ARCH=arm64 ;; esac
+# Landlock ABI is queried via landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) syscall, not sysfs.
 printf '{"attempt":"context","ok":true,"uid":%s,"gid":%s,"arch":"%s","kernel":"%s","bwrap_arch":"%s","cap_eff":"%s","cap_bnd":"%s","no_new_privs":"%s","seccomp":"%s","seccomp_filters":"%s","userns_max":"%s","unprivileged_userns_clone":"%s","apparmor_restrict_userns":"%s","apparmor_profile":"%s","lsm":"%s","selinuxfs":"%s","landlock_abi":"%s","bwrap":"%s","bwrap_version":"%s"}\n' \
   "$(id -u)" "$(id -g)" "$ARCH" "$KERNEL" "$BWRAP_ARCH" \
   "$(status_field CapEff)" "$(status_field CapBnd)" "$(status_field NoNewPrivs)" \
@@ -227,7 +233,7 @@ printf '{"attempt":"context","ok":true,"uid":%s,"gid":%s,"arch":"%s","kernel":"%
   "$(read_or_na /proc/self/attr/current)" \
   "$(read_or_na /sys/kernel/security/lsm)" \
   "$([ -d /sys/fs/selinux ] && echo present || echo absent)" \
-  "$(read_or_na /sys/kernel/security/landlock/abi)" \
+  "unprobed" \
   "pending" "pending" | tee -a "$LOG"
 
 # ---------------------------------------------------------------- bwrap

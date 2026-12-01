@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseYamlDocument } from '@loopwright/taskpack';
 import { compileStrictSocketDenySeccompBpf } from '../src/evaluator.js';
 
 /**
- * T11 feasibility probe for `native_os` under `deviceOwnership: host`. The fixture is the
+ * Feasibility probe for `native_os` under `deviceOwnership: host`. The fixture is the
  * deliverable: probe.sh (JSON lines) and pod.yaml (the target Pod profile). This file proves the
  * probe's own fidelity, holds the measured cluster outcome, and runs the probe locally on Linux
  * hosts that have bubblewrap as local evidence only. The cluster run is the qualification.
@@ -58,13 +58,13 @@ export const RECORDED_PROBE_OUTCOME: Readonly<{
   verdict: 'namespaces_blocked',
   measuredAt: '2026-12-01',
   environment: Object.freeze({
-    cluster: 'kind v0.33.0 cluster lw-t11-probe on a developer Linux host (not the production GPU node)',
+    cluster: 'kind v0.33.0 cluster lw-bwrap-probe on a developer Linux host (not the production GPU node)',
     hostKernel: '6.17.0-23-generic (Ubuntu-family sysctls: kernel.unprivileged_userns_clone=1, kernel.apparmor_restrict_unprivileged_userns=1)',
     kubernetes: 'v1.37.0',
     containerRuntime: 'containerd 2.3.4 (kind node image Debian 13)',
-    podSecurityAdmission: 'namespace lw-t11-probe enforces pod-security.kubernetes.io/enforce=restricted (+audit, +warn, version latest); pod.yaml admitted unchanged',
+    podSecurityAdmission: 'namespace lw-bwrap-probe enforces pod-security.kubernetes.io/enforce=restricted (+audit, +warn, version latest); pod.yaml admitted unchanged',
     pod: 'phase Succeeded, probe exit 0, 13 JSON lines',
-    containerContext: 'uid/gid 65532, x86_64, CapEff=0 CapBnd=0, NoNewPrivs=1, Seccomp=2 (1 filter), apparmor_profile=unconfined, user.max_user_namespaces=124231, landlock abi absent, bwrap 0.8.0 via the apt bootstrap',
+    containerContext: 'uid/gid 65532, x86_64, CapEff=0 CapBnd=0, NoNewPrivs=1, Seccomp=2 (1 filter), apparmor_profile=unconfined, user.max_user_namespaces=124231, landlock abi unprobed (sysfs path does not exist; syscall not probed), bwrap 0.8.0 via the apt bootstrap',
   }),
   firstFailingAttempt: Object.freeze({
     attempt: 'negotiate-probe',
@@ -77,15 +77,15 @@ export const RECORDED_PROBE_OUTCOME: Readonly<{
   ]),
   differential: Object.freeze([
     'Variant A, same manifest with seccompProfile Unconfined (pod + container) in a namespace without PodSecurity enforcement: namespace creation proceeds; bwrap then fails at "loopback: Failed RTM_NEWADDR: Operation not permitted" (negotiate-probe and every seccomp/stage attempt, EPERM) and "setting up uid map: Permission denied" (unshare-all-share-net and userns-mount-proc-dev, EACCES); summary still namespaces_blocked.',
-    'Variant B, A plus container appArmorProfile.type Unconfined: identical to A, so the host AppArmor unprivileged-userns restriction is not what blocks the restricted run.',
-    'The restricted namespace refused variant A (PodSecurity restricted:latest forbids seccompProfile.type Unconfined), so a restricted Pod cannot relax seccomp.',
-    'Conclusion: RuntimeDefault seccomp is the first barrier; without it the drop-ALL bounding set (CapBnd=0, inherited into any user namespace the process creates) still stops bwrap at uid mapping. native_os cannot run under the restricted profile; stage 2 (deviceOwnership, relay block, runner inline, isolation producer) is not implemented.',
+    'Variant B, A plus container appArmorProfile.type Unconfined: identical to A. On Ubuntu 6.8+ with kernel.apparmor_restrict_unprivileged_userns=1, unconfined processes creating a user namespace are restricted by the host unprivileged_userns AppArmor transition, so Variant B remained identical to Variant A.',
+    'The restricted namespace refused variant A (PodSecurity restricted:latest forbids seccompProfile.type Unconfined), so a restricted Pod cannot relax seccomp to Unconfined (though PSA restricted permits a node-installed Localhost seccomp profile if evaluated on a bare-metal GPU node in the future).',
+    'Conclusion: RuntimeDefault seccomp is the PSA restricted-enforced barrier that blocks clone(CLONE_NEWUSER); even when seccomp is relaxed, the host unprivileged_userns AppArmor transition on Ubuntu 6.8+ still blocks bwrap user-namespace setup. native_os cannot run under the restricted profile; stage 2 (deviceOwnership, relay block, runner inline, isolation producer) is not implemented.',
   ]),
   caveat: 'Measured on a kind cluster on a developer Linux host; the production GPU node was not measured.',
   evidence: Object.freeze([
-    '.claude/handoffs/2026-11-30-t11-probe-output.jsonl',
-    '.claude/handoffs/2026-11-30-t11-probe-diag-a-seccomp-unconfined.jsonl',
-    '.claude/handoffs/2026-11-30-t11-probe-diag-b-seccomp-apparmor-unconfined.jsonl',
+    'packages/hardware-runner/test/fixtures/bwrap-namespace-probe/evidence/restricted-probe-output.jsonl',
+    'packages/hardware-runner/test/fixtures/bwrap-namespace-probe/evidence/diag-a-seccomp-unconfined.jsonl',
+    'packages/hardware-runner/test/fixtures/bwrap-namespace-probe/evidence/diag-b-seccomp-apparmor-unconfined.jsonl',
   ]),
 });
 
@@ -149,7 +149,7 @@ test('probe fixture: pod.yaml applies the target profile and nothing that would 
       volumes: readonly Record<string, unknown>[];
     };
   };
-  assert.equal(pod.metadata.name, 't11-bwrap-probe');
+  assert.equal(pod.metadata.name, 'bwrap-namespace-probe');
   assert.equal(pod.metadata.labels['pod-security.kubernetes.io/enforce'], 'restricted');
   const spec = pod.spec;
   assert.equal(spec.automountServiceAccountToken, false);
@@ -198,7 +198,7 @@ test('probe fixture: without an executable bwrap the probe records bwrap_unavail
 
 test('probe fixture: the recorded cluster outcome is consistent with the probe vocabulary and complete', t => {
   if (RECORDED_PROBE_OUTCOME.status === 'pending') {
-    t.diagnostic('T11 probe not yet run in the target cluster: RECORDED_PROBE_OUTCOME.status is pending');
+    t.diagnostic('bwrap-namespace-probe not yet run in the target cluster: RECORDED_PROBE_OUTCOME.status is pending');
     assert.equal(RECORDED_PROBE_OUTCOME.verdict, undefined);
     return;
   }
@@ -207,6 +207,15 @@ test('probe fixture: the recorded cluster outcome is consistent with the probe v
   assert.match(measuredAt ?? '', /^\d{4}-\d{2}-\d{2}$/);
   assert.ok(environment && Object.keys(environment).length > 0, 'the measurement environment must be recorded');
   assert.ok(evidence && evidence.length > 0, 'the evidence files must be named');
+  for (const evidencePath of evidence) {
+    const resolvedPath = join(PROBE_DIR, 'evidence', basename(evidencePath));
+    assert.ok(existsSync(resolvedPath), `missing recorded evidence file: ${evidencePath}`);
+    const parsedLines = readFileSync(resolvedPath, 'utf8')
+      .split('\n')
+      .filter(line => line.length > 0)
+      .map(line => JSON.parse(line) as ProbeAttemptLine);
+    assert.equal(verdictOf(summaryOf(parsedLines)), verdict, `${evidencePath} must match recorded verdict`);
+  }
   if (verdict === 'namespaces_ok') {
     assert.equal(firstFailingAttempt, undefined);
     return;
@@ -220,7 +229,7 @@ test('probe fixture: the recorded cluster outcome is consistent with the probe v
     assert.ok(differential?.length && differential.length > 0, 'the seccomp-versus-appArmor differential must be recorded');
     assert.ok(caveat?.includes('not measured'), 'the caveat must say what was not measured');
   }
-  t.diagnostic(`T11 probe verdict=${verdict} at ${firstFailingAttempt.attempt} (${firstFailingAttempt.errno}): ${firstFailingAttempt.message}`);
+  t.diagnostic(`bwrap-namespace-probe verdict=${verdict} at ${firstFailingAttempt.attempt} (${firstFailingAttempt.errno}): ${firstFailingAttempt.message}`);
 });
 
 test('probe fixture: local Linux run with bubblewrap is local evidence only (cluster run is the qualification)', {
