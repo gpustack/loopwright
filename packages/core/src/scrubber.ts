@@ -1,10 +1,6 @@
 const GENERIC_SECRET_PATTERNS: readonly RegExp[] = Object.freeze([
-  /ghs_[A-Za-z0-9]{20,}/g,
-  /ghu_[A-Za-z0-9]{20,}/g,
-  /ghp_[A-Za-z0-9]{20,}/g,
   /gh[pousr]_[A-Za-z0-9]{20,}/g,
   /github_pat_[A-Za-z0-9_]{20,}/g,
-  /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g,
   /-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g,
   /sk-(?:ant-|proj-)[A-Za-z0-9_-]{20,}/g,
   /(?<![0-9A-Za-z])AKIA[0-9A-Z]{16}(?![0-9A-Za-z])/g,
@@ -58,6 +54,26 @@ export class SecretScrubber {
       output = output.replace(new RegExp(pattern.source, 'g'), '[scrubbed]');
     }
     return output;
+  }
+
+  /**
+   * Like `scrub`, plus replaces the longest trailing prefix (length `>= 8`, strictly shorter than
+   * the full form) of any registered credential form cut mid-token at a truncation boundary.
+   */
+  scrubTruncated(value: string): string {
+    const output = this.scrub(value);
+    if (this.#forms.size === 0 || output.length < MIN_FORM_LENGTH) return output;
+    let longestPrefix = 0;
+    for (const form of this.#forms) {
+      const maxLen = Math.min(form.length - 1, output.length);
+      for (let len = maxLen; len >= MIN_FORM_LENGTH && len > longestPrefix; len--) {
+        if (output.endsWith(form.slice(0, len))) {
+          longestPrefix = len;
+          break;
+        }
+      }
+    }
+    return longestPrefix > 0 ? output.slice(0, output.length - longestPrefix) + '[scrubbed]' : output;
   }
 
   /** Return true when any tracked credential form or generic token pattern appears in the value. */

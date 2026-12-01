@@ -61,4 +61,20 @@ describe('SecretScrubber', () => {
     assert.equal(scrubber.scrub(text), 'a [scrubbed] b [scrubbed] c');
     assert.equal(scrubber.scrub('clean text'), 'clean text');
   });
+
+  it('scrubTruncated strips trailing >= 8-char prefixes of registered secrets at truncation boundaries', () => {
+    const scrubber = new SecretScrubber();
+    assert.equal(scrubber.scrubTruncated('plain output without secrets'), 'plain output without secrets');
+    scrubber.register('sk-exec-canary-Zx91Yy82Ww73Qq64');
+    assert.equal(scrubber.scrubTruncated('prefix sk-exec-canary-Z'), 'prefix [scrubbed]');
+    assert.equal(scrubber.scrubTruncated('prefix sk-exec-'), 'prefix [scrubbed]');
+    assert.equal(scrubber.scrubTruncated('prefix sk-exec'), 'prefix sk-exec');
+    assert.equal(
+      scrubber.scrubTruncated('a sk-exec-canary-Zx91Yy82Ww73Qq64 b sk-exec-canary-'),
+      'a [scrubbed] b [scrubbed]',
+    );
+    scrubber.register('12345678');
+    assert.equal(scrubber.scrubTruncated('x 12345678'), 'x [scrubbed]');
+    assert.equal(scrubber.scrubTruncated('x 1234567'), 'x 1234567');
+  });
 });

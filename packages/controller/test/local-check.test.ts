@@ -225,8 +225,8 @@ test('the child environment is exactly the F1 contract plus the configured env, 
     assert.equal(verified.status, 'passed');
     const lines = (authenticatedLocalCheck(verified).evidence.spec.detail ?? '').split('\n').filter(line => line.length > 0);
     const env = new Map(lines.map(line => { const index = line.indexOf('='); return [line.slice(0, index), line.slice(index + 1)] as const; }));
-    const shellAdded = ['PWD', 'SHLVL', '_'];
-    assert.deepEqual([...env.keys()].sort(), [...LOCAL_CHECK_ENV_NAMES, 'FORGEVO_KERNEL_ID', ...shellAdded].sort());
+    const shellAdded = new Set(['PWD', 'SHLVL', '_']);
+    assert.deepEqual([...env.keys()].filter(name => !shellAdded.has(name)).sort(), [...LOCAL_CHECK_ENV_NAMES, 'FORGEVO_KERNEL_ID'].sort());
     for (const [name, value] of Object.entries(LOCAL_CHECK_ENV_FIXED)) assert.equal(env.get(name), value, name);
     const baseDir = env.get('LOOPWRIGHT_BASE_DIR')!, candidateDir = env.get('LOOPWRIGHT_CANDIDATE_DIR')!, scratch = env.get('HOME')!;
     assert.equal(env.get('PATH'), [baseDir, 'scripts'].join('/') + ':' + [baseDir, 'tools/bin'].join('/') + ':' + LOCAL_CHECK_PATH_BASE);

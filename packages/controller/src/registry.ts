@@ -254,7 +254,7 @@ function execCommand(raw: unknown, path: string): ExecProfileCommand {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name.length > 64 || EXEC_RESERVED_ENV_NAMES.includes(name) || name.startsWith('LOOPWRIGHT_')) {
         refuse('CONFIG_SCHEMA', `${path}/env/${name}`);
       }
-      const checkedVal = text(rawValue, `${path}/env/${name}`);
+      const checkedVal = text(rawValue, `${path}/env/${name}`, 16384);
       if (checkedVal.includes('\0')) refuse('CONFIG_SCHEMA', `${path}/env/${name}`);
       checkedEnv[name] = checkedVal;
     }

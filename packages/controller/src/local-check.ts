@@ -402,6 +402,7 @@ export class LocalCheck {
       // The script's own exit decides the verdict; whatever it left behind in the group is killed before the capture.
       const exit = await exited;
       clearTimeout(timer);
+      signal.removeEventListener('abort', stop);
       await confirmProcessGroupGone(pgid, 'verification');
       onGroupCleaned();
       await drainStream(child.stderr);
@@ -507,6 +508,36 @@ export class LocalCheck {
     }
   }
 
+  async #settleFailClosed(
+    job: PreparedLocalCheck,
+    data: Preparation,
+    binding: Binding | null,
+    view: RunView,
+    intentDigest: Digest,
+    dispatchReceipt: DispatchReceipt,
+    phase: ControllerDiagnostic['phase'],
+    reconciling: boolean,
+  ): Promise<{
+    readonly disposition: Disposition;
+    readonly output: ArtifactRef;
+    readonly receiptRef: ArtifactRef;
+    readonly evidence: Evidence;
+    readonly receipt: OperationReceipt;
+    readonly record: LocalCheckReceipt;
+  }> {
+    const disposition: Disposition = { status: 'blocked', reason: 'EVIDENCE_UNAVAILABLE', method: LOCAL_CHECK_METHOD };
+    const observation: Observation = { transport: 'interrupted', exitCode: null, exitSignal: null, timedOut: false, elapsedMs: 0, output: null, outputError: null, stderrTail: '', stderrTruncated: false };
+    const output = await this.artifacts.json('local-check-output', { version: 1, binding, observation, disposition }, LOCAL_CHECK_OUTPUT_BYTES);
+    const evidence = this.#evidence(job, data, disposition, observation, output, phase);
+    const { receipt, record } = this.#receipt(job, data, disposition, view, intentDigest, dispatchReceipt, output, binding?.scriptDigest ?? null);
+    const receiptRef = await this.artifacts.json('local-check-receipt', record, 65536);
+    await this.#marker(job.operationId, job.producerNonce, 'proof', { version: 1, output, receipt: receiptRef, evidence });
+    stateValue(reconciling
+      ? this.store.reconcileOperation(this.authority, job.operationId, receipt)
+      : this.store.recordOperationReceipt(this.authority, job.operationId, receipt));
+    return { disposition, output, receiptRef, evidence, receipt, record };
+  }
+
   async #settleAbortedDispatch(job: PreparedLocalCheck, data: Preparation, binding: Binding, intentDigest: Digest): Promise<void> {
     const inspected = this.store.inspect();
     if (
@@ -522,14 +553,7 @@ export class LocalCheck {
     if (!same(this.currentSubject(), data.subject)) refuse('AUTHORITY_REFUSED', '', 'verification');
     stateValue(this.store.renew(this.authority));
     const view = stateValue(this.store.inspect());
-    const disposition: Disposition = { status: 'blocked', reason: 'EVIDENCE_UNAVAILABLE', method: LOCAL_CHECK_METHOD };
-    const observation: Observation = { transport: 'interrupted', exitCode: null, exitSignal: null, timedOut: false, elapsedMs: 0, output: null, outputError: null, stderrTail: '', stderrTruncated: false };
-    const output = await this.artifacts.json('local-check-output', { version: 1, binding, observation, disposition }, LOCAL_CHECK_OUTPUT_BYTES);
-    const evidence = this.#evidence(job, data, disposition, observation, output, 'verification');
-    const { receipt, record } = this.#receipt(job, data, disposition, view, intentDigest, binding.dispatchReceipt, output, binding.scriptDigest);
-    const receiptRef = await this.artifacts.json('local-check-receipt', record, 65536);
-    await this.#marker(job.operationId, job.producerNonce, 'proof', { version: 1, output, receipt: receiptRef, evidence });
-    stateValue(this.store.recordOperationReceipt(this.authority, job.operationId, receipt));
+    await this.#settleFailClosed(job, data, binding, view, intentDigest, binding.dispatchReceipt, 'verification', false);
   }
 
   /** Intent, permit, binding marker with the process group, execution, capture. Refusals here leave no proof; recovery settles them. */
@@ -693,14 +717,8 @@ export class LocalCheck {
     await this.artifacts.owner.assertCurrent(); if (!same(this.currentSubject(), data.subject)) refuse('RECOVERY_REQUIRED', '', 'recovery'); stateValue(this.store.renew(this.authority));
     if (binding?.pgid !== null && binding?.pgid !== undefined) await confirmProcessGroupGone(binding.pgid, 'recovery');
     await removeTree(binding?.workspaceDir ?? this.#attemptDir(job), 'recovery');
-    const disposition: Disposition = { status: 'blocked', reason: 'EVIDENCE_UNAVAILABLE', method: LOCAL_CHECK_METHOD };
-    const observation: Observation = { transport: 'interrupted', exitCode: null, exitSignal: null, timedOut: false, elapsedMs: 0, output: null, outputError: null, stderrTail: '', stderrTruncated: false };
-    const output = await this.artifacts.json('local-check-output', { version: 1, binding, observation, disposition }, LOCAL_CHECK_OUTPUT_BYTES);
-    const evidence = this.#evidence(job, data, disposition, observation, output, 'recovery');
-    const { receipt, record } = this.#receipt(job, data, disposition, view, intentDigest, binding?.dispatchReceipt ?? { generation: dispatch.generation, dispatchId: dispatch.dispatchId, revision: dispatch.revision, clockEpoch: view.clock.basis.clockEpoch }, output, binding?.scriptDigest ?? null);
-    const receiptRef = await this.artifacts.json('local-check-receipt', record, 65536);
-    await this.#marker(job.operationId, job.producerNonce, 'proof', { version: 1, output, receipt: receiptRef, evidence });
-    stateValue(this.store.reconcileOperation(this.authority, job.operationId, receipt));
+    const dispatchReceipt: DispatchReceipt = binding?.dispatchReceipt ?? { generation: dispatch.generation, dispatchId: dispatch.dispatchId, revision: dispatch.revision, clockEpoch: view.clock.basis.clockEpoch };
+    const { disposition, output, receiptRef, evidence, receipt, record } = await this.#settleFailClosed(job, data, binding, view, intentDigest, dispatchReceipt, 'recovery', true);
     return await this.#attest(job, data, disposition, output, receiptRef, evidence, receipt, record, binding?.pgid ?? null);
   }
 }
