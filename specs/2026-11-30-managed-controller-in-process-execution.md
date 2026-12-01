@@ -199,7 +199,7 @@ controller's own environment on a host whose isolation the registry attests.
     `TMPDIR` (the attempt scratch directory), `LANG`, `TERM`, the configured `env`, the bound
     credentials, and `LOOPWRIGHT_RUN_ID`, `LOOPWRIGHT_STEP_ID`, `LOOPWRIGHT_ROLE_ID`,
     `LOOPWRIGHT_ATTEMPT_ID`, `LOOPWRIGHT_SCOPE_WRITABLE` (colon-separated globs),
-    `LOOPWRIGHT_ALLOWED_TOOLS`, `LOOPWRIGHT_CONTEXT_FILES`, and `LOOPWRIGHT_USAGE_OUT` (a file
+    `LOOPWRIGHT_ALLOWED_TOOLS` (comma-separated tool names), `LOOPWRIGHT_CONTEXT_FILES` (colon-separated paths), and `LOOPWRIGHT_USAGE_OUT` (a file
     path inside the attempt scratch directory; the controller sets it because the command cannot
     know that path, reads the file after exit, and scrubs it). The controller never passes its
     own `process.env`.
@@ -550,7 +550,7 @@ and T11 have disjoint `Owns:` and start together; T5 follows T2.
       Gate: review
       Acceptance: admission resolves the script and `toolchainPaths` at `target.sourceRevision` from the baseline tree, requires the executable bit and a fully protected script directory, and records the directory digest in the compiled slot; `check` validates schema and budget only; the controller dispatches `command.v1` slots to `LocalCheck`, extracts `detail` for them in the rework summary, and exports the receipt through `inspect`; recovery settles a `command.v1` operation without a proof marker as `blocked`. A controller cycle test with the deterministic fake adapter as author and the T3 stub scripts settles `completed` for a passing script and reworks with `detail` for a failing one. `installedHandlerDigests()` in `handlers.ts` lists `command.v1`, and the `safePath` segment whitelist in `errors.ts` covers the new refusal paths (`host`, `localChecks`, `backend`, `command`, `script`, `env`, `toolchainPaths`, `exec`, `captureBytes`, `credentialRefs`).
       Verify: `node scripts/run-tests.mjs --pkg controller`
-- [ ] **T5 · `exec` runner module**
+- [x] **T5 · `exec` runner module**
       Blocked by: T2
       Owns: `packages/controller/src/exec-role.ts`, `packages/controller/test/exec-role.test.ts`, `packages/controller/test/exec-role-fixtures.ts`
       Gate: review
