@@ -38,11 +38,15 @@ import {
 } from './types.js';
 import { isWritableCandidateFile, resolveCurrentFileModes } from './step.js';
 
+/**
+ * `role: null` materializes a check workspace (`command.v1`): every file writable, and `activeResources`
+ * names the staged context because a check has no role to select resources.
+ */
 export async function materializeAttemptWorkspace(
   cycle: Cycle,
   runRoot: string,
   attemptId: string,
-  role: PlannedRole,
+  role: PlannedRole | null,
   repair: ControllerAttempt['repair'],
   hostProtection: HostPathProtectionOptions,
   activeResources?: ReturnType<typeof roleResourcesFor>,
@@ -70,8 +74,9 @@ export async function materializeAttemptWorkspace(
   await privateDirectory(stagingContextDir, excluded);
 
   try {
-    const effectiveTools = repair === 'format' ? [] : role.policy.tools;
-    const readOnlyRole = repair === 'format' || !effectiveTools.some(tool => tool === 'write' || tool === 'edit' || tool === 'delete' || tool === 'bash');
+    if (role === null && activeResources === undefined) refuse('CONFIG_SCHEMA', '/spec/profiles/roles', phase);
+    const effectiveTools = repair === 'format' ? [] : role?.policy.tools ?? [];
+    const readOnlyRole = role !== null && (repair === 'format' || !effectiveTools.some(tool => tool === 'write' || tool === 'edit' || tool === 'delete' || tool === 'bash'));
     const modes = await resolveCurrentFileModes(context, cycle.head, cycle.candidate.files);
 
     if (source.version === 2) {
@@ -114,7 +119,7 @@ export async function materializeAttemptWorkspace(
       for (const file of cycle.candidate.files) allPaths.add(file.name);
       for (const relPath of allPaths) {
         const gitMode = modes.get(relPath) ?? '100644';
-        const writable = !readOnlyRole && isWritableCandidateFile(relPath, plan.scope, hostProtection);
+        const writable = role === null || (!readOnlyRole && isWritableCandidateFile(relPath, plan.scope, hostProtection));
         const perm = gitMode === '100755' ? (writable ? 0o700 : 0o500) : (writable ? 0o600 : 0o400);
         await chmod(join(stagingCandidateDir, relPath), perm);
       }
@@ -123,7 +128,7 @@ export async function materializeAttemptWorkspace(
         const targetPath = join(stagingCandidateDir, item.name);
         await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 });
         const gitMode = modes.get(item.name) ?? '100644';
-        const writable = !readOnlyRole && isWritableCandidateFile(item.name, plan.scope, hostProtection);
+        const writable = role === null || (!readOnlyRole && isWritableCandidateFile(item.name, plan.scope, hostProtection));
         const perm = gitMode === '100755' ? (writable ? 0o700 : 0o500) : (writable ? 0o600 : 0o400);
         if ('bytes' in item) {
           const file = await open(targetPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, perm);
@@ -150,7 +155,7 @@ export async function materializeAttemptWorkspace(
       }
     }
 
-    const effectiveResources = activeResources ?? roleResourcesFor(loaded, plan, role.roleId);
+    const effectiveResources = activeResources ?? (role === null ? refuse('CONFIG_SCHEMA', '/spec/profiles/roles', phase) : roleResourcesFor(loaded, plan, role.roleId));
     const stagedContextFiles = await materializeContextFilesDir(
       stagingContextDir,
       effectiveResources,

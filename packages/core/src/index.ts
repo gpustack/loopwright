@@ -38,6 +38,10 @@ export {
 } from './evidence.js';
 export { aggregateUsage, type RequestUsage, type Quantity, type Aggregate, type UsageSummary } from './usage.js';
 export { SecretScrubber } from './scrubber.js';
+export {
+  LOCAL_CHECK_ENV_NAMES, LOCAL_CHECK_ENV_FIXED, LOCAL_CHECK_PATH_BASE, isLocalCheckEnvName, parseLocalCheckOut,
+  type LocalCheckSpec, type LocalCheckOutput,
+} from './local-check-contract.js';
 export { constructRunResult, type RunResult, type RunStatus, type MemoryObservation, type NoChangeVerification } from './results.js';
 import { contractSchema, resolveOverlayOptions, type TaskContract } from './contracts.js';
 import { lockSchema, type TaskLock } from './identity.js';

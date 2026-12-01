@@ -128,7 +128,9 @@ controller's own environment on a host whose isolation the registry attests.
   disposable materialization of the captured candidate, writable during the check and discarded
   after it; `LOOPWRIGHT_BASE_DIR` is the read-only baseline tree; `LOOPWRIGHT_STAGED_DIR` is the
   read-only staged context; `LOOPWRIGHT_CHECK_OUT` is the only output file the controller reads;
-  `LOOPWRIGHT_RUN_ID`, `LOOPWRIGHT_STEP_ID`, `LOOPWRIGHT_CHECK_ID` identify the slot. No
+  `LOOPWRIGHT_RUN_ID`, `LOOPWRIGHT_STEP_ID`, `LOOPWRIGHT_CHECK_ID` identify the slot. The child's
+  working directory is `LOOPWRIGHT_BASE_DIR`; its stdout is not part of the contract and is
+  discarded. No
   controller credential reaches the environment. `$LOOPWRIGHT_CHECK_OUT` is strict JSON
   `{ detail?, metrics?, findings? }` with at most 64 KiB; `passed` and `summary` keys are
   refused; `metrics` and `findings` pass the bounds in [gate.ts](../packages/controller/src/gate.ts).
@@ -139,7 +141,7 @@ controller's own environment on a host whose isolation the registry attests.
   a run past `timeoutMs` is `failed` with reason `check_timeout` and the process group is
   killed. A child that called `setsid` can escape the group; recovery and Pod exit are the
   backstops, and the test asserts only the group. An operation that the controller finds
-  without a proof marker after a crash settles `blocked` with `EVIDENCE_UNAVAILABLE` after the
+  without a proof marker after a crash, with or without a binding marker, settles `blocked` with `EVIDENCE_UNAVAILABLE` after the
   recorded group is killed; it is never re-dispatched under the same operation.
 - **Evidence.** The output artifact and a bounded, scrubbed stderr tail are bound to
   `candidateDigest`. The receipt carries `method: 'direct_script'`, the script path, the script
@@ -540,15 +542,15 @@ and T11 have disjoint `Owns:` and start together; T5 follows T2.
       Owns: `packages/core/src/contracts.ts`, `packages/core/src/limits.ts`, `packages/controller/src/types.ts`, `packages/controller/src/registry.ts`, `packages/controller/src/config.ts`, `packages/controller/test/registry-command-v1.test.ts`, `packages/controller/test/exec-profile.test.ts`, `packages/controller/test/config-local-checks.test.ts`, `packages/core/test/contracts.test.ts`
       Acceptance: `validateRegistry` accepts a `command.v1` handler with the F1 parameters and `host.localChecks.backend: direct`, and an `exec` profile with the F2 keys beside a `pi.agent.v1` agent handler; it refuses the F1 and F2 refusal cases with the codes named there. `loadConfiguration` refuses a registry with a `command.v1` handler but no `host.localChecks`, any backend other than `direct`, and a `command.v1` or `exec` `timeoutMs` that cannot fit between `drainReserveMs` and `wallTimeMs`. `host_execution` is accepted as an evidence level and a capability, and `RoleAdapterKind` includes `'exec'`.
       Verify: `node scripts/run-tests.mjs --pkg controller && node scripts/run-tests.mjs --pkg core`
-- [ ] **T3 · `LocalCheck` module: contract, executor, and authority**
+- [x] **T3 · `LocalCheck` module: contract, executor, and authority**
       Blocked by: T1, T2
-      Owns: `packages/core/src/local-check-contract.ts`, `packages/core/src/index.ts`, `packages/core/test/local-check-contract.test.ts`, `packages/controller/src/local-check.ts`, `packages/controller/test/local-check.test.ts`, `packages/controller/test/local-check-fixtures.ts`
+      Owns: `packages/core/src/local-check-contract.ts`, `packages/core/src/index.ts`, `packages/core/test/local-check-contract.test.ts`, `packages/controller/src/local-check.ts`, `packages/controller/src/candidate-workspace.ts`, `packages/controller/test/local-check.test.ts`, `packages/controller/test/local-check-fixtures.ts`, `packages/controller/test/fixtures/scripts/`
       Gate: review
       Acceptance: the contract module exports the environment names, the env name rule, and the `$LOOPWRIGHT_CHECK_OUT` parser (64 KiB, `passed` and `summary` refused, metric and finding bounds); `packages/core/src/index.ts` also exports the T2 limits (`LOCAL_CHECK_LIMITS`, `EXEC_LIMITS`) and `handlerCapability`. `LocalCheck.run(job, signal)` follows `Gate.run` and executes the script in its own process group with the binding marker written first: candidate materialized through the T1 helpers into a disposable directory, the F1 environment, `timeoutMs` with process-group kill, exit-code mapping, output artifact bound to `candidateDigest`, scrubbed stderr tail, receipt with `method: 'direct_script'` and the script and registry digests. The captured overlay is byte-identical before and after; an operation without a proof marker settles `blocked` with `EVIDENCE_UNAVAILABLE` and is not re-dispatched.
       Verify: `node scripts/run-tests.mjs --pkg core && node scripts/run-tests.mjs --pkg controller`
 - [ ] **T4 · `command.v1` controller integration**
       Blocked by: T3
-      Owns: `packages/controller/src/compile.ts`, `packages/controller/src/controller.ts`, `packages/controller/src/recovery.ts`, `packages/controller/src/handlers.ts`, `packages/controller/src/errors.ts`, `packages/controller/test/compile.test.ts`, `packages/controller/test/rework.test.ts`, `packages/controller/test/local-check-integration.test.ts`, `packages/controller/test/recovery-cycle.test.ts`
+      Owns: `packages/controller/src/compile.ts`, `packages/controller/src/controller.ts`, `packages/controller/src/recovery.ts`, `packages/controller/src/handlers.ts`, `packages/controller/src/errors.ts`, `packages/controller/src/retained.ts`, `packages/controller/src/acceptance.ts`, `packages/controller/test/compile.test.ts`, `packages/controller/test/rework.test.ts`, `packages/controller/test/local-check-integration.test.ts`, `packages/controller/test/recovery-cycle.test.ts`
       Gate: review
       Acceptance: admission resolves the script and `toolchainPaths` at `target.sourceRevision` from the baseline tree, requires the executable bit and a fully protected script directory, and records the directory digest in the compiled slot; `check` validates schema and budget only; the controller dispatches `command.v1` slots to `LocalCheck`, extracts `detail` for them in the rework summary, and exports the receipt through `inspect`; recovery settles a `command.v1` operation without a proof marker as `blocked`. A controller cycle test with the deterministic fake adapter as author and the T3 stub scripts settles `completed` for a passing script and reworks with `detail` for a failing one. `installedHandlerDigests()` in `handlers.ts` lists `command.v1`, and the `safePath` segment whitelist in `errors.ts` covers the new refusal paths (`host`, `localChecks`, `backend`, `command`, `script`, `env`, `toolchainPaths`, `exec`, `captureBytes`, `credentialRefs`).
       Verify: `node scripts/run-tests.mjs --pkg controller`
@@ -607,9 +609,9 @@ solid enough prior to committing the changes necessary to implement this enhance
 
 - Controller fixtures (`config-fixtures.ts`, `scheduling-fixtures.ts`) gain a registry with a
   `command.v1` handler and `host.localChecks: { backend: direct }`, and a stub script directory
-  under `test/fixtures/scripts/` with four scripts: pass (writes metrics), fail (exits `1` with a
-  stderr reason), sleep (runs past `timeoutMs`), and write-outside-candidate (attempts a write
-  under the baseline).
+  under `test/fixtures/scripts/` with five scripts: pass (writes metrics), fail (exits `1` with a
+  stderr reason), sleep (runs past `timeoutMs`), write-outside-candidate (attempts a write
+  under the baseline), and print-env (prints its environment for the contract diff).
 - A stub `exec` command under `packages/controller/test/exec-role-fixtures.ts`: writes one file
   inside `scope.writable`, one outside it, exits `3`, sleeps past `timeoutMs`, calls `setsid`
   and forks a child, and prints a provided secret to stdout.
