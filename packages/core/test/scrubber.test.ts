@@ -77,4 +77,16 @@ describe('SecretScrubber', () => {
     assert.equal(scrubber.scrubTruncated('x 12345678'), 'x [scrubbed]');
     assert.equal(scrubber.scrubTruncated('x 1234567'), 'x 1234567');
   });
+
+  it('scrubTruncated redacts trailing partial generic token formats without registration', () => {
+    const scrubber = new SecretScrubber();
+    assert.equal(scrubber.scrubTruncated('token ghp_Ab3dEf6Hi'), 'token [scrubbed]');
+    assert.equal(scrubber.scrubTruncated('token ghp_Ab'), 'token [scrubbed]');
+    assert.equal(scrubber.scrubTruncated('token github_pat_12'), 'token [scrubbed]');
+    assert.equal(scrubber.scrubTruncated('token sk-ant-api03-Ab'), 'token [scrubbed]');
+    assert.equal(scrubber.scrubTruncated('token sk-proj-Ab12'), 'token [scrubbed]');
+    assert.equal(scrubber.scrubTruncated('aws=AKIA0123'), 'aws=[scrubbed]');
+    assert.equal(scrubber.scrubTruncated('XAKIA0123'), 'XAKIA0123');
+    assert.equal(scrubber.scrubTruncated('-----BEGIN RSA PRIVATE KEY---'), '[scrubbed]');
+  });
 });
