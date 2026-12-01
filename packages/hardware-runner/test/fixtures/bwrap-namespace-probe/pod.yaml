@@ -1,0 +1,94 @@
+# T11 feasibility probe Pod: runs probe.sh under the TARGET profile, exactly.
+#
+# Profile (the F5 "host profile" from the spec Notes): non-root, ALL capabilities dropped,
+# allowPrivilegeEscalation: false, RuntimeDefault seccomp, no service account token, no host paths
+# (only an emptyDir and a read-only ConfigMap projection), read-only root filesystem (so that
+# "writes nothing outside its own emptyDir" is enforced by the kubelet, not promised by the script;
+# a positive result transfers to a writable root, bwrap itself never writes to the root filesystem).
+# The pod-security.kubernetes.io/enforce=restricted labels make a wrong namespace refuse the Pod
+# instead of silently weakening it.
+#
+# No host paths. The probe writes only to the emptyDir mounted at /probe-out (and /tmp).
+# The script comes from a ConfigMap created with --from-file so it is not duplicated here:
+#
+#   NS=<namespace that may pull debian:bookworm-slim and reach deb.debian.org>
+#   kubectl -n "$NS" create configmap t11-bwrap-probe-script \
+#     --from-file=probe.sh=packages/hardware-runner/test/fixtures/bwrap-namespace-probe/probe.sh \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl -n "$NS" apply -f packages/hardware-runner/test/fixtures/bwrap-namespace-probe/pod.yaml
+#   kubectl -n "$NS" wait --for=jsonpath='{.status.phase}'=Succeeded pod/t11-bwrap-probe --timeout=15m \
+#     || kubectl -n "$NS" wait --for=jsonpath='{.status.phase}'=Failed pod/t11-bwrap-probe --timeout=15m
+#   kubectl -n "$NS" logs pod/t11-bwrap-probe > t11-bwrap-probe.jsonl
+#
+# The image ships no bubblewrap, so probe.sh fetches a user-space copy of bubblewrap and libcap2
+# into /probe-out with apt-get download (non-root, redirected apt state). That needs egress to
+# deb.debian.org. If the namespace denies that egress, use any image that ships /usr/bin/bwrap and
+# set PROBE_SKIP_APT=1, for example:
+#   sed -e 's|debian:bookworm-slim|<image-with-bubblewrap>|' pod.yaml | kubectl -n "$NS" apply -f -
+# Exit code 0 with verdict=bwrap_unavailable means inconclusive, not "blocked".
+apiVersion: v1
+kind: Pod
+metadata:
+  name: t11-bwrap-probe
+  labels:
+    app.kubernetes.io/name: t11-bwrap-probe
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  hostNetwork: false
+  hostIPC: false
+  hostPID: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: probe
+      image: docker.io/library/debian:bookworm-slim
+      command: ["/bin/sh", "/probe/probe.sh"]
+      env:
+        - name: PROBE_OUT_DIR
+          value: /probe-out
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+        readOnlyRootFilesystem: true
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          memory: 512Mi
+      volumeMounts:
+        - name: script
+          mountPath: /probe
+          readOnly: true
+        - name: out
+          mountPath: /probe-out
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: script
+      configMap:
+        name: t11-bwrap-probe-script
+        defaultMode: 0555
+    - name: out
+      emptyDir: {}
+    - name: tmp
+      emptyDir: {}

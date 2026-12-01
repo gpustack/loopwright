@@ -316,7 +316,8 @@ controller's own environment on a host whose isolation the registry attests.
   RuntimeDefault seccomp usually cannot create them, so the first task is a feasibility probe
   in the target Pod profile, and the feature stays behind it.
 - `hardwareProvenance` gains an optional `isolation: 'docker' | 'host_attested'`. Every receipt
-  the worker signs carries it. An absent `isolation` marks a receipt that predates the field; only
+  a worker running under `deviceOwnership: host` signs carries it; no worker sets it in this
+  version, because F5 is blocked (see T11). An absent `isolation` marks a receipt that predates the field; only
   the docker backend could produce such a receipt, because `native_os` refuses `probeMode: physical`
   today. The type and schema live in [evidence.ts](../packages/core/src/evidence.ts) and the parser
   in [schema.ts](../packages/evolution/src/schema.ts); T9 owns both. `evolve export` refuses
@@ -393,7 +394,8 @@ controller's own environment on a host whose isolation the registry attests.
 - `node:sqlite` on Linux differs from darwin → CI already runs every suite on both Linux
   profiles; ADR 0003 records the qualified profiles and the `fullfsync` semantics.
 - `native_os` isolation is unavailable in a restricted Pod → F5 starts with a feasibility probe
-  and stays behind it; `host_attested` receipts never pass for enforced isolation.
+  and stays behind it; `host_attested` receipts never pass for enforced isolation. Measured
+  2026-12-01: `namespaces_blocked` (see T11); F5 stays closed in this version.
 
 ## Design Details
 
@@ -585,14 +587,15 @@ and T11 have disjoint `Owns:` and start together; T5 follows T2.
       Verify: `node scripts/run-tests.mjs --pkg cli && npm run lint:docs && npm run site`
 - [ ] **T11 · In-process benchmark gate, feasibility first (phase 2)**
       Blocked by: None
-      Owns: `packages/hardware-runner/src/config.ts`, `packages/hardware-runner/src/worker.ts`, `packages/hardware-runner/src/evaluator.ts`, `packages/hardware-runner/src/provenance.ts`, `packages/hardware-runner/src/relay-server.ts`, `packages/hardware-runner/src/index.ts`, `packages/hardware-runner/src/types.ts`, `packages/controller/src/benchmark-gate.ts`, `packages/hardware-runner/test/**`, `packages/cli/src/main.ts`, `packages/cli/src/arguments.ts`, `packages/cli/test/runner-inline.test.ts`, `packages/cli/test/runner-cli.test.ts`
+      Owns: `packages/hardware-runner/src/config.ts`, `packages/hardware-runner/src/worker.ts`, `packages/hardware-runner/src/evaluator.ts`, `packages/hardware-runner/src/provenance.ts`, `packages/hardware-runner/src/relay-server.ts`, `packages/hardware-runner/src/index.ts`, `packages/hardware-runner/test/**`, `packages/cli/src/main.ts`, `packages/cli/src/arguments.ts`, `packages/cli/test/runner-inline.test.ts`
       Gate: review
+      Status: blocked_external (2026-12-01). The probe ran under PSA `restricted` on kind v0.33 (Kubernetes 1.37, containerd 2.3.4, kernel 6.17) and settled `namespaces_blocked`: RuntimeDefault seccomp denies namespace creation, the drop-ALL bounding set stops bubblewrap at uid mapping even with seccomp relaxed (which `restricted` forbids), and the node has no Landlock ABI. Stage 1 is delivered (`packages/hardware-runner/test/bwrap-namespace-probe.test.ts` holds `RECORDED_PROBE_OUTCOME`); no feature code was written and the stage-2 `Owns:` widenings are void.
       Acceptance: first, a recorded probe decides whether `native_os` can create its namespaces under the target Pod profile (RuntimeDefault seccomp, all capabilities dropped); if it cannot, the task reports that and stops before any feature code. Then `deviceOwnership: host` permits `sandboxBackend: native_os` with `probeMode: physical`, `hardwareProvenance.isolation` (the optional T9 field) records `docker` or `host_attested`, and `loopwright runner inline --config worker.yaml` serves relay and worker in one process on loopback; a loopback end-to-end test runs `benchmark-gate.v1` through the inline runner on `synthetic_fixture`; the physical evidence row stays `blocked_external`.
       Verify: `node scripts/run-tests.mjs --pkg hardware-runner && node scripts/run-tests.mjs --pkg cli`
 - [ ] **T12 · In-process gate documentation (phase 2)**
       Blocked by: T8, T10, T11
       Owns: `docs/operations/cli.md`, `docs/configuration/task-contract.md`, `docs/contribute/closure-matrix.md`, `docs/README.md`
-      Acceptance: `runner inline`, `deviceOwnership`, the `isolation` field, and the `blocked_external` row are documented and indexed.
+      Acceptance: the feasibility probe, its recorded `namespaces_blocked` verdict, the `isolation` field, and the `blocked_external` row are documented and indexed; `runner inline` and `deviceOwnership` are documented as not implemented in this version because the probe blocked them.
       Verify: `npm run lint:docs && npm run site`
 
 ### Test Plan
