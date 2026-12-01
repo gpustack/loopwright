@@ -1,6 +1,6 @@
 # Spec: Managed Controller in-process execution: `command.v1` checks, exec roles, and portable campaign state
 
-Status: Building
+Status: Shipped
 Type: Feature
 
 ## Summary

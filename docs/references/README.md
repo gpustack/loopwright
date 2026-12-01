@@ -30,7 +30,7 @@ Flat machine-readable reference hub for Loopwright schemas, CLI flags, Action in
 | `AttemptReceipt` | Resource kind | [Taskpack and Contract Reference](taskpack-and-contract-schema.md#receipts-and-evidence) |
 | `ArtifactManifest` | Contract schema | [Taskpack and Contract Reference](taskpack-and-contract-schema.md#receipts-and-evidence) |
 | `EvolutionCampaign` | Resource kind | [Taskpack and Contract Reference](taskpack-and-contract-schema.md#evolutioncampaign-bounds) |
-| `evolution-bundle.v1` | Export format | [Taskpack and Contract Reference](taskpack-and-contract-schema.md#evolutioncampaign-bounds) |
+| `evolution-bundle.v1` / `campaign-snapshot.v1` | Export formats | [Taskpack and Contract Reference](taskpack-and-contract-schema.md#evolutioncampaign-bounds) · [Campaign Snapshots](../configuration/campaign-snapshots.md) |
 | `TrustedRegistry` | Resource kind | [Controller and Registry Reference](controller-and-registry-schema.md#registry-and-handlers) |
 | `ControllerConfig` | Resource kind | [Controller and Registry Reference](controller-and-registry-schema.md#controllerconfig-bounds) |
 | `DecisionPolicy` | Resource kind | [Controller and Registry Reference](controller-and-registry-schema.md#decisionpolicy-schema) |
@@ -42,7 +42,7 @@ Flat machine-readable reference hub for Loopwright schemas, CLI flags, Action in
 | `loopwright step next\|submit\|cancel` | CLI coroutine | [Coding Agent Protocol Reference](coding-agent-protocol.md#stepyield-schema) |
 | `StepYield` | JSON envelope | [Coding Agent Protocol Reference](coding-agent-protocol.md#stepyield-schema) |
 | `candidate.files.json` | Inspect bundle | [Coding Agent Protocol Reference](coding-agent-protocol.md#overlay-apply-script) |
-| `command.v1` / `benchmark-gate.v1` | Check handlers | [Taskpack and Contract Reference](taskpack-and-contract-schema.md#verifiers-and-mounts) |
+| `command.v1` / `benchmark-gate.v1` | Check handlers | [Taskpack Ref](taskpack-and-contract-schema.md#verifiers-and-mounts) · [Controller Ref](controller-and-registry-schema.md#registry-and-handlers) |
 | `environmentBindings` | Env allowlist | [Controller and Registry Reference](controller-and-registry-schema.md#credentials-and-interpolation) |
 | `DECISION_FORBIDDEN_AUTHORITY_INTENTS` | Guard list | [Controller and Registry Reference](controller-and-registry-schema.md#advisory-port-hooks) |
 
