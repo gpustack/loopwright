@@ -89,6 +89,12 @@ export function validatePortsAgainstHostPolicy(
 export function resolveStoreLeaseMs(configuration: LoadedConfiguration, plan: CompiledPlan): number {
   let maxEndpointDurationMs = 0;
   for (const slot of plan.verifierSlots) {
+    // A `command.v1` check holds its permit for the whole script run, exactly as a gate endpoint holds its request.
+    if (slot.handler.implementation === 'command.v1') {
+      const timeoutMs = slot.handler.parameters.timeoutMs;
+      maxEndpointDurationMs = Math.max(maxEndpointDurationMs, typeof timeoutMs === 'number' ? timeoutMs : 0);
+      continue;
+    }
     if (slot.handler.implementation !== 'gate.v1' && slot.handler.implementation !== 'benchmark-gate.v1') continue;
     const ep = configuration.registry.spec.gateEndpoints.find(item => item.id === slot.handler.parameters.endpointRef);
     if (!ep) continue;
@@ -203,7 +209,8 @@ export async function admitRetainedRun(input: {
     }
   }
   const state = approvedState(effectiveConfig);
-  const compiled = await compilePlan(effectiveConfig);
+  // Resume and reconcile re-admit the retained plan: its `command.v1` slot records are re-used verbatim, and `LocalCheck` re-verifies them against the baseline before any dispatch.
+  const compiled = await compilePlan(effectiveConfig, { kind: 'retained', slots: retained.plan.verifierSlots });
   if (!compiled.ok) throw new ControllerFailure(compiled.error);
   const plan = compiled.value;
   const admitted = admitTask(plan.task, { admissionId: 'admission.' + hash('loopwright.dev/controller/admission/v1\0' + input.runId + '\0' + plan.planDigest.hex).hex.slice(0, 40), runId: input.runId });

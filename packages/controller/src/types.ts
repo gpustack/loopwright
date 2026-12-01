@@ -286,7 +286,9 @@ export interface LoadedConfiguration {
 }
 export interface CheckpointCapacity { readonly A: number; readonly N: number; readonly I: number; readonly C: number; readonly V: number; readonly J: number; readonly D: number;
   readonly publication: boolean; readonly additionalRefs: 4; readonly requiredRefs: 6; readonly checkpointBytes: 40960 }
-export interface VerifierSlot { readonly id: string; readonly checkId: string; readonly implicit: 'scope' | 'no_change' | null; readonly handler: Handler }
+export interface VerifierSlot { readonly id: string; readonly checkId: string; readonly implicit: 'scope' | 'no_change' | null; readonly handler: Handler;
+  /** Admission's record of the `command.v1` script directory digest at `target.sourceRevision`; `planDigest` covers it. Absent until admission. */
+  readonly scriptDirectoryDigest?: Digest }
 export interface PlannedRole { readonly roleId: string; readonly adapter: RoleAdapterKind; readonly profileRef: string; readonly providerCredentialRef: string | null; readonly runtime: RuntimeProfile; readonly policy: AdapterPolicyV2 }
 /** Planned role for `adapter: 'exec'`: carries the validated command that the exec runner spawns. */
 export interface ExecPlannedRole extends PlannedRole {

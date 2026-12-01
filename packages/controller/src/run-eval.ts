@@ -553,8 +553,10 @@ function isToolOperation(op: OperationRecord): boolean {
   if (
     op.intent.targetIdentity.startsWith('verifier:') ||
     op.intent.targetIdentity.startsWith('gate:') ||
+    op.intent.targetIdentity.startsWith('command:') ||
     receipt?.evidence.producerId === 'loopwright.byte-verifier.v1' ||
-    receipt?.evidence.producerId === 'loopwright.gate-verifier.v1'
+    receipt?.evidence.producerId === 'loopwright.gate-verifier.v1' ||
+    receipt?.evidence.producerId === 'loopwright.local-check.v1'
   ) {
     return false;
   }

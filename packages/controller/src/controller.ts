@@ -1,12 +1,12 @@
 import { mkdir, open, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { openPiAdapterV2, type PiAdapterV2, type PiCandidateArtifactInput, type PiHostV2, type PiOpenInputV2, type PiOutcomeV2 } from '@loopwright/agent-pi';
 import { LIMITS, admitTask, bindSubject, identifyManifest, validateRelativePath, type ArtifactManifest, type ArtifactRef, type Digest, type StepHandoffSelector, type StructuredFinding, type TaskLock } from '@loopwright/core';
 import { createLocalRun, type Authority, type LocalRunIdentity, type LocalRunStore } from '@loopwright/state';
 import { approvedState, selectRoleResources } from './config.js';
-import { compilePlan } from './compile.js';
+import { compilePlan, recordedLocalCheck } from './compile.js';
 import { ControllerFailure, refuse, result, safeDiagnostic, type ControllerDiagnostic } from './errors.js';
 import { privateDirectory, ArtifactStore, checkedRef, stateValue, streamVerifiedCasBlob } from './storage.js';
 import { ControllerOwner, bootIdentity } from './ownership.js';
@@ -39,6 +39,7 @@ import {
 } from './submission.js';
 import { prepareVerification, preflightVerification, Verifier, authenticatedCheck, verifierProofPaths, type PreflightRefusal, type VerifiedCheck, type ByteInventory, type PreparedVerification } from './verification.js';
 import { prepareGate, Gate, GATE_OUTPUT_BYTES, authenticatedGate, validateGateUrlOverrides, type PreparedGate } from './gate.js';
+import { LocalCheck, authenticatedLocalCheck, prepareLocalCheck, type PreparedLocalCheck } from './local-check.js';
 import {
   prepareBenchmarkGate,
   BenchmarkGate,
@@ -192,7 +193,7 @@ async function exclusiveJson(path: string, value: unknown): Promise<void> {
   const parent = await open(resolve(path, '..'), constants.O_RDONLY | constants.O_NOFOLLOW); try { await parent.sync(); } finally { await parent.close(); }
 }
 export async function createCycle(input: RunCycleInput, ports: ControllerPorts): Promise<CycleContext> {
-  const state = approvedState(input.configuration), compiled = await compilePlan(input.configuration); if (!compiled.ok) throw new ControllerFailure(compiled.error); const plan = compiled.value;
+  const state = approvedState(input.configuration), compiled = await compilePlan(input.configuration); if (!compiled.ok) throw new ControllerFailure(compiled.error); let plan = compiled.value;
   validatePortPolicyFields(ports, 'admission');
   const normalizedWatchedPaths = normalizeWatchedPaths(ports.watchedPaths, 'admission');
   validateGateUrlOverrides(ports.gateUrlOverrides, 'admission', input.configuration.registry.spec.gateEndpoints);
@@ -213,16 +214,24 @@ export async function createCycle(input: RunCycleInput, ports: ControllerPorts):
   let owner: ControllerOwner | null = null, store: LocalRunStore | null = null;
   try {
     owner = await ControllerOwner.acquire(directory, runId, plan.planDigest); const artifactDirectory = join(directory, 'artifacts'); await privateDirectory(artifactDirectory);
-    const artifacts = new ArtifactStore(artifactDirectory, owner, state.vault);
+    let artifacts = new ArtifactStore(artifactDirectory, owner, state.vault);
     const jsonPaths = verifierProofPaths(plan.verifierSlots);
     const source = await freezeSource(repository, plan.task, owner, artifacts, jsonPaths);
+    if (plan.verifierSlots.some(slot => slot.handler.implementation === 'command.v1')) {
+      // The script directory digest enters planDigest and the owner is bound to planDigest: admit under a provisional owner, then re-bind to the final plan.
+      const admitted = await compilePlan(input.configuration, { kind: 'baseline', source, owner });
+      if (!admitted.ok) throw new ControllerFailure(admitted.error);
+      plan = admitted.value;
+      await owner.release(); owner = await ControllerOwner.acquire(directory, runId, plan.planDigest);
+      artifacts = new ArtifactStore(artifactDirectory, owner, state.vault);
+    }
     const overlayBounds = overlayManifestBounds(plan.budgets.overlay);
     const admitted = admitTask(plan.task, { admissionId: 'admission.' + hash('loopwright.dev/controller/admission/v1\0' + runId + '\0' + plan.planDigest.hex).hex.slice(0, 40), runId });
     if (!admitted.ok) refuse('CONFIG_SCHEMA', '/spec/task', 'admission'); const lock = admitted.value, manifest = await artifacts.json('manifest', source.manifest, overlayBounds.manifestMaxBytes);
     const initial: ByteInventory = { manifest: source.manifest, ref: manifest, files: source.artifacts, baselineProofs: source.baselineProofs };
     // Core identity is pure; complete byte preflight still precedes S02 create/claim and every initial dispatch.
     for (const slot of plan.verifierSlots) {
-      if (slot.handler.implementation === 'gate.v1') continue;
+      if (slot.handler.implementation === 'gate.v1' || slot.handler.implementation === 'command.v1') continue;
       if (slot.handler.implementation === 'benchmark-gate.v1') {
         prepareBenchmarkGate(plan, lock, slot.id, initial, 0, randomBytes(16).toString('hex'), input.configuration.registry.spec.gateEndpoints);
         continue;
@@ -291,9 +300,29 @@ function extractGateVerdictExcerpt(checked: VerifiedCheck, isBenchmark: boolean)
   }
 }
 
+/** The same bounded view of an authenticated `command.v1` verdict: its check-out `detail` and `findings`, already validated by the contract parser. */
+function extractLocalCheckExcerpt(checked: VerifiedCheck): GateVerdictExcerpt {
+  const spec = authenticatedLocalCheck(checked).evidence.spec, findings: RepairFinding[] = [];
+  for (const item of spec.findings ?? []) {
+    if (findings.length >= MAX_REPAIR_FINDINGS) break;
+    findings.push({
+      title: item.title,
+      severity: item.severity,
+      ...(item.path !== undefined ? { path: item.path } : {}),
+      ...(item.line !== undefined ? { line: item.line } : {}),
+      ...(typeof item.evidence === 'string' ? { evidence: Array.from(item.evidence).slice(0, MAX_REPAIR_FINDING_EVIDENCE_CODEPOINTS).join('') } : {}),
+    });
+  }
+  return {
+    ...(typeof spec.detail === 'string' ? { detail: Array.from(spec.detail).slice(0, MAX_REPAIR_DETAIL_CODEPOINTS).join('') } : {}),
+    ...(findings.length > 0 ? { findings } : {}),
+  };
+}
+
 export class Cycle {
   head: ProgressHead | null; candidate: ByteInventory; submission: RetainedSubmission | null = null; readonly checks = new Map<string, VerifiedCheck>(); readonly refusals = new Map<string, PreflightRefusal>();
   readonly deadline: WorkDeadline; readonly events: ControllerEvents; readonly verifier: Verifier; readonly gate: Gate; readonly benchmarkGate: BenchmarkGate; readonly publisher: Publication;
+  readonly localCheck: LocalCheck;
   readonly advisoryObservations: Record<string, unknown>[] = [];
   #activeAdapter: PiAdapterV2 | null = null; #candidateKnown = true; #cleanup: ControllerIncident['cleanup'] = 'complete';
   readonly #baseTreeBundles = new Map<string, BenchmarkBaseTreeBundle | null>();
@@ -308,6 +337,9 @@ export class Cycle {
     this.gate = new Gate(context.store, context.authority, context.artifacts, context.plan, context.lock, ref => approvedState(context.loaded).vault.resolveNetworkCredential(ref),
       () => { const bound = bindSubject(context.lock, this.candidate.manifest, overlayOpts); if (!bound.ok) refuse('ARTIFACT_INVALID', '', 'verification'); return bound.value; },
       detail => this.events.push('gate_waiting', null, null, null, [], detail), context.ports.gateUrlOverrides);
+    this.localCheck = new LocalCheck(context.store, context.authority, context.artifacts, context.plan, context.lock,
+      () => { const bound = bindSubject(context.lock, this.candidate.manifest, overlayOpts); if (!bound.ok) refuse('ARTIFACT_INVALID', '', 'verification'); return bound.value; },
+      { runRoot: dirname(context.directory), cycle: this });
     this.benchmarkGate = new BenchmarkGate(
       context.store,
       context.authority,
@@ -616,6 +648,7 @@ export class Cycle {
     const impl = slot.handler.implementation;
     const gateSlot = impl === 'gate.v1';
     const benchmarkSlot = impl === 'benchmark-gate.v1';
+    const commandSlot = impl === 'command.v1';
     const isPreemptedBenchmark =
       benchmarkSlot && (checked.reason === 'BENCHMARK_PREEMPTED' || authenticatedBenchmarkGate(checked).retryablePreemption);
     let draft: Draft = {
@@ -630,7 +663,9 @@ export class Cycle {
         ? authenticatedGate(checked)
         : benchmarkSlot
           ? authenticatedBenchmarkGate(checked)
-          : authenticatedCheck(checked);
+          : commandSlot
+            ? authenticatedLocalCheck(checked)
+            : authenticatedCheck(checked);
       const stable = hash(
         canonical({
           slot: slot.id,
@@ -664,7 +699,9 @@ export class Cycle {
     if (reworkCheckNode?.onRework) {
       const detail = (gateSlot || benchmarkSlot)
         ? extractGateVerdictExcerpt(checked, benchmarkSlot).detail
-        : undefined;
+        : commandSlot
+          ? extractLocalCheckExcerpt(checked).detail
+          : undefined;
       const reasonText = checked.reason ?? 'check_failed';
       const summary = detail
         ? `Check ${reworkCheckNode.id} (${checked.checkId}) failed: ${reasonText} — ${detail}`
@@ -771,12 +808,15 @@ export class Cycle {
       const impl = plan.verifierSlots.find(item => item.id === slotId)!.handler.implementation;
       const gateSlot = impl === 'gate.v1';
       const benchmarkSlot = impl === 'benchmark-gate.v1';
+      const commandSlot = impl === 'command.v1';
       const baseTreeBundle = benchmarkSlot ? await this.#ensureBenchmarkBaseTreeBundle() : undefined;
-      const job: PreparedVerification | PreparedGate | PreparedBenchmarkGate = gateSlot
+      const job: PreparedVerification | PreparedGate | PreparedBenchmarkGate | PreparedLocalCheck = gateSlot
         ? prepareGate(plan, lock, slotId, this.candidate, this.generation, existing.producerNonce, this.context.loaded.registry.spec.gateEndpoints)
         : benchmarkSlot
           ? prepareBenchmarkGate(plan, lock, slotId, this.candidate, this.generation, existing.producerNonce, this.context.loaded.registry.spec.gateEndpoints, baseTreeBundle)
-          : prepareVerification(plan, lock, slotId, { manifest: this.context.source.manifest, ref: await artifacts.json('manifest', this.context.source.manifest, bounds.manifestMaxBytes), files: this.context.source.artifacts, baselineProofs: this.context.source.baselineProofs }, this.candidate, this.generation, existing.producerNonce);
+          : commandSlot
+            ? prepareLocalCheck(plan, lock, slotId, this.candidate, this.generation, existing.producerNonce, recordedLocalCheck(plan.verifierSlots.find(item => item.id === slotId)!))
+            : prepareVerification(plan, lock, slotId, { manifest: this.context.source.manifest, ref: await artifacts.json('manifest', this.context.source.manifest, bounds.manifestMaxBytes), files: this.context.source.artifacts, baselineProofs: this.context.source.baselineProofs }, this.candidate, this.generation, existing.producerNonce);
       const operation = this.context.store.getOperation(job.operationId);
       const isFresh = !operation.ok && operation.error.code === 'RECORD_NOT_FOUND' && existing.receipt === null;
       const restored = isFresh
@@ -784,12 +824,16 @@ export class Cycle {
             ? this.gate.run(job as PreparedGate, this.deadline.abort.signal)
             : benchmarkSlot
               ? this.benchmarkGate.run(job as PreparedBenchmarkGate, this.deadline.abort.signal)
-              : this.verifier.run(job as PreparedVerification, this.deadline.abort.signal))
+              : commandSlot
+                ? this.localCheck.run(job as PreparedLocalCheck, this.deadline.abort.signal)
+                : this.verifier.run(job as PreparedVerification, this.deadline.abort.signal))
         : await (gateSlot
             ? this.gate.restore(job as PreparedGate)
             : benchmarkSlot
               ? this.benchmarkGate.restore(job as PreparedBenchmarkGate, this.deadline.abort.signal)
-              : this.verifier.restore(job as PreparedVerification));
+              : commandSlot
+                ? this.localCheck.restore(job as PreparedLocalCheck)
+                : this.verifier.restore(job as PreparedVerification));
       if (existing.receipt !== null && (!same(existing.receipt, restored.receipt) || !same(existing.output, restored.output))) refuse('RECOVERY_REQUIRED', '', 'recovery');
       this.checks.set(key, restored);
       const ordinal = plan.verifierSlots.findIndex(slot => slot.id === slotId), phase = 'verify.' + this.generation + '.' + ordinal;
@@ -805,7 +849,8 @@ export class Cycle {
     const impl = plan.verifierSlots[ordinal]!.handler.implementation;
     const gateSlot = impl === 'gate.v1';
     const benchmarkSlot = impl === 'benchmark-gate.v1';
-    const sized = gateSlot || benchmarkSlot ? null : preflightVerification(plan, lock, slotId, source, this.candidate, this.generation, nonce), phase = 'verify.' + this.generation + '.' + ordinal;
+    const commandSlot = impl === 'command.v1';
+    const sized = gateSlot || benchmarkSlot || commandSlot ? null : preflightVerification(plan, lock, slotId, source, this.candidate, this.generation, nonce), phase = 'verify.' + this.generation + '.' + ordinal;
     if (sized && sized.kind === 'refused') {
       const row = await this.verifier.storeRefusal(sized.prepared); await this.events.push('verification', 'OUTPUT_LIMIT');
       await this.publish({ ...this.draft, stage: { ...this.draft.stage, kind: 'verifier_pre' }, verifierRefusals: [...this.draft.verifierRefusals, row] }, phase + '.pre');
@@ -813,11 +858,13 @@ export class Cycle {
       const checked = await this.verifier.restoreRefusal(sized.prepared, row); this.refusals.set(slotId + ':' + this.generation, checked); return checked;
     }
     const baseTreeBundle = benchmarkSlot ? await this.#ensureBenchmarkBaseTreeBundle() : undefined;
-    const job: PreparedVerification | PreparedGate | PreparedBenchmarkGate = gateSlot
+    const job: PreparedVerification | PreparedGate | PreparedBenchmarkGate | PreparedLocalCheck = gateSlot
       ? prepareGate(plan, lock, slotId, this.candidate, this.generation, nonce, this.context.loaded.registry.spec.gateEndpoints)
       : benchmarkSlot
         ? prepareBenchmarkGate(plan, lock, slotId, this.candidate, this.generation, nonce, this.context.loaded.registry.spec.gateEndpoints, baseTreeBundle)
-        : sized!.job;
+        : commandSlot
+          ? prepareLocalCheck(plan, lock, slotId, this.candidate, this.generation, nonce, recordedLocalCheck(plan.verifierSlots[ordinal]!))
+          : sized!.job;
     await this.events.push('verification', null);
     const epochTag = this.reworkEpoch > 0 ? { reworkEpoch: this.reworkEpoch } : {};
     await this.publish({ ...this.draft, stage: { ...this.draft.stage, kind: 'verifier_pre' }, verifierReceipts: [...this.draft.verifierReceipts, { slot: slotId, generation: this.generation, operationId: job.operationId, producerNonce: nonce, output: null, receipt: null, ...epochTag }] }, phase + '.pre');
@@ -826,7 +873,9 @@ export class Cycle {
       ? this.gate.run(job as PreparedGate, this.deadline.abort.signal)
       : benchmarkSlot
         ? this.benchmarkGate.run(job as PreparedBenchmarkGate, this.deadline.abort.signal)
-        : this.verifier.run(job as PreparedVerification, this.deadline.abort.signal));
+        : commandSlot
+          ? this.localCheck.run(job as PreparedLocalCheck, this.deadline.abort.signal)
+          : this.verifier.run(job as PreparedVerification, this.deadline.abort.signal));
     this.checks.set(slotId + ':' + this.generation, checked);
     await this.#finalizeVerifierPost(slotId, checked, ordinal, phase);
     return checked;
@@ -1133,7 +1182,7 @@ export class Cycle {
           }
         }
         if (!isRecord(parsed)) continue;
-        const payload = slot.handler.implementation === 'gate.v1' ? parsed.disposition : parsed.response;
+        const payload = slot.handler.implementation === 'gate.v1' || slot.handler.implementation === 'command.v1' ? parsed.disposition : parsed.response;
         if (isRecord(payload) && typeof payload.status === 'string' && payload.status !== 'passed') {
           failedChecks.add(slot.checkId);
           if (typeof payload.reason === 'string' && payload.reason.length > 0) {
@@ -1834,7 +1883,9 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
       const slot = plan.verifierSlots.find(slot => slot.id === check.slotId)!;
       const excerpt = (slot.handler.implementation === 'gate.v1' || slot.handler.implementation === 'benchmark-gate.v1')
         ? extractGateVerdictExcerpt(check, slot.handler.implementation === 'benchmark-gate.v1')
-        : {};
+        : slot.handler.implementation === 'command.v1'
+          ? extractLocalCheckExcerpt(check)
+          : {};
       return {
         checkId: check.checkId,
         handler: slot.handler.implementation,

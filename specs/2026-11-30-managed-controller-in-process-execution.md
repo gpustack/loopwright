@@ -119,7 +119,10 @@ controller's own environment on a host whose isolation the registry attests.
   `step next`, which take `--repo`) resolves the script and `toolchainPaths` at
   `sourceRevision`, checks the executable bit, and records the directory digest in the compiled
   slot, which `planDigest` covers. `TaskLock` does not change. A missing or non-executable
-  script at admission fails `CONFIG_REFERENCE`.
+  script at admission fails `CONFIG_REFERENCE`. On `resume` and reconcile the retained plan
+  artifact carries the digest, and `LocalCheck` re-verifies digest, executable bit, protection, and
+  toolchain before dispatch. `check` refuses a plan whose `allowedEvidenceLevels` for a
+  `command.v1` slot lacks `host_execution`.
 - **Script contract.** Managed Controller defines its own contract; it does not reuse the
   Taskpack one. Environment: `PATH` is `/usr/local/bin:/usr/bin:/bin` with `toolchainPaths`
   prepended; `HOME` and `TMPDIR` point at a disposable scratch directory; `LANG=C.UTF-8`;
@@ -145,7 +148,8 @@ controller's own environment on a host whose isolation the registry attests.
   recorded group is killed; it is never re-dispatched under the same operation.
 - **Evidence.** The output artifact and a bounded, scrubbed stderr tail are bound to
   `candidateDigest`. The receipt carries `method: 'direct_script'`, the script path, the script
-  directory digest, and the registry digest. `inspect` exports them in `verification.json`.
+  directory digest, and the registry digest. `inspect` exports them in the inspect bundle's
+  `verifier-receipts.json` (core's `verification.json` rows keep their own shape).
   `onRework` returns `detail` to the author: the controller's rework summary must extract
   `detail` for `command.v1` slots as it does for gate slots today
   ([controller.ts](../packages/controller/src/controller.ts)). A run accepts `host_execution`
@@ -548,9 +552,9 @@ and T11 have disjoint `Owns:` and start together; T5 follows T2.
       Gate: review
       Acceptance: the contract module exports the environment names, the env name rule, and the `$LOOPWRIGHT_CHECK_OUT` parser (64 KiB, `passed` and `summary` refused, metric and finding bounds); `packages/core/src/index.ts` also exports the T2 limits (`LOCAL_CHECK_LIMITS`, `EXEC_LIMITS`) and `handlerCapability`. `LocalCheck.run(job, signal)` follows `Gate.run` and executes the script in its own process group with the binding marker written first: candidate materialized through the T1 helpers into a disposable directory, the F1 environment, `timeoutMs` with process-group kill, exit-code mapping, output artifact bound to `candidateDigest`, scrubbed stderr tail, receipt with `method: 'direct_script'` and the script and registry digests. The captured overlay is byte-identical before and after; an operation without a proof marker settles `blocked` with `EVIDENCE_UNAVAILABLE` and is not re-dispatched.
       Verify: `node scripts/run-tests.mjs --pkg core && node scripts/run-tests.mjs --pkg controller`
-- [ ] **T4 · `command.v1` controller integration**
+- [x] **T4 · `command.v1` controller integration**
       Blocked by: T3
-      Owns: `packages/controller/src/compile.ts`, `packages/controller/src/controller.ts`, `packages/controller/src/recovery.ts`, `packages/controller/src/handlers.ts`, `packages/controller/src/errors.ts`, `packages/controller/src/retained.ts`, `packages/controller/src/acceptance.ts`, `packages/controller/test/compile.test.ts`, `packages/controller/test/rework.test.ts`, `packages/controller/test/local-check-integration.test.ts`, `packages/controller/test/recovery-cycle.test.ts`
+      Owns: `packages/controller/src/compile.ts`, `packages/controller/src/controller.ts`, `packages/controller/src/recovery.ts`, `packages/controller/src/handlers.ts`, `packages/controller/src/errors.ts`, `packages/controller/src/retained.ts`, `packages/controller/src/acceptance.ts`, `packages/controller/src/types.ts`, `packages/controller/src/reconcile.ts`, `packages/controller/src/inspect.ts`, `packages/controller/src/run-eval.ts`, `packages/controller/test/compile.test.ts`, `packages/controller/test/rework.test.ts`, `packages/controller/test/local-check-integration.test.ts`, `packages/controller/test/recovery-cycle.test.ts`
       Gate: review
       Acceptance: admission resolves the script and `toolchainPaths` at `target.sourceRevision` from the baseline tree, requires the executable bit and a fully protected script directory, and records the directory digest in the compiled slot; `check` validates schema and budget only; the controller dispatches `command.v1` slots to `LocalCheck`, extracts `detail` for them in the rework summary, and exports the receipt through `inspect`; recovery settles a `command.v1` operation without a proof marker as `blocked`. A controller cycle test with the deterministic fake adapter as author and the T3 stub scripts settles `completed` for a passing script and reworks with `detail` for a failing one. `installedHandlerDigests()` in `handlers.ts` lists `command.v1`, and the `safePath` segment whitelist in `errors.ts` covers the new refusal paths (`host`, `localChecks`, `backend`, `command`, `script`, `env`, `toolchainPaths`, `exec`, `captureBytes`, `credentialRefs`).
       Verify: `node scripts/run-tests.mjs --pkg controller`

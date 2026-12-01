@@ -1,7 +1,8 @@
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { validateDocument } from '@loopwright/core';
 import { reopenLocalRun, type Authority, type LocalRunStore } from '@loopwright/state';
 import { approvedState } from './config.js';
+import { recordedLocalCheck } from './compile.js';
 import { ControllerFailure, refuse, result } from './errors.js';
 import { ControllerOwner } from './ownership.js';
 import {
@@ -22,6 +23,7 @@ import { boundFindingsForObservations, hydrateStepVerdicts, normalizeSubmission,
 import { freeze, record, same } from './schema.js';
 import { Verifier, prepareVerification, verifierProofPaths, type ByteInventory } from './verification.js';
 import { Gate, GATE_OUTPUT_BYTES, prepareGate, validateGateUrlOverrides } from './gate.js';
+import { LOCAL_CHECK_OUTPUT_BYTES, LocalCheck, prepareLocalCheck } from './local-check.js';
 import {
   BenchmarkGate,
   BENCHMARK_OUTPUT_BYTES,
@@ -114,7 +116,7 @@ export async function retainedPrimary(context: CycleContext, head: ProgressHead)
   return freeze({ kind: 'incident', version: 1, incident: incident as unknown as ControllerIncident });
 }
 export async function reconcileInterruptedOperations(context: CycleContext, head: ProgressHead | null, candidate: ByteInventory, storeId: string): Promise<void> {
-  const { plan, lock, store, authority, artifacts, loaded, source, descriptor, ports } = context;
+  const { plan, lock, store, authority, artifacts, loaded, source, descriptor, ports, directory } = context;
   if (head?.progress.stage.kind === 'verifier_pre') {
     const row = head.progress.verifierReceipts.find(item => item.generation === head.progress.candidate.generation && item.receipt === null);
     if (row) {
@@ -167,6 +169,10 @@ export async function reconcileInterruptedOperations(context: CycleContext, head
                 head.progress.verifierReceipts,
               ),
           ).restore(prepared, context.signal);
+        } else if (slot.handler.implementation === 'command.v1') {
+          // Recovery only settles: no live cycle, so the module kills the recorded group, discards the workspace and blocks an operation without a proof.
+          const prepared = prepareLocalCheck(plan, lock, row.slot, candidate, head.progress.candidate.generation, row.producerNonce, recordedLocalCheck(slot));
+          await new LocalCheck(store, authority, artifacts, plan, lock, () => subject, { runRoot: dirname(directory), cycle: null }).restore(prepared);
         } else {
           const bounds = overlayManifestBounds(plan.budgets.overlay);
           const prepared = prepareVerification(plan, lock, row.slot, { manifest: source.manifest, ref: await artifacts.json('manifest', source.manifest, bounds.manifestMaxBytes), files: source.artifacts, ...(source.baselineProofs ? { baselineProofs: source.baselineProofs } : {}) }, candidate, head.progress.candidate.generation, row.producerNonce);
@@ -282,8 +288,8 @@ export function resumeCycleWithPorts(input: RunCycleInput, ports: ControllerPort
             }
             try {
               const impl = slot.handler.implementation;
-              const isGateLike = impl === 'gate.v1' || impl === 'benchmark-gate.v1';
-              const outCap = impl === 'gate.v1' ? GATE_OUTPUT_BYTES : impl === 'benchmark-gate.v1' ? BENCHMARK_OUTPUT_BYTES : 65536;
+              const isGateLike = impl === 'gate.v1' || impl === 'benchmark-gate.v1' || impl === 'command.v1';
+              const outCap = impl === 'gate.v1' ? GATE_OUTPUT_BYTES : impl === 'benchmark-gate.v1' ? BENCHMARK_OUTPUT_BYTES : impl === 'command.v1' ? LOCAL_CHECK_OUTPUT_BYTES : 65536;
               const rawOut = parsePrivateJson(await artifacts.read(settledReceipt.evidence.artifact, outCap), outCap) as Record<string, unknown>;
               const dispositionObj = isGateLike ? (rawOut.disposition as Record<string, unknown> | undefined) : undefined;
               const status = isGateLike

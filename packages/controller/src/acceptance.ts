@@ -24,6 +24,7 @@ import type { LocalRunStore } from '@loopwright/state';
 import { authenticatedCheck, authenticatedRefusal, type PreflightRefusal, type VerifiedCheck } from './verification.js';
 import { authenticatedGate } from './gate.js';
 import { authenticatedBenchmarkGate } from './benchmark-gate.js';
+import { LOCAL_CHECK_PRODUCER_ID, authenticatedLocalCheck } from './local-check.js';
 import { STREAM_CHUNK_BYTES, inside } from './files.js';
 import { journal } from './progress.js';
 import { canonical, freeze, hash, same } from './schema.js';
@@ -352,11 +353,13 @@ const tree = (input: unknown): unknown => JSON.parse(canonical(input));
 function authenticateCheckByImpl(impl: string | undefined, checked: VerifiedCheck) {
   if (impl === 'gate.v1') return authenticatedGate(checked);
   if (impl === 'benchmark-gate.v1') return authenticatedBenchmarkGate(checked);
+  if (impl === 'command.v1') return authenticatedLocalCheck(checked);
   return authenticatedCheck(checked);
 }
 function expectedProducerByImpl(impl: string | undefined): string {
   if (impl === 'gate.v1') return 'loopwright.gate-verifier.v1';
   if (impl === 'benchmark-gate.v1') return 'loopwright.benchmark-gate.v1';
+  if (impl === 'command.v1') return LOCAL_CHECK_PRODUCER_ID;
   return 'loopwright.byte-verifier.v1';
 }
 export function evaluateControllerAcceptance(plan: CompiledPlan, lock: TaskLock, candidate: ArtifactManifest, candidateFiles: readonly (ResolvedArtifactInput | CandidateFileEntry)[], generation: number,
@@ -444,7 +447,9 @@ export function evaluateControllerAcceptance(plan: CompiledPlan, lock: TaskLock,
       ? authenticatedGate(verified).evidence
       : slot.handler.implementation === 'benchmark-gate.v1'
         ? authenticatedBenchmarkGate(verified).evidence
-        : authenticatedCheck(verified).evidence;
+        : slot.handler.implementation === 'command.v1'
+          ? authenticatedLocalCheck(verified).evidence
+          : authenticatedCheck(verified).evidence;
     return {
       checkId: check.id,
       status: verified.status,
