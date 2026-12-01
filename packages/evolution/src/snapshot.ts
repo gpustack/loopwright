@@ -43,6 +43,7 @@ import {
   verifyIndividualReceiptBytes,
   verifyNonSymlinkDirectoryFd,
   writeNewFileNoFollow,
+  type ReceiptSignatureVerifier,
 } from './bundle-fs.js';
 import {
   canonicalizeJson,
@@ -209,6 +210,7 @@ export interface CampaignSnapshotCommonOptions {
   readonly allowSyntheticProbe?: boolean;
   readonly allowHostAttested?: boolean;
   readonly receiptSigningSecret?: string;
+  readonly verifyReceiptSignature?: ReceiptSignatureVerifier;
   readonly scrubber?: SecretScrubber;
   readonly maxBlobBytes?: number;
 }
@@ -264,6 +266,7 @@ interface ResolvedSnapshotOptions {
   readonly allowHostAttested: boolean;
   readonly maxBlobBytes: number;
   readonly receiptSigningSecret: string | undefined;
+  readonly verifyReceiptSignature: ReceiptSignatureVerifier | undefined;
 }
 
 interface VerifiedCampaignSnapshot {
@@ -434,13 +437,19 @@ function parseManifest(obj: Record<string, NullProtoJson>, path: string): Campai
     }
     if (seenPaths.has(relPath)) invalid(`duplicate member path "${relPath}"`, `${mPath}/path`);
     seenPaths.add(relPath);
+    let mediaType: string | undefined;
+    if (mObj['mediaType'] !== undefined) {
+      const mt = expectString(mObj['mediaType'], 1, 128, `${mPath}/mediaType`);
+      if (!PRINTABLE_ASCII_RE.test(mt)) {
+        invalid('mediaType must be printable ASCII', `${mPath}/mediaType`);
+      }
+      mediaType = mt;
+    }
     members.push({
       path: relPath,
       digest: expectDigest(mObj['digest'], `${mPath}/digest`),
       byteLength: expectInteger(mObj['byteLength'], 0, Number.MAX_SAFE_INTEGER, `${mPath}/byteLength`),
-      ...(mObj['mediaType'] === undefined
-        ? {}
-        : { mediaType: expectString(mObj['mediaType'], 1, 128, `${mPath}/mediaType`) }),
+      ...(mediaType === undefined ? {} : { mediaType }),
     });
   }
   for (const required of REQUIRED_MEMBERS) {
@@ -820,14 +829,16 @@ function toScratchpadV1(snap: ScratchpadSnapshotRecord): SnapshotScratchpadRecor
 }
 
 /** Read only the `status` field of a stored receipt so a signed non-approved verdict can be skipped. */
-function peekReceiptStatus(rawBytes: Uint8Array, individualId: string): string {
+function peekReceiptStatus(rawBytes: Uint8Array, individualId: string, scrubber: SecretScrubber): string {
   const diagPath = `/receipts/${individualId}`;
   if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_RECEIPT_FILE_BYTES) {
     throw new EvolutionError('ARTIFACT_INVALID', `receipt exceeds bounds for ${individualId}`, diagPath);
   }
+  const text = decodeUtf8Strict(rawBytes, diagPath);
+  assertCleanSecretText(text, scrubber, diagPath);
   let parsed: NullProtoJson;
   try {
-    parsed = parseNullProtoJson(decodeUtf8Strict(rawBytes, diagPath), MAX_RECEIPT_FILE_BYTES, diagPath);
+    parsed = parseNullProtoJson(text, MAX_RECEIPT_FILE_BYTES, diagPath);
   } catch (err: unknown) {
     throw new EvolutionError('ARTIFACT_INVALID', `malformed verdict receipt JSON: ${err instanceof Error ? err.message : String(err)}`, diagPath);
   }
@@ -848,6 +859,9 @@ function resolveOptions(options: CampaignSnapshotCommonOptions): ResolvedSnapsho
   if (!Number.isSafeInteger(maxBlobBytes) || maxBlobBytes < 1) {
     throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'maxBlobBytes must be a positive integer', '/maxBlobBytes');
   }
+  if (options.verifyReceiptSignature !== undefined && typeof options.verifyReceiptSignature !== 'function') {
+    throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'verifyReceiptSignature must be a function', '/verifyReceiptSignature');
+  }
   return {
     scrubber: options.scrubber ?? DEFAULT_SECRET_SCRUBBER,
     allowSyntheticProbe: options.allowSyntheticProbe === true,
@@ -856,6 +870,7 @@ function resolveOptions(options: CampaignSnapshotCommonOptions): ResolvedSnapsho
     receiptSigningSecret: typeof options.receiptSigningSecret === 'string' && options.receiptSigningSecret.length > 0
       ? options.receiptSigningSecret
       : undefined,
+    verifyReceiptSignature: options.verifyReceiptSignature,
   };
 }
 
@@ -970,11 +985,11 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
       const rawBytes = await readVerifiedCasBlob(campaignRoot, verdictReceiptCasDigest.hex, {
         maxBytes: MAX_RECEIPT_FILE_BYTES,
       });
-      if (peekReceiptStatus(rawBytes, ind.individualId) === 'approved') {
-        if (resolved.receiptSigningSecret === undefined) {
+      if (peekReceiptStatus(rawBytes, ind.individualId, resolved.scrubber) === 'approved') {
+        if (resolved.receiptSigningSecret === undefined && resolved.verifyReceiptSignature === undefined) {
           throw new EvolutionError(
             'EXPORT_UNVERIFIED_FORBIDDEN',
-            `receiptSigningSecret is required to verify the approved verdict receipt of ${ind.individualId}`,
+            `receiptSigningSecret or verifyReceiptSignature is required to verify the approved verdict receipt of ${ind.individualId}`,
             '/receiptSigningSecret',
           );
         }
@@ -982,7 +997,8 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
           expectedTargetCellId: campaign.manifest.spec.targetCellId,
           allowSyntheticProbe: resolved.allowSyntheticProbe,
           allowHostAttested: resolved.allowHostAttested,
-          receiptSigningSecret: resolved.receiptSigningSecret,
+          ...(resolved.receiptSigningSecret !== undefined ? { receiptSigningSecret: resolved.receiptSigningSecret } : {}),
+          ...(resolved.verifyReceiptSignature !== undefined ? { verifyReceiptSignature: resolved.verifyReceiptSignature } : {}),
           scrubber: resolved.scrubber,
           maxBlobBytes: resolved.maxBlobBytes,
           bindReceiptFields: true,
@@ -1028,7 +1044,15 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
   const stagedFiles: { readonly relPath: string; readonly bytes: Buffer; readonly mediaType: string }[] = [];
   const pushText = (relPath: string, text: string, mediaType: string): void => {
     assertCleanSecretText(text, resolved.scrubber, `/${relPath}`);
-    stagedFiles.push({ relPath, bytes: Buffer.from(text, 'utf8'), mediaType });
+    const bytes = Buffer.from(text, 'utf8');
+    if (bytes.byteLength > MAX_SNAPSHOT_MEMBER_BYTES) {
+      throw new EvolutionError(
+        'ARTIFACT_INVALID',
+        `snapshot member ${relPath} exceeds ${MAX_SNAPSHOT_MEMBER_BYTES} bytes`,
+        `/${relPath}`,
+      );
+    }
+    stagedFiles.push({ relPath, bytes, mediaType });
   };
   pushText(CAMPAIGN_MEMBER, canonicalizeJson(toCampaignV1(campaign)), CAMPAIGN_SNAPSHOT_JSON_MEDIA_TYPE);
   pushText(INDIVIDUALS_MEMBER, serializeJsonl(individualDocs), CAMPAIGN_SNAPSHOT_NDJSON_MEDIA_TYPE);
@@ -1413,10 +1437,10 @@ async function loadAndVerifySnapshot(options: VerifyCampaignSnapshotOptions): Pr
     if (listed.digest.hex !== ind.receipt.hex) {
       invalid(`receipt member "${relPath}" digest does not match individual "${ind.individualId}"`, `/${relPath}`);
     }
-    if (resolved.receiptSigningSecret === undefined) {
+    if (resolved.receiptSigningSecret === undefined && resolved.verifyReceiptSignature === undefined) {
       throw new EvolutionError(
         'EXPORT_UNVERIFIED_FORBIDDEN',
-        `receiptSigningSecret is required to verify the approved verdict receipt of ${ind.individualId}`,
+        `receiptSigningSecret or verifyReceiptSignature is required to verify the approved verdict receipt of ${ind.individualId}`,
         '/receiptSigningSecret',
       );
     }
@@ -1424,7 +1448,8 @@ async function loadAndVerifySnapshot(options: VerifyCampaignSnapshotOptions): Pr
       expectedTargetCellId: campaign.manifest.spec.targetCellId,
       allowSyntheticProbe: resolved.allowSyntheticProbe,
       allowHostAttested: resolved.allowHostAttested,
-      receiptSigningSecret: resolved.receiptSigningSecret,
+      ...(resolved.receiptSigningSecret !== undefined ? { receiptSigningSecret: resolved.receiptSigningSecret } : {}),
+      ...(resolved.verifyReceiptSignature !== undefined ? { verifyReceiptSignature: resolved.verifyReceiptSignature } : {}),
       scrubber: resolved.scrubber,
       maxBlobBytes: resolved.maxBlobBytes,
       bindReceiptFields: true,
@@ -1659,9 +1684,7 @@ export async function importCampaignSnapshot(options: ImportCampaignSnapshotOpti
     try {
       await populateImportedStore(stateDir, verified, resolved, clock);
     } catch (err: unknown) {
-      if (!(err instanceof EvolutionError && err.code === 'EVOLUTION_CONFLICT')) {
-        await removeImportedFilesInExistingDir(stateDir);
-      }
+      await removeImportedFilesInExistingDir(stateDir);
       throw err;
     }
   }

@@ -29,6 +29,7 @@ import {
   CAMPAIGN_APPLICATION_ID,
   CAMPAIGN_CLOCK_MAX_DRIFT_MS,
   CAMPAIGN_FORMAT_VERSION,
+  SCRATCHPAD_MAX_BYTES,
   EvolutionError,
   type CampaignClockSource,
   type CampaignLease,
@@ -2173,6 +2174,9 @@ export class EvolutionCampaignStore {
       assertDigest(input.snapshotDigest, 'snapshotDigest');
       assertDriverConstraint(campaign.driverConstraint, '/driverConstraint');
       const manifest = parseEvolutionCampaignDocument(campaign.manifest);
+      if (campaign.name !== manifest.metadata.name) {
+        throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'campaign.name must match manifest.metadata.name', '/name');
+      }
 
       for (const tc of input.teamConfigs) {
         assertSafeId(tc.teamConfigId, 'teamConfigId');
@@ -2220,8 +2224,12 @@ export class EvolutionCampaignStore {
       for (const snap of input.scratchpadSnapshots) {
         assertSafeId(snap.snapshotId, 'snapshotId');
         assertDigest(snap.casDigest, 'casDigest');
-        if (!Number.isSafeInteger(snap.byteLength) || snap.byteLength < 0 || snap.byteLength > 16_384) {
-          throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'byteLength must be within 0..16384', '/byteLength');
+        if (!Number.isSafeInteger(snap.byteLength) || snap.byteLength < 0 || snap.byteLength > SCRATCHPAD_MAX_BYTES) {
+          throw new EvolutionError(
+            'EVOLUTION_SCHEMA_INVALID',
+            `byteLength must be within 0..${SCRATCHPAD_MAX_BYTES}`,
+            '/byteLength',
+          );
         }
       }
 

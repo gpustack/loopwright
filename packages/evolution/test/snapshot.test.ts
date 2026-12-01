@@ -16,6 +16,7 @@ import {
 } from '@loopwright/core';
 import {
   signBenchmarkVerdict,
+  verifyBenchmarkVerdictSignature,
   type BenchmarkOutputArtifact,
   type BenchmarkVerdict,
   type SignedBenchmarkVerdictReceipt,
@@ -1779,6 +1780,227 @@ test('snapshot: prototype-pollution keys and forbidden modelId labels are reject
       () => verifyCampaignSnapshot({ bundleDir: badBanditDir, receiptSigningSecret: TEST_HMAC_SECRET }),
       'ARTIFACT_INVALID',
     );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('snapshot: verifyReceiptSignature callback parity across export, verify, and import without receiptSigningSecret', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'evo-snapshot-verifier-cb-'));
+  try {
+    const campaignRoot = join(tempDir, 'campaign');
+    const seeded = await seedSnapshotCampaign(campaignRoot, { clock: makeSteppingClock(HIGH_MONO_MS) });
+    const outDir = join(tempDir, 'snapshot');
+    const verifiedOnWrite: string[] = [];
+    const verifyHmac = (receipt: SignedBenchmarkVerdictReceipt): boolean => verifyBenchmarkVerdictSignature(
+      TEST_HMAC_SECRET,
+      receipt as unknown as Readonly<Record<string, unknown>>,
+      receipt.signature,
+    );
+    const verifier = (
+      receipt: SignedBenchmarkVerdictReceipt,
+      _rawBytes: Uint8Array,
+      individualId: string,
+    ): boolean => {
+      verifiedOnWrite.push(individualId);
+      return verifyHmac(receipt);
+    };
+    try {
+      await assertEvolutionErrorAsync(
+        () => writeCampaignSnapshot({
+          store: seeded.store,
+          campaignId: seeded.campaignId,
+          outDir: join(tempDir, 'snapshot-bad-cb'),
+          verifyReceiptSignature: 'not-a-function' as unknown as NonNullable<VerifyCampaignSnapshotOptions['verifyReceiptSignature']>,
+        }),
+        'EVOLUTION_SCHEMA_INVALID',
+      );
+
+      const written = await writeCampaignSnapshot({
+        store: seeded.store,
+        campaignId: seeded.campaignId,
+        outDir,
+        verifyReceiptSignature: verifier,
+      });
+      assert.equal(written.receiptCount, 2);
+      assert.deepEqual(verifiedOnWrite.sort(), ['ind-win-1', 'ind-win-2']);
+    } finally {
+      await seeded.store.close();
+    }
+
+    const verifiedOnRead: string[] = [];
+    const verified = await verifyCampaignSnapshot({
+      bundleDir: outDir,
+      verifyReceiptSignature: (receipt, _rawBytes, individualId) => {
+        verifiedOnRead.push(individualId);
+        return verifyHmac(receipt);
+      },
+    });
+    assert.equal(verified.receiptCount, 2);
+    assert.deepEqual(verifiedOnRead.sort(), ['ind-win-1', 'ind-win-2']);
+
+    await assertEvolutionErrorAsync(
+      () => verifyCampaignSnapshot({
+        bundleDir: outDir,
+        verifyReceiptSignature: () => false,
+      }),
+      'EXPORT_UNVERIFIED_FORBIDDEN',
+    );
+
+    const stateDir = join(tempDir, 'state');
+    const imported = await importCampaignSnapshot({
+      bundleDir: outDir,
+      stateDir,
+      verifyReceiptSignature: (receipt) => verifyHmac(receipt),
+      clock: makeSteppingClock(LOW_MONO_MS),
+    });
+    assert.equal(imported.receiptCount, 2);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('snapshot: rejects non-printable/non-ASCII mediaType, secrets in non-approved receipts, mismatched campaign.name, and cleans up empty stateDir on failure', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'evo-snapshot-r1-hardening-'));
+  try {
+    const campaignRoot = join(tempDir, 'campaign');
+    const seeded = await seedSnapshotCampaign(campaignRoot, { clock: makeSteppingClock(HIGH_MONO_MS) });
+    const cleanBundle = join(tempDir, 'snapshot-clean');
+    try {
+      await writeCampaignSnapshot({
+        store: seeded.store,
+        campaignId: seeded.campaignId,
+        outDir: cleanBundle,
+        receiptSigningSecret: TEST_HMAC_SECRET,
+      });
+    } finally {
+      await seeded.store.close();
+    }
+
+    // 1. Manifest member mediaType with control or non-ASCII chars is rejected
+    for (const [label, badMediaType] of [['control', 'application/json\n'], ['non-ascii', 'application/json\u00e9']] as const) {
+      const badMediaDir = join(tempDir, `bad-media-${label}`);
+      cpSync(cleanBundle, badMediaDir, { recursive: true });
+      const manifestPath = join(badMediaDir, 'manifest.json');
+      const manifestObj = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+        members: Array<{ path: string; digest: Digest; byteLength: number; mediaType?: string }>;
+      };
+      manifestObj.members[0]!.mediaType = badMediaType;
+      writeFileSync(manifestPath, JSON.stringify(manifestObj));
+      await assertEvolutionErrorAsync(
+        () => verifyCampaignSnapshot({ bundleDir: badMediaDir, receiptSigningSecret: TEST_HMAC_SECRET }),
+        'ARTIFACT_INVALID',
+      );
+    }
+
+    // 2. Secret inside a non-approved (denied) receipt is rejected by peekReceiptStatus on export
+    const deniedSecretRoot = join(tempDir, 'camp-denied-secret');
+    const seededDenied = await seedSnapshotCampaign(deniedSecretRoot, { clock: makeSteppingClock(HIGH_MONO_MS) });
+    try {
+      const lease = await seededDenied.store.acquireLease('denied-secret-owner');
+      const leakReceipt = makeSignedReceiptBytes({
+        lockHash: seededDenied.lockHash,
+        operationId: 'op-ind-denied-leak',
+        status: 'denied',
+        reason: 'DENIED_WITH_TOKEN_ghp_1234567890abcdefghijklmnopqrstuvwxyz',
+      });
+      const leakReceiptCas = await seededDenied.store.writeCasBlob(leakReceipt.rawBytes);
+      await seededDenied.store.recordIndividual(lease, {
+        individualId: 'ind-denied-leak',
+        campaignId: seededDenied.campaignId,
+        islandId: 0,
+        generation: 2,
+        bucketId: null,
+        teamConfigId: seededDenied.source.islands[0]!.activeTeamConfigId,
+        modelId: 'model-a',
+        trackId: 'cute',
+        mutationKind: 'diff_tune',
+        status: 'passed',
+        failureReason: null,
+        nicheKey: null,
+        paretoRank: null,
+        crowdingDistance: null,
+        scalarFitness: null,
+        codeSliceCasDigest: null,
+        evidenceDigest: null,
+        verdictReceiptCasDigest: leakReceiptCas.digest,
+        outputArtifacts: [],
+        metrics: {},
+      });
+      await seededDenied.store.releaseLease(lease);
+
+      const outLeak = join(tempDir, 'out-denied-secret');
+      await assertEvolutionErrorAsync(
+        () => writeCampaignSnapshot({
+          store: seededDenied.store,
+          campaignId: seededDenied.campaignId,
+          outDir: outLeak,
+          receiptSigningSecret: TEST_HMAC_SECRET,
+        }),
+        'SECRET_LEAK_DETECTED',
+      );
+      assert.equal(existsSync(outLeak), false);
+    } finally {
+      await seededDenied.store.close();
+    }
+
+    // 3. importCampaignState rejects mismatched campaign.name !== manifest.metadata.name
+    const mismatchRoot = join(tempDir, 'direct-name-mismatch');
+    const mismatchStore = await EvolutionCampaignStore.open({ campaignRoot: mismatchRoot, clock: makeSteppingClock(LOW_MONO_MS) });
+    try {
+      const lease = await mismatchStore.acquireLease('mismatch-owner');
+      const manifest = parseEvolutionCampaignDocument(SINGLE_TARGET_CAMPAIGN_YAML);
+      await assertEvolutionErrorAsync(
+        () => mismatchStore.importCampaignState(lease, {
+          campaign: {
+            campaignId: 'camp-mismatch',
+            name: 'renamed-campaign-mismatch',
+            status: 'paused',
+            stagePhase: 'single-target',
+            activeBucketId: null,
+            manifest,
+            manifestDigest: makeDigest(SINGLE_TARGET_CAMPAIGN_YAML),
+            baseRevision: 'a'.repeat(40),
+            lockHash: makeDigest('lock-mismatch'),
+            driverConstraint: null,
+            currentGeneration: 0,
+            evaluationsUsed: 0,
+            preemptionsCount: 0,
+          },
+          islands: [],
+          teamConfigs: [],
+          individuals: [],
+          lineageEdges: [],
+          modelBanditArms: [],
+          scratchpadSnapshots: [],
+          snapshotDigest: makeDigest('snap-mismatch'),
+        }),
+        'EVOLUTION_SCHEMA_INVALID',
+      );
+      await mismatchStore.releaseLease(lease);
+    } finally {
+      await mismatchStore.close();
+    }
+
+    // 4. Existing empty stateDir cleans up campaign.sqlite & cas/ even on EVOLUTION_CONFLICT inside populateImportedStore
+    const emptyStateDir = join(tempDir, 'empty-state-conflict');
+    mkdirSync(emptyStateDir);
+    const conflictClock: CampaignClockSource = {
+      nowMonotonicMs: (): number => LOW_MONO_MS + 1,
+      nowWallMs: (): number => {
+        throw new EvolutionError('EVOLUTION_CONFLICT', 'simulated conflict after O_EXCL claim');
+      },
+    };
+    await assertEvolutionErrorAsync(
+      () => importCampaignSnapshot({
+        bundleDir: cleanBundle,
+        stateDir: emptyStateDir,
+        receiptSigningSecret: TEST_HMAC_SECRET,
+        clock: conflictClock,
+      }),
+      'EVOLUTION_CONFLICT',
+    );
+    assert.deepEqual(readdirSync(emptyStateDir), []);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
