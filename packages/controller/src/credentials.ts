@@ -1,5 +1,6 @@
 import type { PiHost, PiHostV2, AdapterPolicyV2 } from '@loopwright/agent-pi';
 import { resolveProviderDestination } from '@loopwright/agent-pi/catalog';
+import { SecretScrubber } from '@loopwright/core';
 import { refuse } from './errors.js';
 import { STREAM_CHUNK_BYTES } from './files.js';
 import { canonical, id, list, record, text } from './schema.js';
@@ -14,6 +15,7 @@ export interface CredentialStreamChecker {
 
 export interface CredentialVault {
   readonly references: readonly string[];
+  readonly scrub: (text: string) => string;
   readonly assertClean: (value: Uint8Array | string | object) => void;
   readonly createStreamChecker: () => CredentialStreamChecker;
   /** Gate and publisher signing/auth secrets only; provider and mcp consumers stay behind their bound resolvers. */
@@ -155,8 +157,11 @@ export function createVault(expanded: unknown, registry: TrustedRegistry): Crede
     tokens.set(ref, token);
   }
   const formBuffers = deriveSecretFormBuffers(tokens.values());
+  const scrubber = new SecretScrubber();
+  for (const token of tokens.values()) scrubber.register(token);
   return Object.freeze({
     references: Object.freeze([...tokens.keys()].sort()),
+    scrub: (value: string): string => scrubber.scrub(value),
     assertClean: (value: Uint8Array | string | object): void => {
       const serialized = value instanceof Uint8Array
         ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)

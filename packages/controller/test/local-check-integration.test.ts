@@ -11,8 +11,9 @@ import { parsePrivateJson } from '../src/parser.js';
 import { phaseCheckpointId } from '../src/progress.js';
 import { canonical, hash, same } from '../src/schema.js';import { stateValue } from '../src/storage.js';
 import type { ArtifactRef } from '@loopwright/core';
-import { cleanupFixture } from './local-check-fixtures.js';
+import { cleanupFixture, waitForMarker } from './local-check-fixtures.js';
 import { COMMAND_CHECK_ID, commandCheckFixture, createPiMockPort } from './scheduling-fixtures.js';
+import { setFixture } from './progress-fixtures.js';
 
 function assertOk<T>(res: { readonly ok: boolean; readonly value?: T; readonly error?: ControllerDiagnostic }, msg = ''): T { assert.equal(res.ok, true, `${msg}: ${JSON.stringify(res.error)}`); if (!res.ok) throw new Error('expected ok'); return res.value as T; }
 
@@ -132,4 +133,81 @@ test('inspect exports every verifier receipt generation with its output referenc
     assert.equal((inspected.receipts[0]!.receipt as LocalCheckReceipt).scriptDirectoryDigest.algorithm, 'sha256');
     assert.equal('script' in (inspected.receipts[1]!.receipt as object), false, 'the implicit byte-verifier receipts keep their own shape');
   } finally { await cleanupFixture(f); }
+});
+
+test('cancelling or hitting the work deadline mid-command.v1 check kills the process group, settles the operation, and finalizes cancelled or expired instead of reconcile_required', async () => {
+  // 1. Operator cancellation mid-script -> cancelled (never reconcile_required)
+  const fCancel = await commandCheckFixture({ script: 'scripts/sleep.sh', parameters: { timeoutMs: 60_000 } }), runIdCancel = 'run-local-check-cancel';
+  try {
+    const abort = new AbortController();
+    const executionPromise = runCycleWithPorts(
+      { configuration: fCancel.loaded, repository: fCancel.repository, runRoot: fCancel.runRoot, runId: runIdCancel, signal: abort.signal },
+      {},
+    );
+    const artifactsDir = join(fCancel.runRoot, runIdCancel, 'artifacts');
+    let bindingPath = '';
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const files = await readdir(artifactsDir).catch(() => [] as string[]);
+      const found = files.find(name => /^local-check-producer-[0-9a-f]{64}\.binding\.json$/.test(name));
+      if (found) {
+        bindingPath = join(artifactsDir, found);
+        break;
+      }
+      await new Promise(r => setTimeout(r, 20));
+    }
+    assert.ok(bindingPath.length > 0, 'binding marker written');
+    await waitForMarker(bindingPath, 5_000);
+    abort.abort();
+    const execution = assertOk(await executionPromise, 'cancelled run');
+    assert.equal(execution.kind, 'result', JSON.stringify(execution));
+    if (execution.kind === 'result') {
+      assert.equal(execution.result.spec.status, 'cancelled');
+    }
+    const descriptor = JSON.parse(await readFile(join(fCancel.runRoot, runIdCancel, 'run.json'), 'utf8')) as RunDescriptor;
+    const store = stateValue(reopenLocalRun(descriptor.identity));
+    try {
+      assert.equal(stateValue(store.inspect()).counts.unresolvedOperations, 0);
+    } finally {
+      stateValue(store.close());
+    }
+    assert.deepEqual(await readdir(join(fCancel.runRoot, 'workspaces', runIdCancel)), []);
+  } finally {
+    await cleanupFixture(fCancel);
+  }
+
+  // 2. Work deadline firing mid-script -> expired (never cancelled or reconcile_required)
+  const fExpire = await commandCheckFixture({ author: true, script: 'scripts/sleep.sh', parameters: { timeoutMs: 2_500 } }), runIdExpire = 'run-local-check-expire';
+  try {
+    setFixture(fExpire.config, ['spec', 'controls', 'drainReserveMs'], 120_000);
+    setFixture(fExpire.config, ['spec', 'task', 'spec', 'budgets', 'wallTimeMs'], 122_600);
+    await fExpire.save();
+    const reloaded = assertOk(await fExpire.load(), 'load tight-deadline config');
+    const basePort = createPiMockPort(() => AUTHOR());
+    const execution = assertOk(
+      await runCycleWithPorts(
+        { configuration: reloaded, repository: fExpire.repository, runRoot: fExpire.runRoot, runId: runIdExpire },
+        {
+          openAdapter: async (host, input) => {
+            await new Promise(resolve => setTimeout(resolve, 900));
+            return basePort(host, input);
+          },
+        },
+      ),
+      'expired run',
+    );
+    assert.equal(execution.kind, 'result', JSON.stringify(execution));
+    if (execution.kind === 'result') {
+      assert.equal(execution.result.spec.status, 'expired');
+    }
+    const descriptor = JSON.parse(await readFile(join(fExpire.runRoot, runIdExpire, 'run.json'), 'utf8')) as RunDescriptor;
+    const store = stateValue(reopenLocalRun(descriptor.identity));
+    try {
+      assert.equal(stateValue(store.inspect()).counts.unresolvedOperations, 0);
+    } finally {
+      stateValue(store.close());
+    }
+  } finally {
+    await cleanupFixture(fExpire);
+  }
 });

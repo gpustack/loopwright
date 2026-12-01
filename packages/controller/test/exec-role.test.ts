@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { EXEC_LIMITS } from '@loopwright/core';
+import { EXEC_LIMITS, LOCAL_CHECK_LIMITS } from '@loopwright/core';
 import { ControllerFailure } from '../src/errors.js';
 import { runExecRole, type ExecRoleContext, type ExecRoleSpec, type SecretResolver } from '../src/exec-role.js';
 import type { CredentialBinding } from '../src/types.js';
@@ -75,7 +75,7 @@ interface StubReport { readonly env: Record<string, string>; readonly argv: stri
 test('exec role maps exit 0 to completed and hands promptFile and candidateDir over as the last argv with cwd = candidateDir and a closed stdin', () => withAttempt(async current => {
   const outcome = await runExecRole(spec(), context(current));
   assert.equal(outcome.status, 'completed'); assert.equal(outcome.reason, null); assert.equal(outcome.exitCode, 0); assert.equal(outcome.exitSignal, null); assert.equal(outcome.timedOut, false);
-  assert.deepEqual(outcome.usage, []); assert.equal(outcome.stderr, '');
+  assert.deepEqual(outcome.usage, []); assert.equal(outcome.usageReported, false); assert.equal(outcome.stderr, '');
   const report = JSON.parse(outcome.stdout) as StubReport;
   assert.deepEqual(report.argv.slice(-2), [current.promptFile, current.candidateDir]);
   assert.equal(report.cwd, current.candidateDir);
@@ -124,7 +124,7 @@ test('exec role maps exit 3 to blocked with the last non-empty stderr line as th
 test('exec role times out into failed exec_timeout and kills the whole process group, including a forked grandchild holding the pipes', { timeout: 30_000 }, () => withAttempt(async current => {
   const outcome = await runExecRole(spec({ mode: 'fork-and-sleep', timeoutMs: 1_500 }), context(current));
   assert.equal(outcome.status, 'failed'); assert.equal(outcome.reason, 'exec_timeout'); assert.equal(outcome.timedOut, true); assert.equal(outcome.exitCode, null);
-  assert.deepEqual(outcome.usage, []);
+  assert.deepEqual(outcome.usage, []); assert.equal(outcome.usageReported, false);
   const { child } = JSON.parse(outcome.stdout.trim()) as { readonly child: number };
   assert.ok(child > 0);
   gone(outcome.pgid);
@@ -133,12 +133,48 @@ test('exec role times out into failed exec_timeout and kills the whole process g
 
 test('exec role cancel kills the process group and refuses CANCELLED', { timeout: 30_000 }, () => withAttempt(async current => {
   const controller = new AbortController(); let pgid = 0;
-  const timer = setTimeout(() => controller.abort(), 300);
-  try {
-    await assert.rejects(runExecRole(spec({ mode: 'sleep' }), context(current, { signal: controller.signal, onSpawned: async id => { pgid = id; } })), refusal('CANCELLED'));
-  } finally { clearTimeout(timer); }
+  let resolveSpawned!: () => void;
+  const spawned = new Promise<void>(resolve => { resolveSpawned = resolve; });
+  const running = runExecRole(spec({ mode: 'sleep' }), context(current, {
+    signal: controller.signal,
+    onSpawned: async id => { pgid = id; resolveSpawned(); },
+  }));
+  await spawned;
+  controller.abort();
+  await assert.rejects(running, refusal('CANCELLED'));
   assert.ok(pgid > 1);
   gone(pgid);
+}));
+
+test('exec role normal exit kills lingering background children and grandchildren holding stdout/stderr without hanging into exec_timeout, and kills pgid when onSpawned throws', { timeout: 30_000 }, () => withAttempt(async current => {
+  const pipeHolder = await runExecRole(spec({ mode: 'fork-and-exit-0', timeoutMs: 3_000 }), context(current));
+  assert.equal(pipeHolder.status, 'completed');
+  assert.equal(pipeHolder.timedOut, false);
+  assert.equal(pipeHolder.exitCode, 0);
+  const { child: pipeChild } = JSON.parse(pipeHolder.stdout.trim()) as { readonly child: number };
+  assert.ok(pipeChild > 0);
+  gone(pipeHolder.pgid);
+  assert.throws(() => process.kill(pipeChild, 0), { code: 'ESRCH' });
+
+  const bgChild = await runExecRole(spec({ mode: 'fork-bg-exit-0', timeoutMs: 3_000 }), context(current));
+  assert.equal(bgChild.status, 'completed');
+  const { child: detachedInGroup } = JSON.parse(bgChild.stdout.trim()) as { readonly child: number };
+  assert.ok(detachedInGroup > 0);
+  gone(bgChild.pgid);
+  assert.throws(() => process.kill(detachedInGroup, 0), { code: 'ESRCH' });
+
+  let thrownPgid = 0;
+  await assert.rejects(
+    runExecRole(spec({ mode: 'sleep' }), context(current, {
+      onSpawned: async id => {
+        thrownPgid = id;
+        throw new Error('spawn-record-failed');
+      },
+    })),
+    /spawn-record-failed/,
+  );
+  assert.ok(thrownPgid > 1);
+  gone(thrownPgid);
 }));
 
 test('exec role captures each stream up to captureBytes and reports truncation', () => withAttempt(async current => {
@@ -149,11 +185,37 @@ test('exec role captures each stream up to captureBytes and reports truncation',
   assert.equal(full.stdout, FLOOD); assert.equal(full.stderr, FLOOD); assert.equal(full.stdoutTruncated, false); assert.equal(full.stderrTruncated, false);
 }));
 
-test('exec role reads the usage file after exit into request records and yields none when the file is missing', () => withAttempt(async current => {
+test('exec role reads the usage file after exit into request records (including >128 items and empty arrays) and distinguishes usageReported from absent usageOut', () => withAttempt(async current => {
   const written = await runExecRole(spec({ mode: 'write-usage' }), context(current));
   assert.deepEqual(written.usage, [{ requestId: 'req_1', inputTokens: 120, outputTokens: 45, costMicrousd: 1500 }]);
+  assert.equal(written.usageReported, true);
+
+  const empty = await runExecRole(spec({ mode: 'write-empty-usage' }), context(current, { usageOut: join(current.scratchDir, 'empty-usage.json') }));
+  assert.deepEqual(empty.usage, []);
+  assert.equal(empty.usageReported, true);
+
+  const many = await runExecRole(spec({ mode: 'write-150-usage' }), context(current, { usageOut: join(current.scratchDir, 'many-usage.json') }));
+  assert.equal(many.usage.length, 150);
+  assert.equal(many.usageReported, true);
+  assert.equal(many.usage[149]?.requestId, 'req_149');
+
   const missing = await runExecRole(spec(), context(current, { usageOut: join(current.scratchDir, 'absent.json') }));
   assert.deepEqual(missing.usage, []);
+  assert.equal(missing.usageReported, false);
+}));
+
+test('exec role refuses symlinked or oversized usage files with ARTIFACT_INVALID / OUTPUT_LIMIT', () => withAttempt(async current => {
+  await assert.rejects(runExecRole(spec({ mode: 'write-symlink-usage' }), context(current, { usageOut: join(current.scratchDir, 'link-usage.json') })), refusal('ARTIFACT_INVALID'));
+
+  const targetDir = join(current.root, 'outside');
+  await mkdir(targetDir, { mode: 0o700 });
+  await writeFile(join(targetDir, 'usage.json'), JSON.stringify({ requests: [] }));
+  await symlink(targetDir, join(current.scratchDir, 'dir-link'));
+  await assert.rejects(runExecRole(spec(), context(current, { usageOut: join(current.scratchDir, 'dir-link', 'usage.json') })), refusal('ARTIFACT_INVALID'));
+
+  const hugePath = join(current.scratchDir, 'huge-usage.json');
+  await writeFile(hugePath, ' '.repeat(262_145));
+  await assert.rejects(runExecRole(spec(), context(current, { usageOut: hugePath })), refusal('OUTPUT_LIMIT'));
 }));
 
 test('exec role refuses a malformed usage file with SUBMISSION_INVALID after the child is gone', () => withAttempt(async current => {
@@ -176,9 +238,12 @@ test('exec role refuses an invalid command[0], colliding env names, non-exec bin
     [spec({ captureBytes: EXEC_LIMITS.captureBytesMin - 1 }), 'CONFIG_SCHEMA'],
     [spec({ captureBytes: EXEC_LIMITS.captureBytesMax + 1 }), 'CONFIG_SCHEMA'],
     [spec({ timeoutMs: 0 }), 'CONFIG_SCHEMA'],
+    [spec({ timeoutMs: LOCAL_CHECK_LIMITS.timeoutMsMax + 1 }), 'CONFIG_SCHEMA'],
   ];
   for (const [input, code] of cases) await assert.rejects(runExecRole(input, context(current, { secrets: forbiddenVault })), refusal(code));
   await assert.rejects(runExecRole(spec(), context(current, { secrets: forbiddenVault, usageOut: join(current.root, 'usage.json') })), refusal('CONFIG_SCHEMA'));
+  await assert.rejects(runExecRole(spec(), context(current, { secrets: forbiddenVault, usageOut: `${current.scratchDir}/../usage.json` })), refusal('CONFIG_SCHEMA'));
+  await assert.rejects(runExecRole(spec(), context(current, { secrets: forbiddenVault, usageOut: current.scratchDir })), refusal('CONFIG_SCHEMA'));
   const aborted = new AbortController(); aborted.abort();
   await assert.rejects(runExecRole(spec(), context(current, { secrets: forbiddenVault, signal: aborted.signal })), refusal('CANCELLED'));
 }));

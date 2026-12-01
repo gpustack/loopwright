@@ -300,6 +300,22 @@ function extractGateVerdictExcerpt(checked: VerifiedCheck, isBenchmark: boolean)
   }
 }
 
+function sanitizeVerdictText(value: string | undefined, allowMultiline = true): string | undefined {
+  if (value === undefined) return undefined;
+  let result = '';
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (allowMultiline && (code === 9 || code === 10 || code === 13)) {
+      result += value.charAt(index);
+    } else if (code <= 31 || (code >= 127 && code <= 159)) {
+      result += ' ';
+    } else {
+      result += value.charAt(index);
+    }
+  }
+  return result.trim().length > 0 ? result : undefined;
+}
+
 /** The same bounded view of an authenticated `command.v1` verdict: its check-out `detail` and `findings`, already validated by the contract parser. */
 function extractLocalCheckExcerpt(checked: VerifiedCheck): GateVerdictExcerpt {
   const spec = authenticatedLocalCheck(checked).evidence.spec, findings: RepairFinding[] = [];
@@ -697,12 +713,13 @@ export class Cycle {
           })
         : undefined;
     if (reworkCheckNode?.onRework) {
-      const detail = (gateSlot || benchmarkSlot)
+      const rawDetail = (gateSlot || benchmarkSlot)
         ? extractGateVerdictExcerpt(checked, benchmarkSlot).detail
         : commandSlot
           ? extractLocalCheckExcerpt(checked).detail
           : undefined;
-      const reasonText = checked.reason ?? 'check_failed';
+      const detail = sanitizeVerdictText(rawDetail, true);
+      const reasonText = sanitizeVerdictText(checked.reason ?? 'check_failed', false) ?? 'check_failed';
       const summary = detail
         ? `Check ${reworkCheckNode.id} (${checked.checkId}) failed: ${reasonText} — ${detail}`
         : `Check ${reworkCheckNode.id} (${checked.checkId}) failed: ${reasonText}`;

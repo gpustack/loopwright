@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFile, readdir } from 'node:fs/promises';
+import { mkdir, readFile, readdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { LOCAL_CHECK_ENV_FIXED, LOCAL_CHECK_ENV_NAMES, LOCAL_CHECK_PATH_BASE, bindSubject } from '@loopwright/core';
 import { TOKEN } from './config-fixtures.js';
@@ -12,7 +12,7 @@ import {
 } from './local-check-fixtures.js';
 import type { Authority } from '@loopwright/state';
 import { ControllerFailure } from '../src/errors.js';
-import { LOCAL_CHECK_OUTPUT_BYTES, LOCAL_CHECK_PRODUCER_ID, LocalCheck, authenticatedLocalCheck, prepareLocalCheck, type LocalCheckReceipt } from '../src/local-check.js';
+import { LOCAL_CHECK_OUTPUT_BYTES, LOCAL_CHECK_PRODUCER_ID, LOCAL_CHECK_STDERR_BYTES, LocalCheck, authenticatedLocalCheck, prepareLocalCheck, readLocalCheckScriptDirectory, type LocalCheckReceipt } from '../src/local-check.js';
 import { parsePrivateJson } from '../src/parser.js';
 import { canonical, hash, same } from '../src/schema.js';
 import { inside } from '../src/files.js';
@@ -131,20 +131,38 @@ test('a script that runs past timeoutMs settles failed/check_timeout with the pr
   } finally { await h.release(); }
 });
 
-test('aborting the signal kills the group, discards the workspace and refuses CANCELLED without a proof', async () => {
+test('aborting the signal kills the group, discards the workspace, settles the operation, and refuses CANCELLED or DEADLINE', async () => {
   const h = await live({}, commandHandler({ script: 'scripts/sleep.sh', timeoutMs: SIGNALED_EXIT }));
   try {
-    const abort = new AbortController(); setTimeout(() => abort.abort(), 300);
-    await assert.rejects(() => h.check.run(h.job, abort.signal), error => failure(error) === 'CANCELLED');
+    const abort = new AbortController();
     const prefix = markerPrefix(h.context.artifacts.directory, h.job.operationId, NONCE);
-    assert.equal(await exists(prefix + '.binding.json'), true); assert.equal(await exists(prefix + '.proof.json'), false);
-    assert.equal(groupGone(Number(parse(await readFile(prefix + '.binding.json'), 1048576).pgid)), true);
-    assert.equal(h.operation().state, 'dispatch_uncertain');
+    const running = h.check.run(h.job, abort.signal);
+    const binding = await waitForMarker(prefix + '.binding.json', 10_000);
+    abort.abort();
+    await assert.rejects(() => running, error => failure(error) === 'CANCELLED');
+    assert.equal(await exists(prefix + '.binding.json'), true);
+    assert.equal(await exists(prefix + '.proof.json'), true);
+    assert.equal(groupGone(Number(binding.pgid)), true);
+    assert.equal(h.operation().state, 'confirmed');
+    assert.equal(stateValue(h.context.store.inspect()).counts.unresolvedOperations, 0);
     await assertWorkspaceDiscarded(h);
     const settled = await h.check.restore(h.job);
     assert.equal(settled.status, 'blocked'); assert.equal(settled.reason, 'EVIDENCE_UNAVAILABLE');
     assert.equal(h.operation().state, 'confirmed');
   } finally { await h.release(); }
+
+  const d = await live({}, commandHandler({ script: 'scripts/sleep.sh', timeoutMs: SIGNALED_EXIT }), 'run-local-check-deadline');
+  try {
+    const prefix = markerPrefix(d.context.artifacts.directory, d.job.operationId, NONCE);
+    const running = d.check.run(d.job, d.cycle.deadline.abort.signal);
+    const binding = await waitForMarker(prefix + '.binding.json', 10_000);
+    d.cycle.deadline.stop('DEADLINE');
+    await assert.rejects(() => running, error => failure(error) === 'DEADLINE');
+    assert.equal(groupGone(Number(binding.pgid)), true);
+    assert.equal(d.operation().state, 'confirmed');
+    assert.equal(stateValue(d.context.store.inspect()).counts.unresolvedOperations, 0);
+    await assertWorkspaceDiscarded(d);
+  } finally { await d.release(); }
 });
 
 test('a controller killed between the binding and proof markers settles blocked/EVIDENCE_UNAVAILABLE, kills the group, discards the workspace and is never re-dispatched', async () => {
@@ -222,20 +240,21 @@ test('the child environment is exactly the F1 contract plus the configured env, 
   } finally { delete process.env.LOOPWRIGHT_T3_SENTINEL; await h.release(); }
 });
 
-test('a generic token on stderr is scrubbed into the output artifact and a vault secret on stderr never reaches any receipt', async () => {
-  const generic = 'ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-  // The fake tokens travel through `env`; a token committed to the repository would be refused by freezeSource itself.
+test('generic tokens and vault secrets on stderr are scrubbed into the output artifact, while a vault secret in check-out is refused', async () => {
+  const generic = 'sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
   const echo = { path: 'scripts/echo-env.sh', content: '#!/bin/sh\nprintf \'generic=%s\\nvault=%s\\n\' "$GENERIC" "$LEAKED" >&2\nexit 0\n', executable: true } as const;
-  const a = await live({ extra: [echo] }, commandHandler({ script: 'scripts/echo-env.sh', env: { GENERIC: generic } }));
+  const a = await live({ extra: [echo] }, commandHandler({ script: 'scripts/echo-env.sh', env: { GENERIC: generic, LEAKED: TOKEN } }));
   try {
     const verified = await a.check.run(a.job, new AbortController().signal);
     assert.equal(verified.status, 'passed');
     const bytes = authenticatedLocalCheck(verified).outputBytes;
     assert.ok(!Buffer.from(bytes).includes(generic), 'generic token scrubbed');
-    assert.equal((parse(bytes).observation as Record<string, unknown>).stderrTail, 'generic=[scrubbed]\nvault=\n');
+    assert.ok(!Buffer.from(bytes).includes(TOKEN), 'vault secret scrubbed from stderr');
+    assert.equal((parse(bytes).observation as Record<string, unknown>).stderrTail, 'generic=[scrubbed]\nvault=[scrubbed]\n');
     await assertWorkspaceDiscarded(a);
   } finally { await a.release(); }
-  const b = await live({ extra: [echo] }, commandHandler({ script: 'scripts/echo-env.sh', env: { LEAKED: TOKEN } }));
+  const leakOut = { path: 'scripts/leak-out.sh', content: '#!/bin/sh\nprintf \'{"detail":"%s"}\\n\' "$LEAKED" > "$LOOPWRIGHT_CHECK_OUT"\nexit 0\n', executable: true } as const;
+  const b = await live({ extra: [leakOut] }, commandHandler({ script: 'scripts/leak-out.sh', env: { LEAKED: TOKEN } }));
   try {
     await assert.rejects(() => b.check.run(b.job, new AbortController().signal), error => failure(error) === 'CONFIG_CREDENTIAL_INVALID');
     assert.equal(b.operation().state, 'dispatch_uncertain');
@@ -243,6 +262,8 @@ test('a generic token on stderr is scrubbed into the output artifact and a vault
     assert.equal(names.some(name => /^local-check-(?:output|receipt)-/.test(name)), false, 'no evidence written');
     const settled = await b.check.restore(b.job);
     assert.equal(settled.status, 'blocked'); assert.equal(settled.reason, 'EVIDENCE_UNAVAILABLE');
+    const again = await b.check.restore(b.job);
+    assert.equal(same(again, settled), true, 'second restore on settled interrupted proof succeeds idempotently');
     for (const ref of [settled.output, settled.receipt]) assert.equal(Buffer.from(await b.context.artifacts.read(ref, LOCAL_CHECK_OUTPUT_BYTES)).includes(TOKEN), false);
     assert.ok(!(await readFile(markerPrefix(b.context.artifacts.directory, b.job.operationId, NONCE) + '.binding.json', 'utf8')).includes(TOKEN));
     await assertWorkspaceDiscarded(b);
@@ -273,6 +294,8 @@ test('exit 0 without an output file passes with no detail, and an invalid output
 test('refusals before the intent leave no operation and discard the workspace: non-executable script, unprotected directory, digest mismatch, missing toolchain path', async () => {
   const cases: { readonly name: string; readonly options: LocalCheckFixtureOptions; readonly handler: Handler; readonly code: string; readonly recorded?: Digest }[] = [
     { name: 'non-executable script', options: { extra: [{ path: 'scripts/noexec.sh', content: '#!/bin/sh\nexit 0\n' }] }, handler: commandHandler({ script: 'scripts/noexec.sh' }), code: 'CONFIG_REFERENCE' },
+    { name: 'missing shebang script', options: { extra: [{ path: 'scripts/noshebang.sh', content: 'exit 0\n', executable: true }] }, handler: commandHandler({ script: 'scripts/noshebang.sh' }), code: 'CONFIG_REFERENCE' },
+    { name: 'single-file scope protection', options: { protected: ['scripts/pass.sh'] }, handler: commandHandler(), code: 'CONFIG_SCHEMA' },
     { name: 'unprotected sibling', options: { protected: ['scripts/*.sh'], extra: [{ path: 'scripts/README.md', content: 'operator notes\n' }] }, handler: commandHandler(), code: 'CONFIG_SCHEMA' },
     { name: 'digest mismatch', options: {}, handler: commandHandler(), code: 'CONFIG_REFERENCE', recorded: hash('not-the-admitted-directory') },
     { name: 'missing toolchain path', options: {}, handler: commandHandler({ toolchainPaths: ['missing/bin'] }), code: 'CONFIG_REFERENCE' },
@@ -313,4 +336,53 @@ test('localCheckScriptDirectoryDigest is order-independent over entries and boun
   const entries = [{ path: 'scripts/a.sh', mode: '100755' as const, byteLength: 3, sha256: 'a'.repeat(64) }, { path: 'scripts/b.sh', mode: '100644' as const, byteLength: 4, sha256: 'b'.repeat(64) }];
   assert.deepEqual(localCheckScriptDirectoryDigest(entries), localCheckScriptDirectoryDigest([...entries].reverse()));
   assert.equal(same(localCheckScriptDirectoryDigest(entries), localCheckScriptDirectoryDigest([{ ...entries[0]!, sha256: 'c'.repeat(64) }, entries[1]!])), false);
+});
+
+test('stderr rolling tail caps memory at 16 KiB across multi-chunk floods and readLocalCheckScriptDirectory / toolchainPaths reject symlinks', async () => {
+  const floodScript = {
+    path: 'scripts/stderr-flood.sh',
+    content: '#!/bin/sh\ni=0\nwhile [ "$i" -lt 64 ]; do\n  printf \'%01023d\\n\' "$i" >&2\n  i=$((i + 1))\ndone\nprintf \'TAIL-MARKER-END\\n\' >&2\nexit 0\n',
+    executable: true,
+  } as const;
+  const h = await live({ extra: [floodScript] }, commandHandler({ script: 'scripts/stderr-flood.sh' }), 'run-stderr-tail');
+  try {
+    const verified = await h.check.run(h.job, new AbortController().signal);
+    assert.equal(verified.status, 'passed');
+    const observation = parse(authenticatedLocalCheck(verified).outputBytes).observation as Record<string, unknown>;
+    assert.equal(observation.stderrTruncated, true);
+    const tail = String(observation.stderrTail);
+    assert.equal(Buffer.byteLength(tail, 'utf8'), LOCAL_CHECK_STDERR_BYTES);
+    assert.ok(tail.endsWith('TAIL-MARKER-END\n'));
+
+    // Symlink checks on baseline tree reader: symlinked script, symlinked sibling, symlinked parent dir
+    const symRoot = join(h.f.root, 'symlink-baseline');
+    await mkdir(join(symRoot, 'scripts'), { recursive: true, mode: 0o700 });
+    await writeFile(join(symRoot, 'real.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await symlink(join(symRoot, 'real.sh'), join(symRoot, 'scripts', 'pass.sh'));
+    await assert.rejects(() => readLocalCheckScriptDirectory(symRoot, 'scripts/pass.sh'), error => failure(error) === 'ARTIFACT_INVALID');
+
+    const sibRoot = join(h.f.root, 'sibling-link-baseline');
+    await mkdir(join(sibRoot, 'scripts'), { recursive: true, mode: 0o700 });
+    await writeFile(join(sibRoot, 'scripts', 'pass.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await symlink(join(symRoot, 'real.sh'), join(sibRoot, 'scripts', 'helper-link.sh'));
+    await assert.rejects(() => readLocalCheckScriptDirectory(sibRoot, 'scripts/pass.sh'), error => failure(error) === 'ARTIFACT_INVALID');
+
+    const parentLinkRoot = join(h.f.root, 'parent-link-baseline');
+    await mkdir(parentLinkRoot, { recursive: true, mode: 0o700 });
+    await symlink(join(symRoot, 'scripts'), join(parentLinkRoot, 'scripts'));
+    await assert.rejects(() => readLocalCheckScriptDirectory(parentLinkRoot, 'scripts/pass.sh'), error => failure(error) === 'ARTIFACT_INVALID');
+  } finally { await h.release(); }
+
+  // Symlinked toolchainPaths (in a v2 git baseline carrying a 120000 symlink or a regular file in place of a toolchain directory) are refused before putIntent
+  const symRun = await live({ extra: [{ path: 'tools/bin/tool.sh', content: '#!/bin/sh\nexit 0\n', executable: true }] },
+    commandHandler({ toolchainPaths: ['tools/bin'] }), 'run-symlink-toolchain');
+  try {
+    const fileAsToolchain = commandHandler({ toolchainPaths: ['scripts/pass.sh'] });
+    const planWithFileToolchain = { ...symRun.plan, verifierSlots: [...symRun.plan.verifierSlots.filter(s => s.id !== SLOT_ID), { id: SLOT_ID, checkId: CHECK_ID, implicit: null, handler: fileAsToolchain }] };
+    const badJob = prepareLocalCheck(planWithFileToolchain, symRun.context.lock, SLOT_ID, symRun.candidate, 0, NONCE, symRun.recorded);
+    const badCheck = new LocalCheck(symRun.context.store, symRun.context.authority, symRun.context.artifacts, planWithFileToolchain, symRun.context.lock, () => symRun.bound.value, { runRoot: symRun.f.runRoot, cycle: symRun.cycle });
+    await assert.rejects(() => badCheck.run(badJob, new AbortController().signal), error => failure(error) === 'CONFIG_REFERENCE');
+    assert.equal(symRun.context.store.getOperation(badJob.operationId).ok, false);
+    await assertWorkspaceDiscarded(symRun);
+  } finally { await symRun.release(); }
 });

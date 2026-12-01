@@ -103,10 +103,21 @@ test('command.v1 parameters refuse unknown or missing keys with CONFIG_SCHEMA', 
   }
 });
 
-test('command.v1 env refuses reserved names, malformed names, non-strings, and too many entries', () => {
+test('command.v1 env refuses reserved names, malformed names, non-strings, NUL values, and too many entries', () => {
   const envCases: readonly { readonly name: string; readonly env: unknown }[] = [
     { name: 'reserved LOOPWRIGHT_RUN_ID', env: { LOOPWRIGHT_RUN_ID: 'run-1' } },
     { name: 'reserved LOOPWRIGHT_ prefix', env: { LOOPWRIGHT_STEP_ID: 'build' } },
+    { name: 'reserved PATH', env: { PATH: '/custom/bin' } },
+    { name: 'reserved HOME', env: { HOME: '/tmp' } },
+    { name: 'reserved TMPDIR', env: { TMPDIR: '/tmp' } },
+    { name: 'reserved LANG', env: { LANG: 'en_US.UTF-8' } },
+    { name: 'reserved LC_ALL', env: { LC_ALL: 'en_US.UTF-8' } },
+    { name: 'reserved TERM', env: { TERM: 'xterm' } },
+    { name: 'reserved GIT_CONFIG_NOSYSTEM', env: { GIT_CONFIG_NOSYSTEM: '0' } },
+    { name: 'reserved GIT_CONFIG_GLOBAL', env: { GIT_CONFIG_GLOBAL: '/etc/gitconfig' } },
+    { name: 'reserved GIT_TERMINAL_PROMPT', env: { GIT_TERMINAL_PROMPT: '1' } },
+    { name: 'reserved GIT_ASKPASS', env: { GIT_ASKPASS: '/bin/echo' } },
+    { name: 'NUL in env value', env: { FORGEVO_KERNEL_ID: 'rmsnorm\0bad' } },
     { name: 'lowercase name', env: { forgevo_kernel_id: 'x' } },
     { name: 'digit-leading name', env: { '1FORGE': 'x' } },
     { name: 'lowercase letter in tail', env: { FORGEVO_kernel: 'x' } },
@@ -126,6 +137,7 @@ test('command.v1 args, toolchainPaths, script, and timeoutMs refuse out-of-bound
   const cases: readonly { readonly name: string; readonly mutate: (registry: Record<string, unknown>) => void }[] = [
     { name: 'sixty-five args', mutate: registry => set(registry, ['spec', 'handlers', 0, 'parameters', 'args'], Array.from({ length: 65 }, (_, i) => 'arg-' + i)) },
     { name: 'non-string arg', mutate: registry => set(registry, ['spec', 'handlers', 0, 'parameters', 'args'], [3]) },
+    { name: 'NUL in arg', mutate: registry => set(registry, ['spec', 'handlers', 0, 'parameters', 'args'], ['--flag\0bad']) },
     { name: 'thirty-three toolchainPaths', mutate: registry => set(registry, ['spec', 'handlers', 0, 'parameters', 'toolchainPaths'], Array.from({ length: 33 }, (_, i) => 'toolchains/' + i)) },
     { name: 'absolute script', mutate: registry => set(registry, ['spec', 'handlers', 0, 'parameters', 'script'], '/etc/passwd') },
     { name: 'escaping script', mutate: registry => set(registry, ['spec', 'handlers', 0, 'parameters', 'script'], '../forge-evaluate.sh') },

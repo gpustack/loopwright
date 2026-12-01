@@ -221,10 +221,16 @@ test('exec profiles refuse a missing exec block, non-null runtime and credential
     { name: 'unknown exec key', mutate: registry => set(registry, ['spec', 'roleProfiles', 0, 'exec', 'cwd'], '/') },
     { name: 'missing timeoutMs', mutate: registry => delete (registry.spec as { roleProfiles: { exec: Record<string, unknown> }[] }).roleProfiles[0]!.exec.timeoutMs },
     { name: 'zero timeoutMs', mutate: registry => set(registry, ['spec', 'roleProfiles', 0, 'exec', 'timeoutMs'], 0) },
+    { name: 'timeoutMs above 3600000', mutate: registry => set(registry, ['spec', 'roleProfiles', 0, 'exec', 'timeoutMs'], 3600001) },
     { name: 'fractional timeoutMs', mutate: registry => set(registry, ['spec', 'roleProfiles', 0, 'exec', 'timeoutMs'], 1.5) },
     { name: 'missing command', mutate: registry => delete (registry.spec as { roleProfiles: { exec: Record<string, unknown> }[] }).roleProfiles[0]!.exec.command },
     { name: 'empty command', mutate: registry => set(registry, ['spec', 'roleProfiles', 0, 'exec', 'command'], []) },
     { name: 'null exec', mutate: registry => set(registry, ['spec', 'roleProfiles', 0, 'exec'], null) },
+    { name: 'exec block on delegated adapter', mutate: registry => set(registry, ['spec', 'roleProfiles', 0, 'adapter'], 'delegated') },
+    { name: 'exec block on pi adapter', mutate: registry => set(registry, ['spec', 'roleProfiles', 0, 'adapter'], 'pi') },
+    { name: 'exec block on omitted adapter', mutate: registry => delete (registry.spec as { roleProfiles: Record<string, unknown>[] }).roleProfiles[0]!.adapter },
+    { name: 'NUL in command[1]', mutate: registry => set(registry, ['spec', 'roleProfiles', 0, 'exec', 'command'], ['/usr/local/bin/forgevo-author', 'bad\0arg']) },
+    { name: 'NUL in args[0]', mutate: registry => set(registry, ['spec', 'roleProfiles', 0, 'exec', 'args'], ['bad\0arg']) },
   ];
   for (const item of cases) {
     assert.equal(refusal(item.mutate), 'CONFIG_SCHEMA', item.name);
@@ -258,12 +264,21 @@ test('exec captureBytes refuses out-of-bounds values and accepts the F2 limits',
   }
 });
 
-test('exec env refuses malformed names and non-string values', () => {
+test('exec env refuses malformed names, reserved names, NUL values, and credential env collisions', () => {
   const envCases: readonly { readonly name: string; readonly env: unknown }[] = [
     { name: 'empty name', env: { '': 'x' } },
     { name: 'digit-leading name', env: { '1FORGE': 'x' } },
     { name: 'space in name', env: { 'FORGE VO': 'x' } },
     { name: 'dash in name', env: { 'FORGE-VO': 'x' } },
+    { name: 'reserved PATH', env: { PATH: '/tmp' } },
+    { name: 'reserved HOME', env: { HOME: '/tmp' } },
+    { name: 'reserved TMPDIR', env: { TMPDIR: '/tmp' } },
+    { name: 'reserved LANG', env: { LANG: 'C' } },
+    { name: 'reserved LC_ALL', env: { LC_ALL: 'C' } },
+    { name: 'reserved TERM', env: { TERM: 'xterm' } },
+    { name: 'reserved LOOPWRIGHT_ prefix', env: { LOOPWRIGHT_CUSTOM: '1' } },
+    { name: 'NUL in env value', env: { FORGEVO_LLM_BASE_URL: 'https://example.com/\0bad' } },
+    { name: 'collision with bound credential env', env: { LLM_TOKEN: 'override' } },
     { name: 'null value', env: { FORGEVO_LLM_BASE_URL: null } },
     { name: 'numeric value', env: { FORGEVO_LLM_BASE_URL: 1 } },
     { name: 'array env', env: [] },
@@ -271,6 +286,15 @@ test('exec env refuses malformed names and non-string values', () => {
   for (const item of envCases) {
     assert.equal(refusal(registry => set(registry, ['spec', 'roleProfiles', 0, 'exec', 'env'], item.env)), 'CONFIG_SCHEMA', item.name);
   }
+  assert.equal(
+    refusal(registry => {
+      set(registry, ['spec', 'credentialBindings', 0, 'environmentNames'], ['HOME']);
+      set(registry, ['spec', 'credentialBindings', 0, 'template'], '${HOME}');
+    }),
+    'CONFIG_SCHEMA',
+    'bound exec credential cannot claim reserved HOME',
+  );
+  assert.equal(refusal(registry => set(registry, ['spec', 'roleProfiles', 0, 'exec', 'timeoutMs'], 3600000)), 'accepted');
 });
 
 test('exec tools follow the delegated vocabulary without codemode or MCP tools', () => {

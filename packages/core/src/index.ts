@@ -13,7 +13,7 @@ export {
 } from './scope.js';
 export {
   isWritablePath, resolveOverlayLimits, matchesDriverConstraint, handlerCapability,
-  type TaskContract, type ReworkPolicy, type Digest, type ArtifactRef, type EvidenceLevel, type CheckStatus,
+  type HandlerCapability, type TaskContract, type ReworkPolicy, type Digest, type ArtifactRef, type EvidenceLevel, type CheckStatus,
   type MetricValue, type MetricsMap, type FindingSeverity, type StructuredFinding,
   type StepHandoffSource, type StepHandoffSelect, type StepHandoffSelector,
   type ResourceActivationPhase, type ResourceActivationRule,

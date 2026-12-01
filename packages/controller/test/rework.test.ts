@@ -1975,3 +1975,48 @@ test('controller.ts: a command.v1 check that fails twice with the same reason on
     } finally { await cycle.deadline.dispose(); await cycle.events.close(); stateValue(ctx.store.release(ctx.authority)); stateValue(ctx.store.close()); await ctx.owner.release(); }
   } finally { await cleanupFixture(g); }
 });
+
+test('controller.ts: ANSI escapes and C0/DEL/C1 control characters in command.v1 check-out detail are sanitized before StepVerdict serialization so onRework never fails with RECOVERY_REQUIRED', async () => {
+  const ansiScript: FixtureExtra = {
+    path: 'scripts/ansi-decide.sh',
+    content: [
+      '#!/bin/sh',
+      'if [ -f "$LOOPWRIGHT_CANDIDATE_DIR/packages/ok" ]; then',
+      '  printf \'{"metrics":{"fixed":1}}\' > "$LOOPWRIGHT_CHECK_OUT"',
+      '  exit 0',
+      'fi',
+      'printf \'{"detail":"\\u001b[31mANSI failure\\u001b[0m\\u0007\\u007f\\u009b line 2"}\' > "$LOOPWRIGHT_CHECK_OUT"',
+      'exit 1',
+      '',
+    ].join('\n'),
+    executable: true,
+  };
+  const f = await commandCheckFixture({ script: 'scripts/ansi-decide.sh', extra: [ansiScript], author: true, onRework: 1 });
+  try {
+    const prompts: string[] = [];
+    const res = assertOk(
+      await runCycleWithPorts(
+        { configuration: f.loaded, repository: f.repository, runRoot: f.runRoot, runId: 'run-command-ansi-rework' },
+        {
+          openAdapter: createPiMockPort(({ prompt }) => {
+            prompts.push(prompt);
+            return {
+              files: { 'packages/draft.txt': 'v1\n', ...(prompts.length === 2 ? { 'packages/ok': '' } : {}) },
+              responseJson: AUTHOR_SUBMISSION,
+            };
+          }),
+        },
+      ),
+      'command.v1 ANSI detail rework run',
+    );
+    assert.equal(res.kind, 'result', JSON.stringify(res));
+    if (res.kind !== 'result') return;
+    assert.equal(res.result.spec.status, 'completed');
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1]!, /ANSI failure/);
+    assert.equal(res.stepVerdicts?.length, 1);
+    assert.equal(res.findings?.length, 1);
+  } finally {
+    await cleanupFixture(f);
+  }
+});

@@ -4,7 +4,7 @@ import { lstat, mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { admitTask } from '@loopwright/core';
 import { compilePlan, checkpointCapacity } from '../src/compile.js';
-import { createCycle, type CycleContext } from '../src/controller.js';
+import { createCycle, resolveStoreLeaseMs, type CycleContext } from '../src/controller.js';
 import { installedHandlerDigests } from '../src/handlers.js';
 import { ControllerFailure, type ControllerResult } from '../src/errors.js';
 import { localCheckScriptDirectoryDigest, readLocalCheckScriptDirectory } from '../src/local-check.js';
@@ -572,6 +572,22 @@ test('compilePlan: a command.v1 handler compiles in check mode without resolving
   try {
     const compiled = await compilePlan(outside.loaded); assert.equal(compiled.ok, false, 'script outside scope.protected'); if (!compiled.ok) assert.equal(compiled.error.code, 'CONFIG_SCHEMA');
   } finally { await cleanupFixture(outside); }
+  const singleFileOnly = await commandCheckFixture({ protected: ['scripts/pass.sh'] });
+  try {
+    const compiled = await compilePlan(singleFileOnly.loaded);
+    assert.equal(compiled.ok, false, 'single-file scope.protected does not protect parent directory');
+    if (!compiled.ok) assert.equal(compiled.error.code, 'CONFIG_SCHEMA');
+  } finally { await cleanupFixture(singleFileOnly); }
+  const allProtected = await commandCheckFixture({ protected: ['**'] });
+  try {
+    const plan = assertOk(await compilePlan(allProtected.loaded), 'wildcard ** protects script directory');
+    assert.equal(resolveStoreLeaseMs(allProtected.loaded, plan), 60_000);
+  } finally { await cleanupFixture(allProtected); }
+  const midTimeout = await commandCheckFixture({ parameters: { timeoutMs: 45_000 } });
+  try {
+    const plan = assertOk(await compilePlan(midTimeout.loaded), '45s command timeout');
+    assert.equal(resolveStoreLeaseMs(midTimeout.loaded, plan), 75_000, 'at least 30s lease headroom above command.v1 timeoutMs');
+  } finally { await cleanupFixture(midTimeout); }
   const disallowed = await commandCheckFixture({ allowed: ['local_execution'] });
   try {
     const compiled = await compilePlan(disallowed.loaded); assert.equal(compiled.ok, false, 'host_execution not an allowed level'); if (!compiled.ok) assert.equal(compiled.error.code, 'CONFIG_SCHEMA');
@@ -581,7 +597,9 @@ test('compilePlan: a command.v1 handler compiles in check mode without resolving
 test('admission resolves command.v1 scripts at sourceRevision through createCycle and refuses unprotected siblings, non-executable or missing scripts, and missing toolchain paths with exact codes', async () => {
   const cases: { readonly name: string; readonly options: CommandCheckFixtureOptions; readonly code: string }[] = [
     { name: 'unprotected-sibling', options: { protected: ['scripts/*.sh'], extra: [{ path: 'scripts/README.md', content: 'operator notes\n' }] }, code: 'CONFIG_SCHEMA' },
+    { name: 'single-script-protected', options: { protected: ['scripts/pass.sh'] }, code: 'CONFIG_SCHEMA' },
     { name: 'non-executable-script', options: { script: 'scripts/noexec.sh', extra: [{ path: 'scripts/noexec.sh', content: '#!/bin/sh\n' }] }, code: 'CONFIG_REFERENCE' },
+    { name: 'missing-shebang-script', options: { script: 'scripts/noshebang.sh', extra: [{ path: 'scripts/noshebang.sh', content: 'exit 0\n', executable: true }] }, code: 'CONFIG_REFERENCE' },
     { name: 'missing-script', options: { script: 'scripts/missing.sh' }, code: 'CONFIG_REFERENCE' },
     { name: 'missing-toolchain-path', options: { parameters: { toolchainPaths: ['missing/bin'] } }, code: 'CONFIG_REFERENCE' },
   ];
@@ -591,6 +609,30 @@ test('admission resolves command.v1 scripts at sourceRevision through createCycl
       await assert.rejects(createCycle({ configuration: f.loaded, repository: f.repository, runRoot: f.runRoot, runId }, {}), error => failureCode(error) === c.code, c.name);
       assert.equal(await lstat(join(f.runRoot, runId, 'run.json')).then(() => true, () => false), false, c.name + ': no run admitted');
     } finally { await cleanupFixture(f); }
+  }
+
+  // Unreferenced command.v1 handler in the registry (even root-level) does not trigger scanning or admission failure for its unreferenced script
+  const fUnused = await commandCheckFixture();
+  try {
+    const installed = await installedHandlerDigests();
+    set(fUnused.registry, ['spec', 'handlers'], [
+      ...fUnused.registry.spec.handlers,
+      {
+        id: 'unused-root-command',
+        version: 1,
+        kind: 'check',
+        implementation: 'command.v1',
+        digest: installed['command.v1'],
+        parameters: { checkId: 'unused-check', script: 'nonexistent-root.sh', args: [], env: {}, toolchainPaths: [], timeoutMs: 3000 },
+        capabilities: ['host_execution'],
+      },
+    ]);
+    await fUnused.save();
+    const reloaded = assertOk(await fUnused.load(), 'load registry with unreferenced command.v1 handler');
+    const context = await createCycle({ configuration: reloaded, repository: fUnused.repository, runRoot: fUnused.runRoot, runId: 'run-unused-cmd' }, {});
+    await releaseContext(context);
+  } finally {
+    await cleanupFixture(fUnused);
   }
 });
 

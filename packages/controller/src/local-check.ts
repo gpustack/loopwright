@@ -1,10 +1,9 @@
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readdir, readFile, rm } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readdir, rm } from 'node:fs/promises';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { dirname, join } from 'node:path';
-import type { Readable } from 'node:stream';
 import {
-  LOCAL_CHECK_ENV_FIXED, LOCAL_CHECK_ENV_NAMES, LOCAL_CHECK_LIMITS, LOCAL_CHECK_PATH_BASE, SecretScrubber, bindSubject, digestArtifact,
+  LOCAL_CHECK_ENV_FIXED, LOCAL_CHECK_ENV_NAMES, LOCAL_CHECK_LIMITS, LOCAL_CHECK_PATH_BASE, bindSubject, digestArtifact,
   isLocalCheckEnvName, parseLocalCheckOut, validateDocument,
   type ArtifactRef, type Digest, type Evidence, type LocalCheckOutput, type LocalCheckSpec, type Subject, type TaskLock,
 } from '@loopwright/core';
@@ -15,6 +14,7 @@ import { approvedState } from './config.js';
 import { ControllerFailure, refuse, type ControllerDiagnostic } from './errors.js';
 import { readBoundedFile } from './files.js';
 import { parsePrivateJson } from './parser.js';
+import { confirmProcessGroupGone, drainStream, killProcessGroup } from './process-group.js';
 import { verifierOperationId } from './progress.js';
 import { effectiveRunHostPolicy, hostProtectionFromPolicy } from './retained.js';
 import { canonical, checkedRef, freeze, hash, id, integer, isRecord, list, record, same, text } from './schema.js';
@@ -34,8 +34,6 @@ export const LOCAL_CHECK_METHOD = 'direct_script';
 export const LOCAL_CHECK_OUTPUT_BYTES = 262_144;
 export const LOCAL_CHECK_STDERR_BYTES = 16_384;
 const MARKER_BYTES = 1_048_576;
-const GROUP_EXIT_WAIT_MS = 2_000;
-const STDERR_DRAIN_MS = 500;
 const FILE_BYTES = 67_108_864;
 const SHEBANG = Buffer.from('#!');
 const PARAMETER_KEYS = ['checkId', 'script', 'args', 'env', 'toolchainPaths', 'timeoutMs'] as const;
@@ -48,7 +46,7 @@ export interface LocalCheckScriptEntry { readonly path: string; readonly mode: '
 interface Preparation { readonly slot: VerifierSlot; readonly spec: LocalCheckSpec; readonly recorded: LocalCheckRecorded; readonly subject: Subject; readonly candidateDigest: Digest; readonly candidateBytes: number }
 const preparations = new WeakMap<PreparedLocalCheck, Preparation>();
 
-/** The receipt artifact: the store's `OperationReceipt` plus what F1 requires every `command.v1` receipt to carry. */
+/** The receipt artifact: the store's `OperationReceipt` plus the script and digest fields every `command.v1` receipt carries. */
 export interface LocalCheckReceipt extends OperationReceipt {
   readonly script: string;
   /** `null` only when the operation settled without a binding marker, that is, when the script never provably ran. */
@@ -92,25 +90,80 @@ export function authenticatedLocalCheck(value: VerifiedCheck): LocalCheckObserva
 /** Where attempt workspaces live; the live cycle is required to execute a check and is absent on recovery, which only settles. */
 export interface LocalCheckWorkspace { readonly runRoot: string; readonly cycle: Cycle | null }
 
-/** Pure digest over a script directory's entries; admission (T4) and the run-time re-verification call the same function. */
+/** True iff some recursive pattern in `scope.protected` covers every possible path inside `script`'s parent directory. */
+export function isScriptDirectoryProtected(protectedPatterns: readonly string[], script: string): boolean {
+  const dir = dirname(script);
+  const dirSegments = dir === '.' ? [] : dir.split('/');
+  return protectedPatterns.some(pattern => {
+    if (pattern === '**') return true;
+    if (!pattern.endsWith('/**')) return false;
+    const prefixSegments = pattern.slice(0, -3).split('/');
+    for (let index = 0; index < prefixSegments.length; index++) {
+      const seg = prefixSegments[index]!;
+      if (index < dirSegments.length) {
+        if (!matchesScopePattern(seg, dirSegments[index]!)) return false;
+      } else if (!/^\*+$/.test(seg)) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+/** Pure digest over a script directory's entries; baseline admission and run-time re-verification call the same function. */
 export function localCheckScriptDirectoryDigest(entries: readonly LocalCheckScriptEntry[]): Digest {
   const sorted = [...entries].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
     .map(entry => ({ path: entry.path, mode: entry.mode, byteLength: entry.byteLength, sha256: entry.sha256 }));
   return hash('loopwright.dev/controller/local-check-script-directory/v1\0' + canonical(sorted));
 }
 
+async function readRegularFileNoFollow(absPath: string, maxBytes: number): Promise<{ readonly bytes: Buffer; readonly mode: '100644' | '100755' }> {
+  const before = await lstat(absPath);
+  if (before.isSymbolicLink() || !before.isFile()) refuse('ARTIFACT_INVALID', '', 'verification');
+  if (before.size > maxBytes) refuse('OUTPUT_LIMIT', '', 'verification');
+  let file: Awaited<ReturnType<typeof open>>;
+  try { file = await open(absPath, constants.O_RDONLY | constants.O_NOFOLLOW); }
+  catch { refuse('ARTIFACT_INVALID', '', 'verification'); }
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.dev !== before.dev || info.ino !== before.ino || info.size !== before.size) refuse('ARTIFACT_INVALID', '', 'verification');
+    if (info.size > maxBytes) refuse('OUTPUT_LIMIT', '', 'verification');
+    const buf = Buffer.allocUnsafe(info.size + 1);
+    let size = 0;
+    while (size < buf.byteLength) {
+      const { bytesRead } = await file.read(buf, size, buf.byteLength - size, size);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    if (size !== info.size) refuse('ARTIFACT_INVALID', '', 'verification');
+    return { bytes: buf.subarray(0, size), mode: (info.mode & 0o111) !== 0 ? '100755' : '100644' };
+  } finally {
+    await file.close();
+  }
+}
+
 /** Reads the script directory (the whole tree under the script's parent) from a materialized baseline. */
 export async function readLocalCheckScriptDirectory(baselineDir: string, script: string): Promise<readonly LocalCheckScriptEntry[]> {
-  const dir = dirname(script) === '.' ? '' : dirname(script), root = dir ? join(baselineDir, dir) : baselineDir, entries: LocalCheckScriptEntry[] = [];
+  const dir = dirname(script) === '.' ? '' : dirname(script), entries: LocalCheckScriptEntry[] = [];
+  let root = baselineDir;
+  if (dir) {
+    for (const seg of dir.split('/')) {
+      root = join(root, seg);
+      const stat = await lstat(root).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') refuse('CONFIG_REFERENCE', HANDLERS_PATH, 'verification');
+        throw error;
+      });
+      if (stat.isSymbolicLink() || !stat.isDirectory()) refuse('ARTIFACT_INVALID', '', 'verification');
+    }
+  }
   const visit = async (abs: string, rel: string): Promise<void> => {
     for (const item of (await readdir(abs, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       const absPath = join(abs, item.name), relPath = rel ? rel + '/' + item.name : item.name, info = await lstat(absPath);
       if (info.isSymbolicLink()) refuse('ARTIFACT_INVALID', '', 'verification');
       if (info.isDirectory()) { await visit(absPath, relPath); continue; }
       if (!info.isFile()) refuse('ARTIFACT_INVALID', '', 'verification');
-      const bytes = await readFile(absPath);
-      if (bytes.byteLength > FILE_BYTES) refuse('OUTPUT_LIMIT', '', 'verification');
-      entries.push({ path: relPath, mode: (info.mode & 0o111) !== 0 ? '100755' : '100644', byteLength: bytes.byteLength, sha256: hash(bytes).hex });
+      const { bytes, mode } = await readRegularFileNoFollow(absPath, FILE_BYTES);
+      entries.push({ path: relPath, mode, byteLength: bytes.byteLength, sha256: hash(bytes).hex });
     }
   };
   await visit(root, dir);
@@ -151,27 +204,48 @@ export function prepareLocalCheck(plan: CompiledPlan, lock: TaskLock, slotId: st
   preparations.set(value, { slot, spec, recorded: { scriptDirectoryDigest }, subject: subject.value, candidateDigest: hash(canonical(candidate.manifest)), candidateBytes: Buffer.byteLength(canonical(candidate.manifest)) }); return value;
 }
 
-function killProcessGroup(pgid: number): void { try { process.kill(-pgid, 'SIGKILL'); } catch { /* the exact exit is confirmed below */ } }
-function processGroupAlive(pgid: number): boolean {
-  try { process.kill(-pgid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
+interface RollingTail {
+  readonly push: (part: Buffer) => void;
+  readonly text: () => string;
+  readonly truncated: boolean;
 }
-/** SIGKILL the group until `kill(-pgid, 0)` reports ESRCH; a group that survives is a cleanup failure, never a success. */
-async function confirmProcessGroupGone(pgid: number, phase: ControllerDiagnostic['phase']): Promise<void> {
-  const deadline = performance.now() + GROUP_EXIT_WAIT_MS;
-  while (processGroupAlive(pgid)) {
-    if (performance.now() > deadline) refuse('CLEANUP_FAILED', '', phase);
-    killProcessGroup(pgid);
-    await new Promise<void>(resolve => { const timer = setTimeout(resolve, 15); timer.unref(); });
-  }
+function createRollingTail(maxBytes: number): RollingTail {
+  let buf: Buffer | null = null, start = 0, len = 0, truncated = false;
+  return {
+    push: (part: Buffer): void => {
+      if (part.byteLength === 0) return;
+      buf ??= Buffer.allocUnsafe(maxBytes);
+      if (part.byteLength >= maxBytes) {
+        if (len > 0 || part.byteLength > maxBytes) truncated = true;
+        part.copy(buf, 0, part.byteLength - maxBytes, part.byteLength);
+        start = 0;
+        len = maxBytes;
+        return;
+      }
+      if (len + part.byteLength > maxBytes) {
+        truncated = true;
+        const drop = len + part.byteLength - maxBytes;
+        start = (start + drop) % maxBytes;
+        len -= drop;
+      }
+      const writePos = (start + len) % maxBytes;
+      const first = Math.min(part.byteLength, maxBytes - writePos);
+      part.copy(buf, writePos, 0, first);
+      if (first < part.byteLength) part.copy(buf, 0, first, part.byteLength);
+      len += part.byteLength;
+    },
+    text: (): string => {
+      if (!buf || len === 0) return '';
+      if (start + len <= maxBytes) return buf.subarray(start, start + len).toString('utf8');
+      const out = Buffer.allocUnsafe(len), first = maxBytes - start;
+      buf.copy(out, 0, start, maxBytes);
+      buf.copy(out, first, 0, len - first);
+      return out.toString('utf8');
+    },
+    get truncated(): boolean { return truncated; },
+  };
 }
-/** After the group is gone every writer is dead; give the pipe a moment to reach EOF, then release it. */
-function drain(stream: Readable): Promise<void> {
-  if (stream.readableEnded || stream.destroyed) return Promise.resolve();
-  return new Promise<void>(resolve => {
-    const timer = setTimeout(() => { stream.destroy(); resolve(); }, STDERR_DRAIN_MS); timer.unref();
-    stream.once('end', () => { clearTimeout(timer); resolve(); }); stream.once('close', () => { clearTimeout(timer); resolve(); });
-  });
-}
+
 /** Directories of a read-only tree refuse `rm`; restore owner write on every directory, never following links. A tree that vanishes mid-walk was discarded by someone else. */
 async function removeTree(root: string, phase: ControllerDiagnostic['phase']): Promise<void> {
   const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
@@ -188,6 +262,7 @@ async function removeTree(root: string, phase: ControllerDiagnostic['phase']): P
 async function makeReadOnlyTree(root: string): Promise<void> {
   const visit = async (abs: string): Promise<void> => {
     const info = await lstat(abs);
+    if (info.isSymbolicLink()) refuse('ARTIFACT_INVALID', '', 'verification');
     if (info.isDirectory()) { await chmod(abs, 0o500); for (const name of await readdir(abs)) await visit(join(abs, name)); return; }
     await chmod(abs, (info.mode & 0o111) !== 0 ? 0o500 : 0o400);
   };
@@ -199,6 +274,9 @@ export class LocalCheck {
   constructor(readonly store: LocalRunStore, readonly authority: Authority, readonly artifacts: ArtifactStore, readonly plan: CompiledPlan, readonly lock: TaskLock,
     readonly currentSubject: () => Subject, readonly workspace: LocalCheckWorkspace) {}
 
+  #stopCode(): 'DEADLINE' | 'CANCELLED' {
+    return this.workspace.cycle?.deadline.reason === 'DEADLINE' ? 'DEADLINE' : 'CANCELLED';
+  }
   #identity(): RunView {
     const view = stateValue(this.store.inspect());
     if (view.storeId !== this.authority.storeId || view.runId !== this.lock.spec.runId || !same(view.lockHash, this.lock.spec.lockHash)
@@ -227,41 +305,84 @@ export class LocalCheck {
   /** Candidate through the shared workspace helper (writable, every trusted resource staged), a read-only baseline, and a scratch directory. */
   async #materialize(cycle: Cycle, job: PreparedLocalCheck, signal: AbortSignal): Promise<Workspace> {
     const { context } = cycle, attemptDir = this.#attemptDir(job), source = context.source;
-    const { candidateDir } = await materializeAttemptWorkspace(cycle, this.workspace.runRoot, this.#attemptId(job), null, 'none',
-      hostProtectionFromPolicy(effectiveRunHostPolicy(context.descriptor)), approvedState(context.loaded).resources, [], 'verification');
-    const stagedDir = join(attemptDir, 'context'), baselineDir = join(attemptDir, 'baseline'), scratchDir = join(attemptDir, 'scratch');
-    await mkdir(scratchDir, { mode: 0o700 });
-    if (source.version === 2) await materializeBaseline(source, baselineDir, this.artifacts.owner, signal);
-    else {
-      await mkdir(baselineDir, { mode: 0o700 });
-      for (const item of source.artifacts) {
-        const target = join(baselineDir, item.name), perm = (item.mode ?? '100644') === '100755' ? 0o500 : 0o400;
-        await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-        const file = await open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, perm);
-        try { await file.writeFile(item.bytes); await file.chmod(perm); await file.sync(); } finally { await file.close(); }
+    if (signal.aborted) refuse(this.#stopCode(), '', 'verification');
+    try {
+      const { candidateDir } = await materializeAttemptWorkspace(cycle, this.workspace.runRoot, this.#attemptId(job), null, 'none',
+        hostProtectionFromPolicy(effectiveRunHostPolicy(context.descriptor)), approvedState(context.loaded).resources, [], 'verification');
+      const stagedDir = join(attemptDir, 'context'), baselineDir = join(attemptDir, 'baseline'), scratchDir = join(attemptDir, 'scratch');
+      await mkdir(scratchDir, { mode: 0o700 });
+      if (signal.aborted) refuse(this.#stopCode(), '', 'verification');
+      if (source.version === 2) {
+        try { await materializeBaseline(source, baselineDir, this.artifacts.owner, signal); }
+        catch (error) {
+          if (error instanceof ControllerFailure && error.diagnostic.code === 'CANCELLED' && this.#stopCode() === 'DEADLINE') refuse('DEADLINE', '', 'verification');
+          throw error;
+        }
+      } else {
+        await mkdir(baselineDir, { mode: 0o700 });
+        for (const item of source.artifacts) {
+          const target = join(baselineDir, item.name), perm = (item.mode ?? '100644') === '100755' ? 0o500 : 0o400;
+          await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+          const file = await open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, perm);
+          try { await file.writeFile(item.bytes); await file.chmod(perm); await file.sync(); } finally { await file.close(); }
+        }
       }
+      // shortcut: a version 2 source materializes the baseline twice per check (candidate copy and BASE_DIR); revisit if large trees make it slow.
+      await makeReadOnlyTree(baselineDir);
+      return { attemptDir, candidateDir, stagedDir, baselineDir, scratchDir, checkOut: join(scratchDir, 'check-out.json') };
+    } catch (error) {
+      await removeTree(attemptDir, 'verification');
+      throw error;
     }
-    // shortcut: a version 2 source materializes the baseline twice per check (candidate copy and BASE_DIR); revisit if large trees make it slow.
-    await makeReadOnlyTree(baselineDir);
-    return { attemptDir, candidateDir, stagedDir, baselineDir, scratchDir, checkOut: join(scratchDir, 'check-out.json') };
   }
 
   /** Everything the baseline must satisfy, checked on the tree the child will see, before any intent is recorded. */
   async #verifyBaseline(data: Preparation, baselineDir: string): Promise<{ readonly scriptAbs: string; readonly scriptDigest: Digest }> {
-    const spec = data.spec, scriptAbs = join(baselineDir, spec.script), info = await lstat(scriptAbs).catch(() => null);
-    if (!info || !info.isFile() || (info.mode & 0o111) === 0) refuse('CONFIG_REFERENCE', HANDLERS_PATH, 'verification');
-    const scriptBytes = await readFile(scriptAbs);
-    if (scriptBytes.byteLength > FILE_BYTES) refuse('OUTPUT_LIMIT', '', 'verification');
+    const spec = data.spec, scriptAbs = join(baselineDir, spec.script);
+    const dir = dirname(spec.script) === '.' ? '' : dirname(spec.script);
+    if (dir) {
+      let cur = baselineDir;
+      for (const seg of dir.split('/')) {
+        cur = join(cur, seg);
+        const st = await lstat(cur).catch(() => null);
+        if (!st) refuse('CONFIG_REFERENCE', HANDLERS_PATH, 'verification');
+        if (st.isSymbolicLink()) refuse('ARTIFACT_INVALID', '', 'verification');
+        if (!st.isDirectory()) refuse('CONFIG_REFERENCE', HANDLERS_PATH, 'verification');
+      }
+    }
+    const info = await lstat(scriptAbs).catch(() => null);
+    if (!info) refuse('CONFIG_REFERENCE', HANDLERS_PATH, 'verification');
+    if (info.isSymbolicLink()) refuse('ARTIFACT_INVALID', '', 'verification');
+    if (!info.isFile() || (info.mode & 0o111) === 0) refuse('CONFIG_REFERENCE', HANDLERS_PATH, 'verification');
+    if (info.size > FILE_BYTES) refuse('OUTPUT_LIMIT', '', 'verification');
     // A script without a shebang cannot be exec'd by the spawner (ENOEXEC), so it is refused like a missing executable.
-    if (!scriptBytes.subarray(0, 2).equals(SHEBANG)) refuse('CONFIG_REFERENCE', HANDLERS_PATH, 'verification');
+    let scriptHandle: Awaited<ReturnType<typeof open>>;
+    try { scriptHandle = await open(scriptAbs, constants.O_RDONLY | constants.O_NOFOLLOW); }
+    catch { refuse('ARTIFACT_INVALID', '', 'verification'); }
+    try {
+      const fstat = await scriptHandle.stat();
+      if (!fstat.isFile() || fstat.dev !== info.dev || fstat.ino !== info.ino || fstat.size !== info.size) refuse('ARTIFACT_INVALID', '', 'verification');
+      const head = Buffer.allocUnsafe(2);
+      const { bytesRead } = await scriptHandle.read(head, 0, 2, 0);
+      if (bytesRead < 2 || !head.equals(SHEBANG)) refuse('CONFIG_REFERENCE', HANDLERS_PATH, 'verification');
+    } finally {
+      await scriptHandle.close();
+    }
     const entries = await readLocalCheckScriptDirectory(baselineDir, spec.script);
+    const scriptEntry = entries.find(entry => entry.path === spec.script);
+    if (!scriptEntry || scriptEntry.mode !== '100755') refuse('CONFIG_REFERENCE', HANDLERS_PATH, 'verification');
     if (!same(localCheckScriptDirectoryDigest(entries), data.recorded.scriptDirectoryDigest)) refuse('CONFIG_REFERENCE', HANDLERS_PATH, 'verification');
+    if (!isScriptDirectoryProtected(this.plan.scope.protected, spec.script)) refuse('CONFIG_SCHEMA', HANDLERS_PATH, 'verification');
     for (const entry of entries) if (!this.plan.scope.protected.some(pattern => matchesScopePattern(pattern, entry.path))) refuse('CONFIG_SCHEMA', HANDLERS_PATH, 'verification');
     for (const path of spec.toolchainPaths) {
-      const stat = await lstat(join(baselineDir, path)).catch(() => null);
-      if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) refuse('CONFIG_REFERENCE', HANDLERS_PATH, 'verification');
+      let cur = baselineDir;
+      for (const seg of path.split('/')) {
+        cur = join(cur, seg);
+        const stat = await lstat(cur).catch(() => null);
+        if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) refuse('CONFIG_REFERENCE', HANDLERS_PATH, 'verification');
+      }
     }
-    return { scriptAbs, scriptDigest: hash(scriptBytes) };
+    return { scriptAbs, scriptDigest: { algorithm: 'sha256', hex: scriptEntry.sha256 } };
   }
 
   /** Allowlisted environment only: the controller never reads or passes its own `process.env`. */
@@ -277,16 +398,15 @@ export class LocalCheck {
     };
   }
 
-  async #runChild(child: ChildProcess, pgid: number, timeoutMs: number, signal: AbortSignal): Promise<{ readonly exitCode: number | null; readonly exitSignal: string | null; readonly timedOut: boolean; readonly elapsedMs: number; readonly stderrTail: string; readonly stderrTruncated: boolean }> {
-    let chunks: Buffer[] = [], buffered = 0, truncated = false;
-    child.stderr!.on('data', (part: Buffer) => {
-      if (buffered + part.byteLength > LOCAL_CHECK_STDERR_BYTES) truncated = true;
-      chunks.push(part); buffered += part.byteLength;
-      if (chunks.length >= 64) chunks = [Buffer.concat(chunks)];
-    });
-    const exited = new Promise<{ readonly code: number | null; readonly signal: string | null }>(resolve => {
-      child.once('exit', (code, signal) => resolve({ code, signal })); child.once('error', () => resolve({ code: null, signal: null }));
-    });
+  async #runChild(
+    child: ChildProcess,
+    pgid: number,
+    exited: Promise<{ readonly code: number | null; readonly signal: string | null }>,
+    stderr: RollingTail,
+    timeoutMs: number,
+    signal: AbortSignal,
+    onGroupCleaned: () => void,
+  ): Promise<{ readonly exitCode: number | null; readonly exitSignal: string | null; readonly timedOut: boolean; readonly elapsedMs: number; readonly stderrTail: string; readonly stderrTruncated: boolean }> {
     const stop = () => killProcessGroup(pgid), started = performance.now();
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs); timer.unref();
@@ -294,19 +414,24 @@ export class LocalCheck {
     try {
       // The script's own exit decides the verdict; whatever it left behind in the group is killed before the capture.
       const exit = await exited;
+      clearTimeout(timer);
       await confirmProcessGroupGone(pgid, 'verification');
-      await drain(child.stderr!);
-      const bytes = Buffer.concat(chunks);
-      return { exitCode: exit.code, exitSignal: exit.signal, timedOut, elapsedMs: Math.ceil(performance.now() - started), stderrTail: bytes.subarray(Math.max(0, bytes.byteLength - LOCAL_CHECK_STDERR_BYTES)).toString('utf8'), stderrTruncated: truncated };
+      onGroupCleaned();
+      await drainStream(child.stderr);
+      return { exitCode: exit.code, exitSignal: exit.signal, timedOut, elapsedMs: Math.ceil(performance.now() - started), stderrTail: stderr.text(), stderrTruncated: stderr.truncated };
     } finally {
       // Release the pipe even when refusing: an escaped process that still holds it must not keep the controller alive.
-      clearTimeout(timer); signal.removeEventListener('abort', stop); child.stderr!.destroy();
+      clearTimeout(timer); signal.removeEventListener('abort', stop); child.stderr?.destroy();
     }
   }
 
   /** `$LOOPWRIGHT_CHECK_OUT` is the only output file read: bounded, vault-checked, strictly parsed. */
   async #readOutput(path: string): Promise<{ readonly output: LocalCheckOutput | null; readonly outputError: OutputError | null }> {
-    if (!(await lstat(path).then(() => true, () => false))) return { output: null, outputError: null };
+    try { await lstat(path); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { output: null, outputError: null };
+      throw error;
+    }
     let bytes: Buffer;
     try { bytes = await readBoundedFile(path, LOCAL_CHECK_LIMITS.checkOutBytes, false); }
     catch (error) {
@@ -319,7 +444,8 @@ export class LocalCheck {
     return { output: parsed.value, outputError: null };
   }
 
-  #disposition(observation: Pick<Observation, 'timedOut' | 'outputError' | 'exitCode'>): Disposition {
+  #disposition(observation: Pick<Observation, 'transport' | 'timedOut' | 'outputError' | 'exitCode'>): Disposition {
+    if (observation.transport === 'interrupted') return { status: 'blocked', reason: 'EVIDENCE_UNAVAILABLE', method: LOCAL_CHECK_METHOD };
     if (observation.timedOut) return { status: 'failed', reason: 'check_timeout', method: LOCAL_CHECK_METHOD };
     // An unusable check-out is the script's contract violation, not the candidate's: block for the operator instead of reworking the author.
     if (observation.outputError !== null) return { status: 'blocked', reason: 'EVIDENCE_UNAVAILABLE', method: LOCAL_CHECK_METHOD };
@@ -357,16 +483,30 @@ export class LocalCheck {
   async run(job: PreparedLocalCheck, signal: AbortSignal): Promise<VerifiedCheck> {
     const data = preparations.get(job); if (!data || this.plan.verifierSlots.find(slot => slot.id === job.slotId) !== data.slot) refuse('EVIDENCE_UNAVAILABLE', '', 'verification');
     const cycle = this.workspace.cycle; if (!cycle) refuse('CAPABILITY_UNSUPPORTED', '', 'verification');
-    if (signal.aborted) refuse('CANCELLED', '', 'verification');
+    if (signal.aborted) refuse(this.#stopCode(), '', 'verification');
     await this.artifacts.owner.assertCurrent(); if (!same(this.currentSubject(), data.subject)) refuse('ARTIFACT_INVALID', '', 'verification');
     const done = await this.artifacts.owner.holdLocalActivity();
+    let groupClean = true, workspacePresent = false;
     try {
       const target = this.#target(job, data.subject), before = this.#identity(); if (before.owner.mode !== 'active') refuse('AUTHORITY_REFUSED', '', 'verification');
       if (before.counts.dispatchedRequests || before.counts.unresolvedRequests || before.counts.unresolvedOperations || before.ledger.violations.length) refuse('RECOVERY_REQUIRED', '', 'verification');
-      const workspace = await this.#materialize(cycle, job, signal);
+      workspacePresent = true;
+      let workspace: Workspace;
+      try {
+        workspace = await this.#materialize(cycle, job, signal);
+      } catch (error) {
+        if (!(error instanceof ControllerFailure && error.diagnostic.code === 'CLEANUP_FAILED')) workspacePresent = false;
+        throw error;
+      }
       let executed: Execution;
-      try { executed = await this.#execute(job, data, workspace, target, signal); }
-      finally { await removeTree(workspace.attemptDir, 'verification'); }
+      try {
+        executed = await this.#execute(job, data, workspace, target, signal, () => { groupClean = false; }, () => { groupClean = true; });
+      } finally {
+        if (groupClean) {
+          await removeTree(workspace.attemptDir, 'verification');
+          workspacePresent = false;
+        }
+      }
       const { intentDigest, permit, binding, observation, scriptDigest } = executed, view = stateValue(this.store.inspect()), disposition = this.#disposition(observation);
       const output = await this.artifacts.json('local-check-output', { version: 1, binding, observation, disposition }, LOCAL_CHECK_OUTPUT_BYTES);
       const evidence = this.#evidence(job, data, disposition, observation, output, 'verification');
@@ -375,12 +515,48 @@ export class LocalCheck {
       await this.#marker(job.operationId, job.producerNonce, 'proof', { version: 1, output, receipt: receiptRef, evidence });
       this.#permit(permit, data.subject, target); stateValue(this.store.recordOperationReceipt(this.authority, job.operationId, receipt));
       return await this.#attest(job, data, disposition, output, receiptRef, evidence, receipt, record, binding.pgid);
-    } finally { done(); }
+    } finally {
+      if (groupClean && !workspacePresent) done();
+    }
+  }
+
+  async #settleAbortedDispatch(job: PreparedLocalCheck, data: Preparation, binding: Binding, intentDigest: Digest): Promise<void> {
+    const inspected = this.store.inspect();
+    if (
+      !inspected.ok
+      || inspected.value.clockStatus !== 'trusted'
+      || inspected.value.owner.mode !== 'active'
+      || inspected.value.owner.ownerId !== this.authority.ownerId
+      || inspected.value.owner.generation !== this.authority.generation
+    ) {
+      refuse('AUTHORITY_REFUSED', '', 'verification');
+    }
+    await this.artifacts.owner.assertCurrent();
+    if (!same(this.currentSubject(), data.subject)) refuse('AUTHORITY_REFUSED', '', 'verification');
+    stateValue(this.store.renew(this.authority));
+    const view = stateValue(this.store.inspect());
+    const disposition: Disposition = { status: 'blocked', reason: 'EVIDENCE_UNAVAILABLE', method: LOCAL_CHECK_METHOD };
+    const observation: Observation = { transport: 'interrupted', exitCode: null, exitSignal: null, timedOut: false, elapsedMs: 0, output: null, outputError: null, stderrTail: '', stderrTruncated: false };
+    const output = await this.artifacts.json('local-check-output', { version: 1, binding, observation, disposition }, LOCAL_CHECK_OUTPUT_BYTES);
+    const evidence = this.#evidence(job, data, disposition, observation, output, 'verification');
+    const { receipt, record } = this.#receipt(job, data, disposition, view, intentDigest, binding.dispatchReceipt, output, binding.scriptDigest);
+    const receiptRef = await this.artifacts.json('local-check-receipt', record, 65536);
+    await this.#marker(job.operationId, job.producerNonce, 'proof', { version: 1, output, receipt: receiptRef, evidence });
+    stateValue(this.store.recordOperationReceipt(this.authority, job.operationId, receipt));
   }
 
   /** Intent, permit, binding marker with the process group, execution, capture. Refusals here leave no proof; recovery settles them. */
-  async #execute(job: PreparedLocalCheck, data: Preparation, workspace: Workspace, target: string, signal: AbortSignal): Promise<Execution> {
+  async #execute(
+    job: PreparedLocalCheck,
+    data: Preparation,
+    workspace: Workspace,
+    target: string,
+    signal: AbortSignal,
+    onGroupSpawned: () => void,
+    onGroupCleaned: () => void,
+  ): Promise<Execution> {
     const { scriptAbs, scriptDigest } = await this.#verifyBaseline(data, workspace.baselineDir);
+    if (signal.aborted) refuse(this.#stopCode(), '', 'verification');
     this.#identity(); const attemptId = this.#attemptId(job);
     stateValue(this.store.putIntent(this.authority, { operationId: job.operationId, nodeId: this.plan.orderedDAG[0]!.id, attemptId, effect: 'read_only', requestDigest: job.requestDigest, targetIdentity: target }));
     const dispatched = stateValue(this.store.authorizeOperationDispatch(this.authority, job.operationId)); if (dispatched.kind !== 'new_dispatch') refuse('RECOVERY_REQUIRED', '', 'verification');
@@ -388,22 +564,52 @@ export class LocalCheck {
     const binding: Binding = { version: 1, planDigest: this.plan.planDigest, operationId: job.operationId, producerNonce: job.producerNonce, requestDigest: job.requestDigest, intentDigest, subject: data.subject, generation: job.generation,
       checkId: data.slot.checkId, script: data.spec.script, scriptDigest, scriptDirectoryDigest: data.recorded.scriptDirectoryDigest, registryDigest: this.plan.registryDigest, pgid: null, workspaceDir: workspace.attemptDir,
       dispatchReceipt: { generation: permit.generation, dispatchId: permit.dispatchId, revision: permit.authorizedRevision, clockEpoch: permit.clockEpoch } };
+    if (signal.aborted) {
+      await this.#marker(job.operationId, job.producerNonce, 'binding', binding);
+      await this.#settleAbortedDispatch(job, data, binding, intentDigest);
+      refuse(this.#stopCode(), '', 'verification');
+    }
     let child: ChildProcess | null = null;
     try { child = spawn(scriptAbs, [...data.spec.args], { cwd: workspace.baselineDir, env: this.#environment(data, workspace), stdio: ['ignore', 'ignore', 'pipe'], detached: true }); }
     catch { /* refused below with the binding written first */ }
+    const stderr = createRollingTail(LOCAL_CHECK_STDERR_BYTES);
+    let exited: Promise<{ readonly code: number | null; readonly signal: string | null }> | null = null;
+    if (child) {
+      child.stderr?.on('error', () => undefined);
+      child.stderr?.on('data', (part: Buffer) => stderr.push(part));
+      exited = new Promise(resolve => {
+        child!.once('exit', (code, exitSignal) => resolve({ code, signal: exitSignal }));
+        child!.once('error', () => resolve({ code: null, signal: null }));
+      });
+    }
     if (!child || child.pid === undefined) {
       // No process group exists; bind first so recovery settles the dispatched operation instead of re-dispatching it.
       await this.#marker(job.operationId, job.producerNonce, 'binding', binding);
-      if (child) await new Promise<void>(resolve => { child!.once('error', () => resolve()); child!.once('close', () => resolve()); });
+      if (exited) await exited;
+      child?.stderr?.destroy();
       refuse('CONFIG_REFERENCE', HANDLERS_PATH, 'verification');
     }
     const pgid = child.pid, bound: Binding = { ...binding, pgid };
+    onGroupSpawned();
     // The group id is bound before any proof can exist, so recovery always knows what to kill.
     // shortcut: a crash between spawn and this fsync (milliseconds) leaves an unrecorded group; Pod exit is the backstop.
-    await this.#marker(job.operationId, job.producerNonce, 'binding', bound);
-    const exit = await this.#runChild(child, pgid, data.spec.timeoutMs, signal);
-    if (signal.aborted) refuse('CANCELLED', '', 'verification');
-    const stderrTail = new SecretScrubber().scrub(exit.stderrTail);
+    try {
+      await this.#marker(job.operationId, job.producerNonce, 'binding', bound);
+    } catch (error) {
+      try {
+        await confirmProcessGroupGone(pgid, 'verification');
+        onGroupCleaned();
+      } finally {
+        child.stderr?.destroy();
+      }
+      throw error;
+    }
+    const exit = await this.#runChild(child, pgid, exited!, stderr, data.spec.timeoutMs, signal, onGroupCleaned);
+    if (signal.aborted) {
+      await this.#settleAbortedDispatch(job, data, bound, intentDigest);
+      refuse(this.#stopCode(), '', 'verification');
+    }
+    const stderrTail = this.artifacts.vault.scrub(exit.stderrTail);
     this.artifacts.vault.assertClean(stderrTail);
     const { output, outputError } = exit.timedOut ? { output: null, outputError: null } : await this.#readOutput(workspace.checkOut);
     const observation: Observation = { transport: exit.timedOut ? 'timeout' : 'completed', exitCode: exit.exitCode, exitSignal: exit.exitSignal, timedOut: exit.timedOut, elapsedMs: exit.elapsedMs, output, outputError, stderrTail, stderrTruncated: exit.stderrTruncated };
@@ -450,43 +656,56 @@ export class LocalCheck {
       || operation.intent.attemptId !== this.#attemptId(job) || operation.intent.nodeId !== this.plan.orderedDAG[0]!.id
       || operation.intent.targetIdentity !== this.#target(job, data.subject)) refuse('RECOVERY_REQUIRED', '', 'recovery');
     const prefix = this.#prefix(job);
+    const bindingPath = prefix + '.binding.json';
+    const hasBinding = await lstat(bindingPath).then(
+      () => true,
+      error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw error;
+      },
+    );
     let binding: Binding | null = null;
-    try { binding = this.#binding(await readBoundedFile(prefix + '.binding.json', MARKER_BYTES, true), job, data, view, dispatch, operation.intentDigest); }
-    catch (error) {
-      // Only an operation still uncertain may lack a binding: the spawn follows the binding, so nothing ran outside the millisecond window noted above.
-      if (!(error instanceof ControllerFailure) || error.diagnostic.code !== 'REGISTRY_UNTRUSTED' || operation.state !== 'dispatch_uncertain') throw error;
+    if (hasBinding) {
+      let bindingBytes: Buffer;
+      try { bindingBytes = await readBoundedFile(bindingPath, MARKER_BYTES, true); }
+      catch (error) {
+        if (error instanceof ControllerFailure && (error.diagnostic.code === 'REGISTRY_UNTRUSTED' || error.diagnostic.code === 'CONFIG_LIMIT')) refuse('RECOVERY_REQUIRED', '', 'recovery');
+        throw error;
+      }
+      binding = this.#binding(bindingBytes, job, data, view, dispatch, operation.intentDigest);
+    } else if (operation.state !== 'dispatch_uncertain' && operation.state !== 'confirmed') {
+      refuse('RECOVERY_REQUIRED', '', 'recovery');
     }
     let proofBytes: Buffer;
     try { proofBytes = await readBoundedFile(prefix + '.proof.json', MARKER_BYTES, true); }
     catch (error) {
       if (error instanceof ControllerFailure && error.diagnostic.code === 'REGISTRY_UNTRUSTED' && operation.state === 'dispatch_uncertain') return await this.#settle(job, data, binding, view, dispatch, operation.intentDigest);
-      if (error instanceof ControllerFailure && error.diagnostic.code === 'REGISTRY_UNTRUSTED') refuse('RECOVERY_REQUIRED', '', 'recovery'); throw error;
+      if (error instanceof ControllerFailure && (error.diagnostic.code === 'REGISTRY_UNTRUSTED' || error.diagnostic.code === 'CONFIG_LIMIT')) refuse('RECOVERY_REQUIRED', '', 'recovery');
+      throw error;
     }
-    if (!binding) refuse('RECOVERY_REQUIRED', '', 'recovery');
     const proof = record(parsePrivateJson(proofBytes, MARKER_BYTES), ['version', 'output', 'receipt', 'evidence']);
     if (proof.version !== 1) refuse('RECOVERY_REQUIRED', '', 'recovery');
     const output = checkedRef(proof.output), receiptRef = checkedRef(proof.receipt), outputBytes = await this.artifacts.read(output, LOCAL_CHECK_OUTPUT_BYTES);
     const saved = record(parsePrivateJson(Buffer.from(outputBytes), LOCAL_CHECK_OUTPUT_BYTES), ['version', 'binding', 'observation', 'disposition']);
     if (saved.version !== 1 || !same(saved.binding, binding)) refuse('RECOVERY_REQUIRED', '', 'recovery');
     const observation = this.#observation(saved.observation), disposition = this.#disposition(observation);
-    if (observation.transport === 'interrupted' || !same(saved.disposition, disposition)) refuse('RECOVERY_REQUIRED', '', 'recovery');
+    if ((binding === null && observation.transport !== 'interrupted') || !same(saved.disposition, disposition)) refuse('RECOVERY_REQUIRED', '', 'recovery');
     const evidence = this.#evidence(job, data, disposition, observation, output, 'recovery');
     if (!same(evidence, proof.evidence)) refuse('RECOVERY_REQUIRED', '', 'recovery');
-    const { receipt, record: receiptRecord } = this.#receipt(job, data, disposition, view, operation.intentDigest, binding.dispatchReceipt, output, binding.scriptDigest);
+    const dispatchReceipt: DispatchReceipt = binding?.dispatchReceipt ?? { generation: dispatch.generation, dispatchId: dispatch.dispatchId, revision: dispatch.revision, clockEpoch: view.clock.basis.clockEpoch };
+    const { receipt, record: receiptRecord } = this.#receipt(job, data, disposition, view, operation.intentDigest, dispatchReceipt, output, binding?.scriptDigest ?? null);
     if (!same(parsePrivateJson(await this.artifacts.read(receiptRef, 65536), 65536), receiptRecord)) refuse('RECOVERY_REQUIRED', '', 'recovery');
     await this.artifacts.owner.assertCurrent(); if (!same(this.currentSubject(), data.subject)) refuse('RECOVERY_REQUIRED', '', 'recovery'); stateValue(this.store.renew(this.authority));
     if (operation.state === 'confirmed') { if (!same(operation.reconciliation ?? operation.initialReceipt, receipt)) refuse('RECOVERY_REQUIRED', '', 'recovery'); }
     else stateValue(this.store.reconcileOperation(this.authority, job.operationId, receipt));
-    return await this.#attest(job, data, disposition, output, receiptRef, evidence, receipt, receiptRecord, binding.pgid);
+    return await this.#attest(job, data, disposition, output, receiptRef, evidence, receipt, receiptRecord, binding?.pgid ?? null);
   }
 
   /** An operation without a proof settles fail-closed; a replacement dispatch is never made. */
   async #settle(job: PreparedLocalCheck, data: Preparation, binding: Binding | null, view: RunView, dispatch: NonNullable<OperationRecord['dispatch']>, intentDigest: Digest): Promise<VerifiedCheck> {
     await this.artifacts.owner.assertCurrent(); if (!same(this.currentSubject(), data.subject)) refuse('RECOVERY_REQUIRED', '', 'recovery'); stateValue(this.store.renew(this.authority));
-    if (binding) {
-      if (binding.pgid !== null) await confirmProcessGroupGone(binding.pgid, 'recovery');
-      await removeTree(binding.workspaceDir, 'recovery');
-    }
+    if (binding?.pgid !== null && binding?.pgid !== undefined) await confirmProcessGroupGone(binding.pgid, 'recovery');
+    await removeTree(binding?.workspaceDir ?? this.#attemptDir(job), 'recovery');
     const disposition: Disposition = { status: 'blocked', reason: 'EVIDENCE_UNAVAILABLE', method: LOCAL_CHECK_METHOD };
     const observation: Observation = { transport: 'interrupted', exitCode: null, exitSignal: null, timedOut: false, elapsedMs: 0, output: null, outputError: null, stderrTail: '', stderrTruncated: false };
     const output = await this.artifacts.json('local-check-output', { version: 1, binding, observation, disposition }, LOCAL_CHECK_OUTPUT_BYTES);

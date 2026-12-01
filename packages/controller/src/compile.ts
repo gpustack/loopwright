@@ -12,7 +12,7 @@ import type { ControllerOwner } from './ownership.js';
 import { freeze, canonical, digestValue, hash, list, same, text, type Json } from './schema.js';
 import { refuse, result } from './errors.js';
 import { compactionTarget, descendants, reworkSubgraph } from './scheduler.js';
-import { localCheckScriptDirectoryDigest, type LocalCheckRecorded, type LocalCheckScriptEntry } from './local-check.js';
+import { isScriptDirectoryProtected, localCheckScriptDirectoryDigest, type LocalCheckRecorded, type LocalCheckScriptEntry } from './local-check.js';
 import { matchesScopePattern, type FrozenSource } from './source.js';
 import { CONTROLLER_LIMITS, type CheckpointCapacity, type CompiledPlan, type LoadedConfiguration, type PlannedNode, type PlannedRole, type RuntimeProfile, type StepHandoffSelect, type StepHandoffSelector, type StepHandoffSource, type VerifierSlot } from './types.js';
 function cloneHandoffSelector(item: StepHandoffSelector): StepHandoffSelector {
@@ -53,29 +53,57 @@ export function recordedLocalCheck(slot: VerifierSlot): LocalCheckRecorded {
   if (!digest) refuse('RECOVERY_REQUIRED', '', 'verification');
   return { scriptDirectoryDigest: digest };
 }
+interface AdmittedScriptEntry extends LocalCheckScriptEntry { readonly hasShebang: boolean }
 const scriptPrefix = (script: string): string => { const dir = dirname(script); return dir === '.' ? '' : dir + '/'; };
-/** Every baseline entry under the script directories, without materializing: classic sources hold the bytes, tree-overlay sources stream each blob once. */
-async function entriesUnder(source: FrozenSource, owner: ControllerOwner, prefixes: readonly string[]): Promise<Map<string, LocalCheckScriptEntry>> {
+/** Every baseline entry under the referenced script directories, without materializing: classic sources hold the bytes, tree-overlay sources stream each blob once. */
+async function entriesUnder(source: FrozenSource, owner: ControllerOwner, prefixes: readonly string[]): Promise<Map<string, AdmittedScriptEntry>> {
   const under = (name: string) => prefixes.some(prefix => prefix === '' || name.startsWith(prefix));
-  const entries = new Map<string, LocalCheckScriptEntry>();
+  const entries = new Map<string, AdmittedScriptEntry>();
+  if (prefixes.length === 0) return entries;
   if (source.version === 1) {
-    for (const item of source.artifacts) if (under(item.name)) entries.set(item.name, { path: item.name, mode: item.mode ?? '100644', byteLength: item.bytes.byteLength, sha256: hash(item.bytes).hex });
+    for (const item of source.artifacts) {
+      if (under(item.name)) {
+        entries.set(item.name, {
+          path: item.name,
+          mode: item.mode ?? '100644',
+          byteLength: item.bytes.byteLength,
+          sha256: hash(item.bytes).hex,
+          hasShebang: item.bytes.byteLength >= 2 && item.bytes[0] === 0x23 && item.bytes[1] === 0x21,
+        });
+      }
+    }
     return entries;
   }
   const names = (source.baselineEntries ?? []).filter(item => under(item.name));
   await owner.streamGitBatch(source.directory, names, async (entry, readChunks) => {
     const digest = createHash('sha256');
-    await readChunks(async slice => { digest.update(slice); });
-    entries.set(entry.name, { path: entry.name, mode: entry.mode, byteLength: entry.byteLength, sha256: digest.digest('hex') });
+    let head0 = -1, head1 = -1;
+    await readChunks(async slice => {
+      if (slice.byteLength > 0 && head0 === -1) {
+        head0 = slice[0]!;
+        if (slice.byteLength > 1) head1 = slice[1]!;
+      } else if (slice.byteLength > 0 && head1 === -1) {
+        head1 = slice[0]!;
+      }
+      digest.update(slice);
+    });
+    entries.set(entry.name, {
+      path: entry.name,
+      mode: entry.mode,
+      byteLength: entry.byteLength,
+      sha256: digest.digest('hex'),
+      hasShebang: head0 === 0x23 && head1 === 0x21,
+    });
   }, { phase: 'compile' });
   return entries;
 }
 const baselineNames = (source: FrozenSource): readonly string[] => source.version === 1 ? source.artifacts.map(item => item.name) : (source.baselineEntries ?? []).map(item => item.name);
 /** The same rules `LocalCheck.#verifyBaseline` applies to the materialized tree, applied to the frozen baseline so the refusal precedes any run. */
-function admitScriptDirectory(entries: ReadonlyMap<string, LocalCheckScriptEntry>, names: readonly string[], scope: CompiledPlan['scope'], parameters: Readonly<Record<string, Json>>, path: string): Digest {
+function admitScriptDirectory(entries: ReadonlyMap<string, AdmittedScriptEntry>, names: readonly string[], scope: CompiledPlan['scope'], parameters: Readonly<Record<string, Json>>, path: string): Digest {
   const script = text(parameters.script, path + '/script'), prefix = scriptPrefix(script), directory = [...entries.values()].filter(entry => entry.path.startsWith(prefix));
   const executable = directory.find(entry => entry.path === script);
-  if (!executable || executable.mode !== '100755') refuse('CONFIG_REFERENCE', path + '/script', 'compile');
+  if (!executable || executable.mode !== '100755' || !executable.hasShebang) refuse('CONFIG_REFERENCE', path + '/script', 'compile');
+  if (!isScriptDirectoryProtected(scope.protected, script)) refuse('CONFIG_SCHEMA', path + '/script', 'compile');
   for (const entry of directory) if (!scope.protected.some(pattern => matchesScopePattern(pattern, entry.path))) refuse('CONFIG_SCHEMA', path + '/script', 'compile');
   for (const item of list(parameters.toolchainPaths, path + '/toolchainPaths', 32)) {
     const toolchain = text(item, path + '/toolchainPaths');
@@ -159,8 +187,16 @@ export function compilePlan(loaded: LoadedConfiguration, admission?: SlotAdmissi
       }
     }
     const verifierSlots: VerifierSlot[] = [], networkCredentials: { readonly ref: string; readonly consumer: 'gate' | 'publisher' }[] = [];
-    // Script directories are read once for every `command.v1` handler the registry holds; a root-level script covers the whole tree.
-    let scriptEntries: Map<string, LocalCheckScriptEntry> | null = null;
+    // Script directories are read once for the `command.v1` handlers actually referenced by acceptance checks; a root-level script covers the whole tree.
+    let scriptEntries: Map<string, AdmittedScriptEntry> | null = null;
+    const referencedCommandPrefixes = [...new Set(
+      task.spec.acceptance.checks.flatMap(item => {
+        const matches = registry.handlers.filter(h => h.kind === 'check' && h.parameters.checkId === item.id);
+        return matches.length === 1 && matches[0]!.implementation === 'command.v1'
+          ? [scriptPrefix(String(matches[0]!.parameters.script))]
+          : [];
+      }),
+    )];
     const networkCredential = (ref: string, consumer: 'gate' | 'publisher', path: string): void => {
       const binding = registry.credentialBindings.find(item => item.id === ref);
       if (!binding || binding.consumer !== consumer) refuse('CONFIG_REFERENCE', path, 'compile');
@@ -201,9 +237,9 @@ export function compilePlan(loaded: LoadedConfiguration, admission?: SlotAdmissi
         // `check` has no repository: the scope rule and the evidence level are static; files resolve at admission only.
         const handlerPath = '/registry/spec/handlers/' + registry.handlers.indexOf(handler);
         if (!check.allowedEvidenceLevels.includes('host_execution')) refuse('CONFIG_SCHEMA', '/spec/task/spec/acceptance', 'compile');
-        if (!task.spec.scope.protected.some(pattern => matchesScopePattern(pattern, text(handler.parameters.script, handlerPath + '/parameters/script')))) refuse('CONFIG_SCHEMA', handlerPath + '/parameters/script', 'compile');
+        if (!isScriptDirectoryProtected(task.spec.scope.protected, text(handler.parameters.script, handlerPath + '/parameters/script'))) refuse('CONFIG_SCHEMA', handlerPath + '/parameters/script', 'compile');
         if (admission?.kind === 'baseline') {
-          if (!scriptEntries) scriptEntries = await entriesUnder(admission.source, admission.owner, registry.handlers.filter(item => item.implementation === 'command.v1').map(item => scriptPrefix(String(item.parameters.script))));
+          if (!scriptEntries) scriptEntries = await entriesUnder(admission.source, admission.owner, referencedCommandPrefixes);
           commandScriptDigest = admitScriptDirectory(scriptEntries, baselineNames(admission.source), task.spec.scope, handler.parameters, handlerPath + '/parameters');
         } else if (admission?.kind === 'retained') commandScriptDigest = digestValue(admission.slots.find(item => item.checkId === check.id && item.handler.implementation === 'command.v1')?.scriptDirectoryDigest, handlerPath + '/parameters/script');
       }

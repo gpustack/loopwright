@@ -1,9 +1,10 @@
 import { isAbsolute } from 'node:path';
 import { isIP } from 'node:net';
-import { digestArtifact } from '@loopwright/core';
+import { EXEC_LIMITS, LOCAL_CHECK_ENV_NAMES, LOCAL_CHECK_LIMITS, digestArtifact, isLocalCheckEnvName } from '@loopwright/core';
 import { validateSelection } from '@loopwright/agent-pi/catalog';
 import { isExternalMcpToolName } from '@loopwright/agent-pi/mcp';
 import { CONTROLLER_API_VERSION, type TrustedRegistry, type RoleProfile, type Handler, type Implementation, type GateEndpoint, type PublicationEndpoint, type ExecProfileCommand } from './types.js';
+import { EXEC_RESERVED_ENV_NAMES } from './exec-role.js';
 import { digestValue, id, integer, isRecord, list, record, same, text, type Scalar } from './schema.js';
 import { template } from './interpolation.js';
 import { refuse, type ControllerDiagnostic } from './errors.js';
@@ -70,12 +71,15 @@ export function validateHandler(raw: unknown, path: string): Handler {
     const parameters = record(value.parameters, ['checkId', 'script', 'args', 'env', 'toolchainPaths', 'timeoutMs'], path + '/parameters');
     id(parameters.checkId, path + '/parameters/checkId');
     if (!digestArtifact(text(parameters.script, path + '/parameters/script', 1024), new Uint8Array()).ok) refuse('CONFIG_SCHEMA', path + '/parameters/script');
-    list(parameters.args, path + '/parameters/args', 64).forEach((item, index) => text(item, `${path}/parameters/args/${index}`));
+    list(parameters.args, path + '/parameters/args', 64).forEach((item, index) => {
+      const arg = text(item, `${path}/parameters/args/${index}`);
+      if (arg.includes('\0')) refuse('CONFIG_SCHEMA', `${path}/parameters/args/${index}`);
+    });
     if (!isRecord(parameters.env)) refuse('CONFIG_SCHEMA', path + '/parameters/env');
     const envEntries = Object.entries(parameters.env);
     if (envEntries.length > 32) refuse('CONFIG_SCHEMA', path + '/parameters/env');
     for (const [name, raw] of envEntries) {
-      if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(name) || name.startsWith('LOOPWRIGHT_') || typeof raw !== 'string' || raw.length > 16384) {
+      if (!isLocalCheckEnvName(name) || LOCAL_CHECK_ENV_NAMES.includes(name) || typeof raw !== 'string' || raw.length > 16384 || raw.includes('\0')) {
         refuse('CONFIG_SCHEMA', `${path}/parameters/env/${name}`);
       }
     }
@@ -83,7 +87,7 @@ export function validateHandler(raw: unknown, path: string): Handler {
     toolchainPaths.forEach((item, index) => {
       if (!digestArtifact(text(item, `${path}/parameters/toolchainPaths/${index}`, 1024), new Uint8Array()).ok) refuse('CONFIG_SCHEMA', `${path}/parameters/toolchainPaths/${index}`);
     });
-    integer(parameters.timeoutMs, 1000, 3600000, path + '/parameters/timeoutMs');
+    integer(parameters.timeoutMs, LOCAL_CHECK_LIMITS.timeoutMsMin, LOCAL_CHECK_LIMITS.timeoutMsMax, path + '/parameters/timeoutMs');
   } else if (implementation === 'json-keys-guard.v1') {
     const parameters = record(value.parameters, ['checkId', 'path', 'allowedPointers'], path + '/parameters');
     id(parameters.checkId, path + '/parameters/checkId');
@@ -224,12 +228,22 @@ function execCommand(raw: unknown, path: string): ExecProfileCommand {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) refuse('CONFIG_SCHEMA', path);
   const hasArgs = Object.hasOwn(raw, 'args'), hasEnv = Object.hasOwn(raw, 'env'), hasCredentialRefs = Object.hasOwn(raw, 'credentialRefs'), hasCaptureBytes = Object.hasOwn(raw, 'captureBytes');
   const value = record(raw, ['command', 'timeoutMs', ...(hasArgs ? ['args' as const] : []), ...(hasEnv ? ['env' as const] : []), ...(hasCredentialRefs ? ['credentialRefs' as const] : []), ...(hasCaptureBytes ? ['captureBytes' as const] : [])], path);
-  const command = list(value.command, path + '/command', 64);
-  if (command.length < 1) refuse('CONFIG_SCHEMA', path + '/command');
-  const entries = command.map((item, index) => text(item, `${path}/command/${index}`, 4096));
+  const command = list(value.command, path + '/command', EXEC_LIMITS.commandEntriesMax);
+  if (command.length < EXEC_LIMITS.commandEntriesMin) refuse('CONFIG_SCHEMA', path + '/command');
+  const entries = command.map((item, index) => {
+    const entry = text(item, `${path}/command/${index}`, 4096);
+    if (entry.includes('\0')) refuse('CONFIG_SCHEMA', `${path}/command/${index}`);
+    return entry;
+  });
   const program = entries[0]!;
   if (!isAbsolute(program) || /[\0\r\n]/.test(program) || program.endsWith('/')) refuse('CONFIG_SCHEMA', `${path}/command/0`);
-  const args = hasArgs ? list(value.args, path + '/args', 64).map((item, index) => text(item, `${path}/args/${index}`, 4096)) : undefined;
+  const args = hasArgs
+    ? list(value.args, path + '/args', 64).map((item, index) => {
+        const arg = text(item, `${path}/args/${index}`, 4096);
+        if (arg.includes('\0')) refuse('CONFIG_SCHEMA', `${path}/args/${index}`);
+        return arg;
+      })
+    : undefined;
   let env: Readonly<Record<string, string>> | undefined;
   if (hasEnv) {
     if (!isRecord(value.env)) refuse('CONFIG_SCHEMA', path + '/env');
@@ -237,15 +251,19 @@ function execCommand(raw: unknown, path: string): ExecProfileCommand {
     if (rawEnv.length > 32) refuse('CONFIG_SCHEMA', path + '/env');
     const checkedEnv: Record<string, string> = Object.create(null) as Record<string, string>;
     for (const [name, rawValue] of rawEnv) {
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name.length > 64) refuse('CONFIG_SCHEMA', `${path}/env/${name}`);
-      checkedEnv[name] = text(rawValue, `${path}/env/${name}`);
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name.length > 64 || EXEC_RESERVED_ENV_NAMES.includes(name) || name.startsWith('LOOPWRIGHT_')) {
+        refuse('CONFIG_SCHEMA', `${path}/env/${name}`);
+      }
+      const checkedVal = text(rawValue, `${path}/env/${name}`);
+      if (checkedVal.includes('\0')) refuse('CONFIG_SCHEMA', `${path}/env/${name}`);
+      checkedEnv[name] = checkedVal;
     }
     env = checkedEnv;
   }
   const credentialRefs = hasCredentialRefs ? list(value.credentialRefs, path + '/credentialRefs', 16).map((item, index) => id(item, `${path}/credentialRefs/${index}`)) : undefined;
   if (credentialRefs !== undefined && new Set(credentialRefs).size !== credentialRefs.length) refuse('CONFIG_SCHEMA', path + '/credentialRefs');
-  const timeoutMs = integer(value.timeoutMs, 1, Number.MAX_SAFE_INTEGER, path + '/timeoutMs');
-  const captureBytes = hasCaptureBytes ? integer(value.captureBytes, 1024, 1048576, path + '/captureBytes') : undefined;
+  const timeoutMs = integer(value.timeoutMs, 1, LOCAL_CHECK_LIMITS.timeoutMsMax, path + '/timeoutMs');
+  const captureBytes = hasCaptureBytes ? integer(value.captureBytes, EXEC_LIMITS.captureBytesMin, EXEC_LIMITS.captureBytesMax, path + '/captureBytes') : undefined;
   return {
     command: entries,
     ...(args !== undefined ? { args } : {}),
@@ -256,15 +274,14 @@ function execCommand(raw: unknown, path: string): ExecProfileCommand {
   };
 }
 function role(raw: unknown, path: string): RoleProfile {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) refuse('CONFIG_SCHEMA', path);
-  const hasAdapter = Object.hasOwn(raw, 'adapter'), hasContext = Object.hasOwn(raw, 'context'), hasLimits = Object.hasOwn(raw, 'limits'), hasExec = Object.hasOwn(raw, 'exec');
-  const keys = ['id', ...(hasAdapter ? ['adapter' as const] : []), 'selection', 'tools', ...(hasContext ? ['context' as const] : []), 'runtimeRef', 'providerCredentialRef', 'mcp', ...(hasLimits ? ['limits' as const] : []), ...(hasExec ? ['exec' as const] : [])];
-  const value = record(raw, keys, path);
-  const adapterRaw = hasAdapter ? value.adapter : 'pi';
+  if (!isRecord(raw)) refuse('CONFIG_SCHEMA', path);
+  const hasAdapter = Object.hasOwn(raw, 'adapter'), hasContext = Object.hasOwn(raw, 'context'), hasLimits = Object.hasOwn(raw, 'limits');
+  const adapterRaw = hasAdapter ? raw.adapter : 'pi';
   if (adapterRaw !== 'pi' && adapterRaw !== 'delegated' && adapterRaw !== 'exec') refuse('CONFIG_SCHEMA', path + '/adapter');
+  const keys = ['id', ...(hasAdapter ? ['adapter' as const] : []), 'selection', 'tools', ...(hasContext ? ['context' as const] : []), 'runtimeRef', 'providerCredentialRef', 'mcp', ...(hasLimits ? ['limits' as const] : []), ...(adapterRaw === 'exec' ? ['exec' as const] : [])];
+  const value = record(raw, keys, path);
   const checkedLimits = hasLimits ? roleLimits(value.limits, path + '/limits') : undefined;
   if (adapterRaw === 'exec') {
-    if (!hasExec) refuse('CONFIG_SCHEMA', path + '/exec');
     id(value.id, path + '/id');
     if (value.runtimeRef !== null) refuse('CONFIG_SCHEMA', path + '/runtimeRef');
     if (value.providerCredentialRef !== null) refuse('CONFIG_SCHEMA', path + '/providerCredentialRef');
@@ -327,7 +344,7 @@ function role(raw: unknown, path: string): RoleProfile {
   const tools = list(value.tools, path + '/tools', 128).map(item => text(item, path + '/tools', 128));
   if (new Set(tools).size !== tools.length || tools.some(name => !['read', 'bash', 'write', 'edit', 'delete', 'codemode', 'mcp__workspace__read_file'].includes(name) && !isExternalMcpToolName(name))) refuse('CAPABILITY_UNSUPPORTED', path + '/tools');
   const checkedContext = context(value.context, path + '/context'); mcp(value.mcp, tools, path + '/mcp');
-  return { ...(raw as RoleProfile), adapter: 'pi', context: checkedContext, ...(checkedLimits !== undefined ? { limits: checkedLimits } : {}) };
+  return { ...(raw as unknown as RoleProfile), adapter: 'pi', context: checkedContext, ...(checkedLimits !== undefined ? { limits: checkedLimits } : {}) };
 }
 /** Outbound endpoints accept exact https URLs or explicit-port loopback http; credentials, query strings and fragments never pass. */
 function endpointUrl(raw: unknown, path: string): string {
@@ -393,9 +410,16 @@ export function validateRegistry(raw: unknown): TrustedRegistry {
   unique(bindings as unknown as readonly { id: string }[], '/registry/spec/credentialBindings');
   roles.forEach((profile, index) => {
     if (profile.adapter !== 'exec' || profile.exec?.credentialRefs === undefined) return;
+    const claimed = new Set<string>(Object.keys(profile.exec.env ?? {}));
     for (const ref of profile.exec.credentialRefs) {
       const binding = bindings.find(item => item.id === ref);
       if (!binding || binding.consumer !== 'exec') refuse('CONFIG_REFERENCE', `/registry/spec/roleProfiles/${index}/exec/credentialRefs`);
+      for (const name of list(binding.environmentNames).map(item => text(item))) {
+        if (name.length > 64 || EXEC_RESERVED_ENV_NAMES.includes(name) || name.startsWith('LOOPWRIGHT_') || claimed.has(name)) {
+          refuse('CONFIG_SCHEMA', `/registry/spec/roleProfiles/${index}/exec/credentialRefs`);
+        }
+        claimed.add(name);
+      }
     }
   });
   const environment = list(value.environmentBindings).map(item => {

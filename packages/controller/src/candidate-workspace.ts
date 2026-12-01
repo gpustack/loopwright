@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto';
 import { digestArtifact, digestArtifactFromMetadata, identifyManifest, isWritablePath, type ArtifactManifest, type ArtifactRef, type Digest, type TaskContract } from '@loopwright/core';
 import { type DelegatedCaptureOverlayEntryV2 } from './capture.js';
 import { approvedState } from './config.js';
-import { roleResourcesFor, Cycle } from './controller.js';
+import { roleResourcesFor, type Cycle } from './controller.js';
 import { refuse, type ControllerDiagnostic } from './errors.js';
 import { copyVerifiedFileReadOnly, STREAM_CHUNK_BYTES } from './files.js';
 import { materializeContextFilesDir } from './handoff.js';
@@ -99,7 +99,7 @@ export async function materializeAttemptWorkspace(
             await file.close();
           }
         } else {
-          const canonicalBlobPath = await resolveCanonicalCasBlobPath(artifacts.directory, item.digest.hex, item.blobPath, 'execution');
+          const canonicalBlobPath = await resolveCanonicalCasBlobPath(artifacts.directory, item.digest.hex, item.blobPath, phase);
           await copyVerifiedFileReadOnly(canonicalBlobPath, targetPath, {
             expectedBytes: item.byteLength,
             expectedSha256: item.digest.hex,
@@ -108,7 +108,7 @@ export async function materializeAttemptWorkspace(
             requireReadOnlySource: true,
             verifyCanonicalSource: true,
             path: item.name,
-            phase: 'execution',
+            phase,
           });
         }
       }
@@ -140,7 +140,7 @@ export async function materializeAttemptWorkspace(
             await file.close();
           }
         } else {
-          const canonicalBlobPath = await resolveCanonicalCasBlobPath(artifacts.directory, item.digest.hex, item.blobPath, 'execution');
+          const canonicalBlobPath = await resolveCanonicalCasBlobPath(artifacts.directory, item.digest.hex, item.blobPath, phase);
           await copyVerifiedFileReadOnly(canonicalBlobPath, targetPath, {
             expectedBytes: item.byteLength,
             expectedSha256: item.digest.hex,
@@ -149,13 +149,13 @@ export async function materializeAttemptWorkspace(
             requireReadOnlySource: true,
             verifyCanonicalSource: true,
             path: item.name,
-            phase: 'execution',
+            phase,
           });
         }
       }
     }
 
-    const effectiveResources = activeResources ?? (role === null ? refuse('CONFIG_SCHEMA', '/spec/profiles/roles', phase) : roleResourcesFor(loaded, plan, role.roleId));
+    const effectiveResources = activeResources ?? roleResourcesFor(loaded, plan, role!.roleId);
     const stagedContextFiles = await materializeContextFilesDir(
       stagingContextDir,
       effectiveResources,

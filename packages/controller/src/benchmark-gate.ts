@@ -314,6 +314,7 @@ function checkedPrintableAscii(raw: unknown, max: number): string {
 export function checkedHardwareProvenance(raw: unknown): HardwareProvenance {
   if (!isRecord(raw)) refuse('ARTIFACT_INVALID', '', 'verification');
   const hasTopology = Object.hasOwn(raw, 'topology') && raw.topology !== undefined;
+  const hasIsolation = Object.hasOwn(raw, 'isolation') && raw.isolation !== undefined;
   const fields = record(raw, [
     'targetCellId',
     'probeKind',
@@ -327,6 +328,7 @@ export function checkedHardwareProvenance(raw: unknown): HardwareProvenance {
     'workloadDigest',
     'clockLockMode',
     ...(hasTopology ? ['topology' as const] : []),
+    ...(hasIsolation ? ['isolation' as const] : []),
   ]);
   const targetCellId = id(fields.targetCellId);
   const probeKind = text(fields.probeKind, '', 32);
@@ -345,6 +347,13 @@ export function checkedHardwareProvenance(raw: unknown): HardwareProvenance {
   if (clockLockMode !== 'locked' && clockLockMode !== 'unlocked' && clockLockMode !== 'unknown') {
     refuse('ARTIFACT_INVALID', '', 'verification');
   }
+  let isolation: 'docker' | 'host_attested' | undefined;
+  if (hasIsolation) {
+    if (fields.isolation !== 'docker' && fields.isolation !== 'host_attested') {
+      refuse('ARTIFACT_INVALID', '', 'verification');
+    }
+    isolation = fields.isolation;
+  }
   const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   out.targetCellId = targetCellId;
   out.probeKind = probeKind;
@@ -358,6 +367,7 @@ export function checkedHardwareProvenance(raw: unknown): HardwareProvenance {
   if (topology !== undefined) out.topology = topology;
   out.workloadDigest = workloadDigest;
   out.clockLockMode = clockLockMode;
+  if (isolation !== undefined) out.isolation = isolation;
   return freeze(out as unknown as HardwareProvenance);
 }
 
@@ -1524,6 +1534,16 @@ export function isPreemptedBenchmarkVerdict(verdict: BenchmarkVerdict): boolean 
   );
 }
 
+function matchesAllowedHardwareProvenance(
+  targetHardware: HardwareTargetSpec,
+  targetCellId: string,
+  allowSyntheticHardwareProbe: boolean,
+  provenance: HardwareProvenance | undefined,
+): boolean {
+  if (provenance?.isolation === 'host_attested') return false;
+  return matchesHardwareTarget(targetHardware, targetCellId, allowSyntheticHardwareProbe, provenance);
+}
+
 export function shouldPullBenchmarkOutputs(input: {
   readonly verdict: BenchmarkVerdict | null;
   readonly wallClockValid: boolean;
@@ -1544,7 +1564,7 @@ export function shouldPullBenchmarkOutputs(input: {
   if (verdict.status === 'denied') {
     return (
       verdict.hardwareProvenance === undefined
-      || matchesHardwareTarget(
+      || matchesAllowedHardwareProvenance(
         input.targetHardware,
         input.targetCellId,
         input.allowSyntheticHardwareProbe,
@@ -1555,7 +1575,7 @@ export function shouldPullBenchmarkOutputs(input: {
   if (verdict.status === 'approved') {
     return (
       input.wallClockValid
-      && matchesHardwareTarget(
+      && matchesAllowedHardwareProvenance(
         input.targetHardware,
         input.targetCellId,
         input.allowSyntheticHardwareProbe,
@@ -1643,7 +1663,7 @@ export function computeBenchmarkDisposition(input: {
   if (verdict.status === 'denied') {
     if (
       verdict.hardwareProvenance !== undefined
-      && !matchesHardwareTarget(
+      && !matchesAllowedHardwareProvenance(
         input.targetHardware,
         input.targetCellId,
         input.allowSyntheticHardwareProbe,
@@ -1680,7 +1700,7 @@ export function computeBenchmarkDisposition(input: {
     return freeze({ status: 'blocked', reason: 'EVIDENCE_UNAVAILABLE', method: 'benchmark-gate.v1', ...preemptionField });
   }
   if (
-    !matchesHardwareTarget(
+    !matchesAllowedHardwareProvenance(
       input.targetHardware,
       input.targetCellId,
       input.allowSyntheticHardwareProbe,

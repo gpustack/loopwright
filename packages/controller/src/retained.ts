@@ -101,7 +101,7 @@ export function resolveStoreLeaseMs(configuration: LoadedConfiguration, plan: Co
     const durationMs = slot.handler.implementation === 'benchmark-gate.v1' ? Math.max(ep.timeoutMs, ep.maxPollMs) : ep.timeoutMs;
     if (durationMs > maxEndpointDurationMs) maxEndpointDurationMs = durationMs;
   }
-  return maxEndpointDurationMs > 58000 ? Math.min(3700000, maxEndpointDurationMs + 30000) : 60000;
+  return maxEndpointDurationMs > 30000 ? Math.min(3700000, maxEndpointDurationMs + 30000) : 60000;
 }
 
 function retainedRoleModelOverrides(raw: unknown): readonly RoleModelOverride[] | undefined {

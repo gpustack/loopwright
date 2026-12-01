@@ -394,6 +394,7 @@ export function evaluateControllerAcceptance(plan: CompiledPlan, lock: TaskLock,
       || original.evidence.spec.checkId !== slot.checkId
       || original.evidence.spec.producerId !== expectedProducer
       || (impl === 'benchmark-gate.v1' && original.evidence.spec.level !== 'hardware_execution')
+      || (impl === 'command.v1') !== (original.evidence.spec.level === 'host_execution')
       || !same(original.planDigest, plan.planDigest)
       || !same(original.header.handlerDigest, slot.handler.digest)
       || original.header.handler !== slot.handler.implementation

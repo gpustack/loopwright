@@ -1,11 +1,11 @@
-import { spawn } from 'node:child_process';
-import { constants } from 'node:fs';
-import { lstat, open } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
-import { EXEC_LIMITS, LIMITS, SecretScrubber } from '@loopwright/core';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { lstat } from 'node:fs/promises';
+import { isAbsolute, resolve } from 'node:path';
+import { EXEC_LIMITS, LIMITS, LOCAL_CHECK_LIMITS, SecretScrubber } from '@loopwright/core';
 import { ControllerFailure, refuse, type ControllerDiagnostic } from './errors.js';
-import { inside } from './files.js';
+import { inside, readBoundedFile } from './files.js';
 import { parseDocumentBytes } from './parser.js';
+import { confirmProcessGroupGone, drainStream, killProcessGroup } from './process-group.js';
 import { id, integer, list, record } from './schema.js';
 import type { CredentialBinding, ExecProfileCommand } from './types.js';
 
@@ -50,7 +50,7 @@ export interface ExecRoleContext {
   readonly onSpawned?: ((pgid: number) => Promise<void>) | undefined;
 }
 
-/** One request from the usage file; T7 wraps it as `RequestUsage` with `provenance: 'reported'`. */
+/** One request from the usage file, wrapped by the controller as `RequestUsage` with `provenance: 'reported'`. */
 export interface ExecUsageRequest {
   readonly requestId: string;
   readonly inputTokens: number;
@@ -74,24 +74,21 @@ export interface ExecRoleOutcome {
   readonly stderrTruncated: boolean;
   /** Empty when the child was killed: a half-written usage file is not read. */
   readonly usage: readonly ExecUsageRequest[];
+  /** `true` iff the child exited without timing out and wrote a valid usage file (even `{ "requests": [] }`). */
+  readonly usageReported: boolean;
 }
 
 const ALLOWLIST = Object.freeze({ PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', TERM: 'dumb' } as const);
+export const EXEC_RESERVED_ENV_NAMES: readonly string[] = Object.freeze(['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'TERM']);
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ENV_ENTRIES_MAX = 32;
 /** Above the largest legitimate file (1024 requests × ≈150 bytes) and far below `DOCUMENT_BYTES`. */
 const USAGE_FILE_MAX_BYTES = 262_144;
 /** `reason()` in submission.ts bounds the synthesized submission's reason. */
 const REASON_MAX_CHARS = 4_096;
-const GROUP_EXIT_WAIT_MS = 2_000;
-const GROUP_POLL_MS = 15;
 
 function refusing<T>(code: ControllerDiagnostic['code'], path: string, work: () => T): T {
   try { return work(); } catch (error) { if (error instanceof ControllerFailure) refuse(code, path, 'execution'); throw error; }
-}
-function bounded(value: unknown, min: number, max: number, path: string): number {
-  if (!Number.isSafeInteger(value) || Object.is(value, -0) || (value as number) < min || (value as number) > max) refuse('CONFIG_SCHEMA', path, 'execution');
-  return value as number;
 }
 function absolutePath(value: string, path: string): string {
   if (!isAbsolute(value) || /[\0\r\n]/.test(value)) refuse('CONFIG_SCHEMA', path, 'execution');
@@ -148,22 +145,6 @@ function capture(maxBytes: number): { push: (chunk: Buffer) => void; text: () =>
   };
 }
 
-function groupAlive(pgid: number): boolean {
-  try { process.kill(-pgid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
-}
-function killGroup(pgid: number): void {
-  try { process.kill(-pgid, 'SIGKILL'); } catch { /* already gone */ }
-}
-/** `ESRCH` on the group is the only proof of exit; the poll is bounded so a survivor fails closed. */
-async function confirmGroupGone(pgid: number): Promise<void> {
-  const deadline = performance.now() + GROUP_EXIT_WAIT_MS;
-  while (groupAlive(pgid)) {
-    if (performance.now() >= deadline) refuse('CLEANUP_FAILED', '', 'execution');
-    killGroup(pgid);
-    await new Promise<void>(resolve => { setTimeout(resolve, GROUP_POLL_MS); });
-  }
-}
-
 /** The submission `reason()` printable rule: C0, DEL, and C1 controls become spaces. */
 function printable(value: string): string {
   let result = '';
@@ -178,7 +159,7 @@ function blockedReason(stderr: string): string {
 }
 
 function parseUsage(bytes: Buffer): readonly ExecUsageRequest[] {
-  const value = record(parseDocumentBytes(bytes, 'json'), ['requests'], '/usageOut');
+  const value = record(parseDocumentBytes(bytes, 'json', LIMITS.requests), ['requests'], '/usageOut');
   const requests = list(value['requests'], '/usageOut/requests', LIMITS.requests).map((item, index) => {
     const path = `/usageOut/requests/${index}`;
     const entry = record(item, ['requestId', 'inputTokens', 'outputTokens', 'costMicrousd'], path);
@@ -195,83 +176,101 @@ function parseUsage(bytes: Buffer): readonly ExecUsageRequest[] {
 }
 
 /** Reads `$LOOPWRIGHT_USAGE_OUT` after the child exited on its own; a missing file is no records, anything malformed is refused. */
-async function readUsage(path: string, secrets: SecretResolver): Promise<readonly ExecUsageRequest[]> {
-  let stats: Awaited<ReturnType<typeof lstat>>;
-  try { stats = await lstat(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
-  if (!stats.isFile() || stats.nlink !== 1) refuse('ARTIFACT_INVALID', '/usageOut', 'execution');
-  if (stats.size > USAGE_FILE_MAX_BYTES) refuse('OUTPUT_LIMIT', '/usageOut', 'execution');
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+async function readUsage(path: string, secrets: SecretResolver): Promise<{ readonly usage: readonly ExecUsageRequest[]; readonly usageReported: boolean }> {
   try {
-    const bytes = Buffer.alloc(Math.min(stats.size, USAGE_FILE_MAX_BYTES) + 1); let size = 0;
-    while (size < bytes.length) { const { bytesRead } = await file.read(bytes, size, bytes.length - size, size); if (!bytesRead) break; size += bytesRead; }
-    const content = bytes.subarray(0, size);
-    if (size > USAGE_FILE_MAX_BYTES) refuse('OUTPUT_LIMIT', '/usageOut', 'execution');
-    // A record that reaches the ledger verbatim is refused on a secret, not scrubbed.
-    secrets.assertClean(content);
-    return refusing('SUBMISSION_INVALID', '/usageOut', () => parseUsage(content));
-  } finally { await file.close(); }
+    await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { usage: [], usageReported: false };
+    refuse('ARTIFACT_INVALID', '/usageOut', 'execution');
+  }
+  let content: Buffer;
+  try {
+    content = await readBoundedFile(path, USAGE_FILE_MAX_BYTES, false);
+  } catch (error) {
+    if (!(error instanceof ControllerFailure)) throw error;
+    refuse(error.diagnostic.code === 'CONFIG_LIMIT' ? 'OUTPUT_LIMIT' : 'ARTIFACT_INVALID', '/usageOut', 'execution');
+  }
+  // A record that reaches the ledger verbatim is refused on a secret, not scrubbed.
+  secrets.assertClean(content);
+  const usage = refusing('SUBMISSION_INVALID', '/usageOut', () => parseUsage(content));
+  return { usage, usageReported: true };
 }
 
 export async function runExecRole(spec: ExecRoleSpec, context: ExecRoleContext): Promise<ExecRoleOutcome> {
   if (context.signal.aborted) refuse('CANCELLED', '', 'execution');
   const promptFile = absolutePath(context.promptFile, '/promptFile'), candidateDir = absolutePath(context.candidateDir, '/candidateDir');
   const scratchDir = absolutePath(context.scratchDir, '/scratchDir'), usageOut = absolutePath(context.usageOut, '/usageOut');
-  if (!inside(usageOut, scratchDir)) refuse('CONFIG_SCHEMA', '/usageOut', 'execution');
+  if (resolve(scratchDir) !== scratchDir) refuse('CONFIG_SCHEMA', '/scratchDir', 'execution');
+  if (resolve(usageOut) !== usageOut || usageOut === scratchDir || !inside(usageOut, scratchDir)) refuse('CONFIG_SCHEMA', '/usageOut', 'execution');
   for (const file of context.contextFiles) absolutePath(file, '/contextFiles');
   const [program, ...prefix] = spec.exec.command;
   if (program === undefined || !isAbsolute(program) || /[\0\r\n]/.test(program) || program.endsWith('/')) refuse('CONFIG_SCHEMA', '/exec/command/0', 'execution');
   const argv = [...prefix, ...(spec.exec.args ?? []), promptFile, candidateDir];
   for (const entry of argv) if (/\0/.test(entry)) refuse('CONFIG_SCHEMA', '/exec/command', 'execution');
-  const timeoutMs = bounded(spec.exec.timeoutMs, 1, Number.MAX_SAFE_INTEGER, '/exec/timeoutMs');
-  const captureBytes = spec.exec.captureBytes === undefined ? EXEC_LIMITS.captureBytesDefault : bounded(spec.exec.captureBytes, EXEC_LIMITS.captureBytesMin, EXEC_LIMITS.captureBytesMax, '/exec/captureBytes');
+  const timeoutMs = refusing('CONFIG_SCHEMA', '/exec/timeoutMs', () => integer(spec.exec.timeoutMs, 1, LOCAL_CHECK_LIMITS.timeoutMsMax, '/exec/timeoutMs'));
+  const captureBytes = spec.exec.captureBytes === undefined
+    ? EXEC_LIMITS.captureBytesDefault
+    : refusing('CONFIG_SCHEMA', '/exec/captureBytes', () => integer(spec.exec.captureBytes, EXEC_LIMITS.captureBytesMin, EXEC_LIMITS.captureBytesMax, '/exec/captureBytes'));
   const scrubber = new SecretScrubber();
   const env = environment(spec, context, scrubber);
   if (context.signal.aborted) refuse('CANCELLED', '', 'execution');
 
-  // `detached: true` puts the child at the head of its own process group; stdin is `/dev/null`, so the child reads EOF.
-  const child = spawn(program, argv, { cwd: candidateDir, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+  let child: ChildProcess | null = null;
+  let pgid = 0, timedOut = false, killed = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let exited: Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }> | null = null;
   const stdout = capture(captureBytes), stderr = capture(captureBytes);
-  child.stdout!.on('data', (part: Buffer) => stdout.push(part)); child.stderr!.on('data', (part: Buffer) => stderr.push(part));
-  child.stdout!.on('error', () => undefined); child.stderr!.on('error', () => undefined);
-  const pgid = child.pid ?? 0;
-  let timedOut = false, killed = false, grace: ReturnType<typeof setTimeout> | undefined;
-  // Idempotent: the group is signalled once, then the pipes are dropped if a `setsid` escapee still holds them past the grace.
   const stop = (): void => {
     if (killed) return;
     killed = true;
-    if (pgid <= 0) return;
-    killGroup(pgid);
-    grace = setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy(); }, GROUP_EXIT_WAIT_MS);
+    if (pgid > 0) killProcessGroup(pgid);
   };
-  const exited = new Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>((resolve, reject) => {
-    child.once('close', (code, signal) => resolve({ code, signal }));
-    child.once('error', reject);
-  });
-  const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
   context.signal.addEventListener('abort', stop, { once: true });
-  if (context.signal.aborted) stop();
   try {
-    if (pgid > 0 && context.onSpawned) await context.onSpawned(pgid);
+    // `detached: true` puts the child at the head of its own process group; stdin is `/dev/null`, so the child reads EOF.
+    child = spawn(program, argv, { cwd: candidateDir, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    child.stdout?.on('error', () => undefined); child.stderr?.on('error', () => undefined);
+    child.stdout?.on('data', (part: Buffer) => stdout.push(part)); child.stderr?.on('data', (part: Buffer) => stderr.push(part));
+    pgid = child.pid ?? 0;
+    exited = new Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>((resolveExit, rejectExit) => {
+      child!.once('exit', (code, signal) => resolveExit({ code, signal }));
+      child!.once('error', rejectExit);
+    });
+    if (pgid <= 0) {
+      await exited;
+      refuse('CONFIG_REFERENCE', '/exec/command/0', 'execution');
+    }
+    timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
+    timer.unref();
+    if (context.signal.aborted) stop();
+    if (context.onSpawned) await context.onSpawned(pgid);
     const exit = await exited;
-    if (killed && pgid > 0) await confirmGroupGone(pgid);
+    clearTimeout(timer);
+    await confirmProcessGroupGone(pgid, 'execution');
+    await Promise.all([drainStream(child.stdout), drainStream(child.stderr)]);
     if (context.signal.aborted) refuse('CANCELLED', '', 'execution');
     const clean = (captured: string): string => { const scrubbed = scrubber.scrub(captured); context.secrets.assertClean(scrubbed); return scrubbed; };
     // shortcut: truncation may cut a secret longer than `captureBytes`; scrubber and assertion see only the captured bytes, as `artifacts.put` would.
     const out = clean(stdout.text()), err = clean(stderr.text());
-    const usage = timedOut ? [] : await readUsage(usageOut, context.secrets);
-    const status = exit.code === 0 ? 'completed' : exit.code === 3 ? 'blocked' : 'failed';
+    const { usage, usageReported } = timedOut ? { usage: [] as readonly ExecUsageRequest[], usageReported: false } : await readUsage(usageOut, context.secrets);
+    const status = timedOut ? 'failed' : exit.code === 0 ? 'completed' : exit.code === 3 ? 'blocked' : 'failed';
     const reason = timedOut ? 'exec_timeout'
       : status === 'completed' ? null
       : status === 'blocked' ? blockedReason(err)
       : exit.code === null ? `exec_signal_${exit.signal}` : `exec_exit_${exit.code}`;
-    return { status, reason, exitCode: exit.code, exitSignal: exit.signal, timedOut, pgid, stdout: out, stderr: err, stdoutTruncated: stdout.truncated, stderrTruncated: stderr.truncated, usage };
+    return { status, reason, exitCode: exit.code, exitSignal: exit.signal, timedOut, pgid, stdout: out, stderr: err, stdoutTruncated: stdout.truncated, stderrTruncated: stderr.truncated, usage, usageReported };
   } catch (error) {
-    stop(); await exited.catch(() => undefined);
-    if (pgid > 0) await confirmGroupGone(pgid);
+    stop();
+    if (exited) await exited.catch(() => undefined);
+    if (pgid > 0 && !(error instanceof ControllerFailure && error.diagnostic.code === 'CLEANUP_FAILED')) {
+      await confirmProcessGroupGone(pgid, 'execution');
+    }
     if (error instanceof ControllerFailure || pgid > 0) throw error;
-    refuse('CONFIG_REFERENCE', '/exec/command/0', 'execution');
+    return refuse('CONFIG_REFERENCE', '/exec/command/0', 'execution');
   } finally {
-    clearTimeout(timer); clearTimeout(grace);
+    clearTimeout(timer);
     context.signal.removeEventListener('abort', stop);
+    child?.stdout?.destroy();
+    child?.stderr?.destroy();
   }
 }

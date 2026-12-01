@@ -29,6 +29,27 @@ switch (mode) {
     setInterval(() => {}, 1000);
     break;
   }
+  case 'fork-and-exit-0': {
+    // Leader exits 0 immediately while the grandchild inherits stdout/stderr and tries to sleep 60s.
+    const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'] });
+    grandchild.once('spawn', () => {
+      process.stdout.write(JSON.stringify({ child: grandchild.pid }) + '\n', () => {
+        process.exit(0);
+      });
+    });
+    break;
+  }
+  case 'fork-bg-exit-0': {
+    // Leader exits 0 while a background process in the group has closed stdio and lingers.
+    const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    grandchild.unref();
+    grandchild.once('spawn', () => {
+      process.stdout.write(JSON.stringify({ child: grandchild.pid }) + '\n', () => {
+        process.exit(0);
+      });
+    });
+    break;
+  }
   case 'flood':
     process.stdout.write('0123456789abcdef'.repeat(256) + '\n');
     process.stderr.write('0123456789abcdef'.repeat(256) + '\n');
@@ -36,6 +57,29 @@ switch (mode) {
   case 'write-usage':
     writeFileSync(env['LOOPWRIGHT_USAGE_OUT']!, JSON.stringify({ requests: [{ requestId: 'req_1', inputTokens: 120, outputTokens: 45, costMicrousd: 1500 }] }));
     break;
+  case 'write-empty-usage':
+    writeFileSync(env['LOOPWRIGHT_USAGE_OUT']!, JSON.stringify({ requests: [] }));
+    break;
+  case 'write-150-usage':
+    writeFileSync(
+      env['LOOPWRIGHT_USAGE_OUT']!,
+      JSON.stringify({
+        requests: Array.from({ length: 150 }, (_, index) => ({
+          requestId: `req_${index}`,
+          inputTokens: 10 + index,
+          outputTokens: 5,
+          costMicrousd: 100,
+        })),
+      }),
+    );
+    break;
+  case 'write-symlink-usage': {
+    const target = `${env['TMPDIR']!}/real-usage.json`;
+    writeFileSync(target, JSON.stringify({ requests: [] }));
+    const { symlinkSync } = await import('node:fs');
+    symlinkSync(target, env['LOOPWRIGHT_USAGE_OUT']!);
+    break;
+  }
   case 'write-malformed-usage':
     writeFileSync(env['LOOPWRIGHT_USAGE_OUT']!, '{"requests":[{"requestId":"req 1","inputTokens":-1}]}');
     break;

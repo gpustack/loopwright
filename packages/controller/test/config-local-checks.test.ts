@@ -132,4 +132,11 @@ test('loadConfiguration refuses a command.v1 handler whose schema is invalid bef
   const loaded = await withLocalChecksFixture(f => set(f.registry, ['spec', 'handlers', 4, 'parameters', 'env'], { LOOPWRIGHT_RUN_ID: 'run-1' }));
   assert.equal(loaded.ok, false);
   if (!loaded.ok) assert.equal(loaded.error.code, 'CONFIG_SCHEMA');
+
+  const overMaxExec = await withLocalChecksFixture(f => {
+    set(f.config, ['spec', 'task', 'spec', 'budgets', 'wallTimeMs'], 10_000_000);
+    set(f.registry, ['spec', 'roleProfiles', 1, 'exec', 'timeoutMs'], 3_600_001);
+  });
+  assert.equal(overMaxExec.ok, false);
+  if (!overMaxExec.ok) assert.equal(overMaxExec.error.code, 'CONFIG_SCHEMA');
 });

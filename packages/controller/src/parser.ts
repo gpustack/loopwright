@@ -94,10 +94,10 @@ function yaml(source: string): Json {
   }
   visit(document.contents, 1); return document.toJS({ maxAliasCount: 0 }) as Json;
 }
-export function parseDocumentBytes(bytes: Uint8Array, format: 'json' | 'yaml'): Json {
-  if (bytes.byteLength > DOCUMENT_BYTES) refuse('CONFIG_LIMIT');
+export function parseDocumentBytes(bytes: Uint8Array, format: 'json' | 'yaml', collectionLimit = 128): Json {
+  if (bytes.byteLength > DOCUMENT_BYTES || !Number.isSafeInteger(collectionLimit) || collectionLimit < 1 || collectionLimit > 65_536) refuse('CONFIG_LIMIT');
   let source: string; try { source = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { refuse('CONFIG_SYNTAX'); }
-  return format === 'json' ? json(source) : yaml(source);
+  return format === 'json' ? json(source, collectionLimit, Math.max(8192, collectionLimit * 16)) : yaml(source);
 }
 /** Private immutable records have their own explicit collection bound; authoring config keeps the default 128. */
 export function parsePrivateJson(bytes: Uint8Array, maximum: number, collectionLimit = 256): Json {

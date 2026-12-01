@@ -2,8 +2,12 @@ const GENERIC_SECRET_PATTERNS: readonly RegExp[] = Object.freeze([
   /ghs_[A-Za-z0-9]{20,}/g,
   /ghu_[A-Za-z0-9]{20,}/g,
   /ghp_[A-Za-z0-9]{20,}/g,
+  /gh[pousr]_[A-Za-z0-9]{20,}/g,
   /github_pat_[A-Za-z0-9_]{20,}/g,
   /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g,
+  /-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g,
+  /sk-(?:ant-|proj-)[A-Za-z0-9_-]{20,}/g,
+  /(?<![0-9A-Za-z])AKIA[0-9A-Z]{16}(?![0-9A-Za-z])/g,
   /TYPESAFE_API_KEY/g,
   /OPENAI_API_KEY/g,
   /ANTHROPIC_API_KEY/g,
@@ -27,12 +31,18 @@ export class SecretScrubber {
 
   register(secret: string): void {
     if (typeof secret !== 'string' || secret.length === 0) return;
+    const jsonEscaped = JSON.stringify(secret).slice(1, -1);
     const forms = [
       secret,
-      JSON.stringify(secret).slice(1, -1),
-      encodeURIComponent(secret),
+      jsonEscaped,
+      jsonEscaped.replaceAll('/', '\\/'),
       Buffer.from(secret, 'utf8').toString('base64'),
     ];
+    try {
+      forms.push(encodeURIComponent(secret));
+    } catch {
+      // Ignore lone-surrogate URIError on untrusted standalone inputs.
+    }
     for (const form of forms) {
       if (form.length >= MIN_FORM_LENGTH) this.#forms.add(form);
     }
