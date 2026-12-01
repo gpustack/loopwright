@@ -8,6 +8,7 @@ import {
 } from '@loopwright/core';
 import type { CheckpointRecord, OperationRecord, RequestRecord } from '@loopwright/state';
 import { inside, streamRegularFile } from './files.js';
+import { EXEC_ROLE_PRODUCER_ID, collectExecUsage, type ExecUsageEntry } from './exec-role.js';
 import { parsePrivateJson } from './parser.js';
 import { phaseCheckpointId, type ProgressHead, type journal } from './progress.js';
 import { sanitizeReportText } from './report.js';
@@ -546,6 +547,88 @@ function findAttemptForOperation(attempts: readonly ControllerAttempt[], sequenc
   return null;
 }
 
+function addExecUsageEntryToBucket(bucket: MutableBucket, entry: ExecUsageEntry | undefined): void {
+  if (entry === undefined || !entry.usageReported) {
+    bucket.unknownCostCount += 1;
+    return;
+  }
+  if (entry.requests.length === 0) {
+    bucket.knownCostCount += 1;
+    return;
+  }
+  for (const req of entry.requests) {
+    bucket.inputTokens += addQuantityToTokens(req.inputTokens);
+    bucket.outputTokens += addQuantityToTokens(req.outputTokens);
+    if (req.costMicrousd.provenance === 'unknown') {
+      bucket.unknownCostCount += 1;
+    } else {
+      bucket.knownCostMicrousd += req.costMicrousd.value;
+      bucket.knownCostCount += 1;
+    }
+  }
+}
+
+function createDirectoryArtifactReader(artifactsDirectory: string): ArtifactReader {
+  return {
+    async read(rawRef: ArtifactRef, maxBytes: number): Promise<Uint8Array> {
+      const ref = checkedRef(rawRef);
+      if (ref.byteLength > maxBytes) throw new Error('cap_exceeded');
+      if (typeof ref.uri === 'string' && ref.uri.startsWith('cas://sha256/')) {
+        if (ref.uri !== `cas://sha256/${ref.digest.hex}`) throw new Error('invalid_uri');
+        const chunks: Uint8Array[] = [];
+        let collected = 0;
+        await streamVerifiedCasBlob(
+          artifactsDirectory,
+          { name: ref.name, sha256: ref.digest.hex, byteLength: ref.byteLength, uri: ref.uri },
+          chunk => {
+            collected += chunk.byteLength;
+            if (collected > maxBytes) throw new Error('cap_exceeded');
+            chunks.push(new Uint8Array(chunk));
+          },
+          'inspection',
+        );
+        return new Uint8Array(Buffer.concat(chunks));
+      }
+      if (ref.name.length === 0 || ref.name.startsWith('/') || ref.name.includes('\\') || /[\0\r\n]/.test(ref.name)) {
+        throw new Error('invalid_name');
+      }
+      const segments = ref.name.split('/');
+      if (segments.some(seg => seg.length === 0 || seg === '.' || seg === '..')) throw new Error('invalid_name');
+      const targetPath = join(artifactsDirectory, ref.name);
+      if (!inside(targetPath, artifactsDirectory) || targetPath === artifactsDirectory) throw new Error('outside_root');
+      let current = artifactsDirectory;
+      for (const seg of segments) {
+        current = join(current, seg);
+        const st = await lstat(current);
+        if (st.isSymbolicLink()) throw new Error('symlink');
+      }
+      const chunks: Uint8Array[] = [];
+      let collected = 0;
+      await streamRegularFile(
+        targetPath,
+        { maxBytes, expectedBytes: ref.byteLength, owned: true, code: 'ARTIFACT_INVALID', limitCode: 'OUTPUT_LIMIT', phase: 'inspection' },
+        chunk => {
+          collected += chunk.byteLength;
+          if (collected > maxBytes) throw new Error('cap_exceeded');
+          chunks.push(new Uint8Array(chunk));
+        },
+      );
+      const bytes = new Uint8Array(Buffer.concat(chunks));
+      const actual = digestArtifact(ref.name, bytes);
+      if (
+        !actual.ok
+        || actual.value.name !== ref.name
+        || actual.value.byteLength !== ref.byteLength
+        || actual.value.digest.algorithm !== ref.digest.algorithm
+        || actual.value.digest.hex !== ref.digest.hex
+      ) {
+        throw new Error('digest_mismatch');
+      }
+      return bytes;
+    },
+  };
+}
+
 function isToolOperation(op: OperationRecord): boolean {
   if (op.intent.effect === 'model_call' || op.intent.effect === 'external_write') return false;
   const receipt = op.reconciliation ?? op.initialReceipt;
@@ -554,9 +637,11 @@ function isToolOperation(op: OperationRecord): boolean {
     op.intent.targetIdentity.startsWith('verifier:') ||
     op.intent.targetIdentity.startsWith('gate:') ||
     op.intent.targetIdentity.startsWith('command:') ||
+    op.intent.targetIdentity.startsWith('exec:') ||
     receipt?.evidence.producerId === 'loopwright.byte-verifier.v1' ||
     receipt?.evidence.producerId === 'loopwright.gate-verifier.v1' ||
-    receipt?.evidence.producerId === 'loopwright.local-check.v1'
+    receipt?.evidence.producerId === 'loopwright.local-check.v1' ||
+    receipt?.evidence.producerId === EXEC_ROLE_PRODUCER_ID
   ) {
     return false;
   }
@@ -595,11 +680,21 @@ export async function evaluateRunHealth(input: EvaluateRunHealthInput): Promise<
   const checkpointById = new Map(records.checkpoints.map(cp => [cp.checkpointId, cp]));
   const requestById = new Map(records.requests.map(req => [req.admission.requestId, req]));
 
-  const isDelegatedStep = (stepId: string): boolean => {
+  const stepAdapter = (stepId: string): 'pi' | 'delegated' | 'exec' => {
     const node = dagById.get(stepId);
-    if (!node?.roleId) return false;
-    return roleById.get(node.roleId)?.adapter === 'delegated';
+    if (!node?.roleId) return 'pi';
+    const adapter = roleById.get(node.roleId)?.adapter;
+    if (adapter === 'delegated' || adapter === 'exec') return adapter;
+    return 'pi';
   };
+
+  const execReader: ArtifactReader | undefined =
+    input.artifacts ?? (input.artifactsDirectory !== undefined ? createDirectoryArtifactReader(input.artifactsDirectory) : undefined);
+  const execUsage = await collectExecUsage(records.operations, execReader);
+  const execEntryByAttemptId = new Map<string, ExecUsageEntry>(
+    execUsage.entries.map(entry => [entry.attemptId, entry] as const),
+  );
+  const handledExecAttemptIds = new Set<string>();
 
   // 1. Attempts classification, circuit-breaker metadata, and unchanged-digest repair counting.
   let ordinaryAttempts = 0;
@@ -609,6 +704,7 @@ export async function evaluateRunHealth(input: EvaluateRunHealthInput): Promise<
   let unchangedDigestRepairs = 0;
   let piAttempts = 0;
   let delegatedAttempts = 0;
+  let execAttempts = 0;
   let readablePiOutcomeCount = 0;
   let unreadablePiOutcomeCount = 0;
   let trippedBreaker: RunEvalCircuitBreakerState | null = null;
@@ -641,8 +737,9 @@ export async function evaluateRunHealth(input: EvaluateRunHealthInput): Promise<
     else if ((attempt.reworkEpoch ?? 0) > 0) reworkAttempts += 1;
     else ordinaryAttempts += 1;
 
-    const delegated = isDelegatedStep(attempt.nodeId);
-    if (delegated) delegatedAttempts += 1;
+    const adapter = stepAdapter(attempt.nodeId);
+    if (adapter === 'delegated') delegatedAttempts += 1;
+    else if (adapter === 'exec') execAttempts += 1;
     else piAttempts += 1;
 
     const stepNode = dagById.get(attempt.nodeId);
@@ -650,7 +747,7 @@ export async function evaluateRunHealth(input: EvaluateRunHealthInput): Promise<
     const stepBucket = ensureStepBucket(attempt.nodeId, roleId);
     const roleBucket = roleId !== null ? ensureRoleBucket(roleId) : null;
 
-    if (delegated && attempt.purpose !== 'compaction') {
+    if (adapter === 'delegated' && attempt.purpose !== 'compaction') {
       stepBucket.modelCalls += 1;
       stepBucket.unknownCostCount += 1;
       if (roleBucket !== null) {
@@ -659,6 +756,17 @@ export async function evaluateRunHealth(input: EvaluateRunHealthInput): Promise<
       }
       totalsBucket.modelCalls += 1;
       totalsBucket.unknownCostCount += 1;
+    } else if (adapter === 'exec' && attempt.purpose !== 'compaction') {
+      const execEntry = execEntryByAttemptId.get(attempt.id);
+      handledExecAttemptIds.add(attempt.id);
+      stepBucket.modelCalls += 1;
+      addExecUsageEntryToBucket(stepBucket, execEntry);
+      if (roleBucket !== null) {
+        roleBucket.modelCalls += 1;
+        addExecUsageEntryToBucket(roleBucket, execEntry);
+      }
+      totalsBucket.modelCalls += 1;
+      addExecUsageEntryToBucket(totalsBucket, execEntry);
     }
 
     const preCp = checkpointById.get(phaseCheckpointId(input.runId, `role.${attempt.ordinal}.pre`));
@@ -679,7 +787,7 @@ export async function evaluateRunHealth(input: EvaluateRunHealthInput): Promise<
       }
     }
 
-    if (!delegated && attempt.finished !== null) {
+    if (adapter === 'pi' && attempt.finished !== null) {
       const parsed = await reader.readJson(attempt.finished.outcome, RUN_EVAL_ARTIFACT_MAX_BYTES);
       if (!parsed.ok || !isRecord(parsed.value)) {
         unreadablePiOutcomeCount += 1;
@@ -705,6 +813,22 @@ export async function evaluateRunHealth(input: EvaluateRunHealthInput): Promise<
         }
       }
     }
+  }
+
+  for (const entry of execUsage.entries) {
+    if (handledExecAttemptIds.has(entry.attemptId)) continue;
+    execAttempts += 1;
+    const roleId = dagById.get(entry.nodeId)?.roleId ?? null;
+    const stepBucket = ensureStepBucket(entry.nodeId, roleId);
+    const roleBucket = roleId !== null ? ensureRoleBucket(roleId) : null;
+    stepBucket.modelCalls += 1;
+    addExecUsageEntryToBucket(stepBucket, entry);
+    if (roleBucket !== null) {
+      roleBucket.modelCalls += 1;
+      addExecUsageEntryToBucket(roleBucket, entry);
+    }
+    totalsBucket.modelCalls += 1;
+    addExecUsageEntryToBucket(totalsBucket, entry);
   }
 
   // 2. Model request tokens and cost breakdown.
@@ -804,11 +928,11 @@ export async function evaluateRunHealth(input: EvaluateRunHealthInput): Promise<
 
   const allRolesDelegated = plan.roles.length > 0 && plan.roles.every(role => role.adapter === 'delegated');
   let toolTelemetry: RunEvalToolTelemetryState;
-  if (delegatedAttempts > 0 && piAttempts === 0 && totalToolOps === 0) {
+  if (delegatedAttempts > 0 && piAttempts === 0 && execAttempts === 0 && totalToolOps === 0) {
     toolTelemetry = 'delegated_unavailable';
-  } else if (piAttempts === 0 && delegatedAttempts === 0 && allRolesDelegated && totalToolOps === 0) {
+  } else if (piAttempts === 0 && delegatedAttempts === 0 && execAttempts === 0 && allRolesDelegated && totalToolOps === 0) {
     toolTelemetry = 'delegated_unavailable';
-  } else if (delegatedAttempts > 0 && (piAttempts > 0 || totalToolOps > 0)) {
+  } else if ((delegatedAttempts > 0 || execAttempts > 0) && (piAttempts > 0 || totalToolOps > 0)) {
     toolTelemetry = 'partial';
   } else if (totalToolOps > 0) {
     toolTelemetry = unreadableToolOps === 0 ? 'available' : parsedToolOps > 0 ? 'partial' : 'unavailable';

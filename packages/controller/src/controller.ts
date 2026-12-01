@@ -9,7 +9,8 @@ import { materializeAttemptWorkspace } from './candidate-workspace.js';
 import { approvedState, selectRoleResources } from './config.js';
 import { compilePlan, isExecRole, recordedLocalCheck } from './compile.js';
 import { ControllerFailure, refuse, result, safeDiagnostic, type ControllerDiagnostic } from './errors.js';
-import { runExecRole } from './exec-role.js';
+import { EXEC_OUTCOME_MAX_BYTES, EXEC_ROLE_METHOD, EXEC_ROLE_PRODUCER_ID, collectExecUsage, runExecRole } from './exec-role.js';
+export { EXEC_ROLE_METHOD, EXEC_ROLE_PRODUCER_ID };
 import { readBoundedFile, removeTree } from './files.js';
 import { privateDirectory, ArtifactStore, checkedRef, stateValue, streamVerifiedCasBlob } from './storage.js';
 import { ControllerOwner, bootIdentity } from './ownership.js';
@@ -105,10 +106,7 @@ const VALID_ADVISORY_SOURCES: ReadonlySet<string> = new Set<AdvisoryDecisionSour
 const VALID_ALIGNMENT_ROUTES: ReadonlySet<string> = new Set<CycleAlignmentRoute>(['continue', 'revise', 'needs_review', 'blocked']);
 const VALID_CAPABILITY_TIERS: ReadonlySet<string> = new Set<AdvisoryCapabilityTier>(['fast', 'balanced', 'strongest']);
 const VALID_SOFT_COMPACTION_DECISIONS: ReadonlySet<string> = new Set(['compact', 'defer']);
-export const EXEC_ROLE_PRODUCER_ID = 'loopwright.exec-role.v1';
-export const EXEC_ROLE_METHOD = 'exec_command';
 export const EXEC_MARKER_BYTES = 1_048_576;
-const EXEC_OUTCOME_MAX_BYTES = 8_388_608;
 
 export function execOperationId(runId: string, attemptId: string): string {
   return 'exec.' + hash('loopwright.dev/controller/exec/v1\0' + canonical({ runId, attemptId })).hex.slice(0, 40);
@@ -2522,6 +2520,7 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
         check => this.context.plan.verifierSlots.find(slot => slot.id === check.slotId)?.implicit === 'scope' && check.status === 'failed',
       );
       const forcedHalt = verdictHalt ?? (execHalt === 'blocked' && scopeFailed ? 'failed' : execHalt);
+      const execUsage = (await collectExecUsage(journal(this.context.store).operations, this.context.artifacts)).requests;
       const acceptance = evaluateControllerAcceptance(
         this.context.plan,
         this.context.lock,
@@ -2536,6 +2535,7 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
         this.currentRefusals(),
         null,
         preverified,
+        execUsage,
       );
       if (forcedHalt === null && acceptance.result.spec.status === 'failed' && await this.implementationRepair()) {
         await this.graph();
@@ -2585,7 +2585,8 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
         await this.context.owner.assertCurrent();
       },
     });
-    return evaluateControllerAcceptance(plan, lock, this.candidate.manifest, this.candidate.files, this.generation, checks, this.submission!.value, store, null, this.draft.nodes.every(node => node.state === 'completed'), this.currentRefusals(), null, preverified);
+    const execUsage = (await collectExecUsage(journal(store).operations, this.context.artifacts)).requests;
+    return evaluateControllerAcceptance(plan, lock, this.candidate.manifest, this.candidate.files, this.generation, checks, this.submission!.value, store, null, this.draft.nodes.every(node => node.state === 'completed'), this.currentRefusals(), null, preverified, execUsage);
   }
   async terminal(primary: AcceptanceObservation | ControllerIncident, drainWindowMs = 0): Promise<CycleExecution> {
     const { store, artifacts, lock } = this.context, secondary: ControllerDiagnostic['code'][] = [];
@@ -2667,7 +2668,8 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
           const preverified = await verifyControllerVerifierCasDescriptors(this.context.plan, checks, {
             checkAuthority: () => this.context.owner.assertCurrent(),
           });
-          primary = evaluateControllerAcceptance(this.context.plan, this.context.lock, this.candidate.manifest, this.candidate.files, this.generation, checks, this.submission?.value ?? null, this.context.store, forced, this.draft.nodes.every(node => node.state === 'completed'), this.currentRefusals(), forcedDiagnostic, preverified);
+          const execUsage = (await collectExecUsage(journal(this.context.store).operations, this.context.artifacts)).requests;
+          primary = evaluateControllerAcceptance(this.context.plan, this.context.lock, this.candidate.manifest, this.candidate.files, this.generation, checks, this.submission?.value ?? null, this.context.store, forced, this.draft.nodes.every(node => node.state === 'completed'), this.currentRefusals(), forcedDiagnostic, preverified, execUsage);
         }
         catch { primary = incident(diagnostic, this.context.lock.spec.runId, this.context.lock.spec.lockHash, [this.context.descriptor.plan, this.context.source.inventory], ['authoritative_result'], this.#cleanup); }
       } else primary = incident(diagnostic, this.context.lock.spec.runId, this.context.lock.spec.lockHash, [this.context.descriptor.plan, this.context.source.inventory], this.#candidateKnown ? ['authoritative_result'] : ['current_candidate', 'submission', 'authoritative_result'], this.#cleanup);

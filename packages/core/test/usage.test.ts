@@ -51,3 +51,43 @@ test('review R2 direct usage diagnostics use the array input root', () => {
   assert.equal(code(malformed), 'VALUE_TYPE');
   if (!malformed.ok) assert.equal(malformed.errors[0]!.path, '/0/inputTokens');
 });
+
+test('usage distinguishes all-unknown, mixed reported and unknown, and explicit empty reported sets', () => {
+  const allUnknown = value(aggregateUsage([
+    {
+      requestId: 'exec.unknown.0123456789abcdef0123456789abcdef',
+      inputTokens: { provenance: 'unknown' },
+      outputTokens: { provenance: 'unknown' },
+      costMicrousd: { provenance: 'unknown' },
+    },
+  ]));
+  assert.deepEqual(allUnknown.inputTokens, { knownSubtotal: 0, unknownCount: 1, completeness: 'partial', provenance: 'unknown' });
+  assert.deepEqual(allUnknown.outputTokens, { knownSubtotal: 0, unknownCount: 1, completeness: 'partial', provenance: 'unknown' });
+  assert.deepEqual(allUnknown.totalTokens, { knownSubtotal: 0, unknownCount: 2, completeness: 'partial', provenance: 'unknown' });
+  assert.deepEqual(allUnknown.costMicrousd, { knownSubtotal: 0, unknownCount: 1, completeness: 'partial', provenance: 'unknown' });
+
+  const mixed = value(aggregateUsage([
+    {
+      requestId: 'exec.r.1111111111111111111111111111111111111111',
+      inputTokens: { provenance: 'reported', value: 80 },
+      outputTokens: { provenance: 'reported', value: 20 },
+      costMicrousd: { provenance: 'reported', value: 900 },
+    },
+    {
+      requestId: 'exec.unknown.22222222222222222222222222222222',
+      inputTokens: { provenance: 'unknown' },
+      outputTokens: { provenance: 'unknown' },
+      costMicrousd: { provenance: 'unknown' },
+    },
+  ]));
+  assert.deepEqual(mixed.inputTokens, { knownSubtotal: 80, unknownCount: 1, completeness: 'partial', provenance: 'reported' });
+  assert.deepEqual(mixed.outputTokens, { knownSubtotal: 20, unknownCount: 1, completeness: 'partial', provenance: 'reported' });
+  assert.deepEqual(mixed.totalTokens, { knownSubtotal: 100, unknownCount: 2, completeness: 'partial', provenance: 'reported' });
+  assert.deepEqual(mixed.costMicrousd, { knownSubtotal: 900, unknownCount: 1, completeness: 'partial', provenance: 'reported' });
+
+  const empty = value(aggregateUsage([]));
+  assert.deepEqual(empty.inputTokens, { knownSubtotal: 0, unknownCount: 0, completeness: 'complete', provenance: 'reported' });
+  assert.deepEqual(empty.outputTokens, { knownSubtotal: 0, unknownCount: 0, completeness: 'complete', provenance: 'reported' });
+  assert.deepEqual(empty.totalTokens, { knownSubtotal: 0, unknownCount: 0, completeness: 'complete', provenance: 'reported' });
+  assert.deepEqual(empty.costMicrousd, { knownSubtotal: 0, unknownCount: 0, completeness: 'complete', provenance: 'reported' });
+});

@@ -1,13 +1,155 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { lstat } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
-import { EXEC_LIMITS, LIMITS, LOCAL_CHECK_LIMITS, SecretScrubber } from '@loopwright/core';
+import { EXEC_LIMITS, LIMITS, LOCAL_CHECK_LIMITS, SecretScrubber, type RequestUsage } from '@loopwright/core';
+import type { OperationReceipt, OperationRecord } from '@loopwright/state';
 import { ControllerFailure, refuse, type ControllerDiagnostic } from './errors.js';
 import { inside, readBoundedFile } from './files.js';
-import { parseDocumentBytes } from './parser.js';
+import { parseDocumentBytes, parsePrivateJson } from './parser.js';
 import { confirmProcessGroupGone, drainStream, killProcessGroup } from './process-group.js';
-import { id, integer, list, record } from './schema.js';
+import { canonical, hash, id, integer, isRecord, list, record } from './schema.js';
+import type { ArtifactReader } from './storage.js';
 import type { CredentialBinding, ExecProfileCommand } from './types.js';
+
+export const EXEC_ROLE_PRODUCER_ID = 'loopwright.exec-role.v1';
+export const EXEC_ROLE_METHOD = 'exec_command';
+export const EXEC_OUTCOME_MAX_BYTES = 8_388_608;
+
+const ATTEMPT_ID_RE = /^attempt\.[0-9a-f]{40}$/;
+const IDENTIFIER_RE = /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/;
+
+export interface ExecUsageEntry {
+  readonly operationId: string;
+  readonly attemptId: string;
+  readonly nodeId: string;
+  readonly state: OperationRecord['state'];
+  readonly outcome: OperationReceipt['outcome'] | null;
+  readonly usageReported: boolean;
+  readonly requests: readonly RequestUsage[];
+}
+
+export interface CollectedExecUsage {
+  readonly entries: readonly ExecUsageEntry[];
+  readonly requests: readonly RequestUsage[];
+}
+
+export function isExecOperation(op: OperationRecord): boolean {
+  return op.intent.effect === 'local_write' && op.intent.targetIdentity.startsWith('exec:');
+}
+
+/** Deterministic valid `identifier` namespaced per attempt so repeated requestIds across rework/multi-step attempts never collide. */
+export function execUsageRequestId(attemptId: string, requestId: string): string {
+  if (ATTEMPT_ID_RE.test(attemptId) && IDENTIFIER_RE.test(requestId)) {
+    const candidate = `${attemptId}.${requestId}`;
+    if (candidate.length <= LIMITS.identifier && IDENTIFIER_RE.test(candidate)) {
+      return candidate;
+    }
+  }
+  return 'exec.r.' + hash('loopwright.dev/controller/exec-usage-id/v1\0' + canonical({ attemptId, requestId })).hex.slice(0, 40);
+}
+
+/** Deterministic valid `identifier` representing unreported or unknown usage for one `exec` attempt. */
+export function execUnknownUsageRequestId(operationId: string, attemptId: string): string {
+  return 'exec.unknown.' + hash('loopwright.dev/controller/exec-usage-unknown/v1\0' + canonical({ operationId, attemptId })).hex.slice(0, 32);
+}
+
+function unknownExecRequest(operationId: string, attemptId: string): RequestUsage {
+  return {
+    requestId: execUnknownUsageRequestId(operationId, attemptId),
+    inputTokens: { provenance: 'unknown' },
+    outputTokens: { provenance: 'unknown' },
+    costMicrousd: { provenance: 'unknown' },
+  };
+}
+
+function parseExecOutcomeUsage(
+  raw: unknown,
+  operationId: string,
+  attemptId: string,
+): { readonly usageReported: boolean; readonly requests: readonly RequestUsage[] } {
+  if (!isRecord(raw)) refuse('ARTIFACT_INVALID', '', 'verification');
+  if (
+    !Object.hasOwn(raw, 'version') || raw['version'] !== 1
+    || !Object.hasOwn(raw, 'operationId') || raw['operationId'] !== operationId
+    || !Object.hasOwn(raw, 'attemptId') || raw['attemptId'] !== attemptId
+    || !Object.hasOwn(raw, 'usageReported') || typeof raw['usageReported'] !== 'boolean'
+    || !Object.hasOwn(raw, 'usage')
+  ) {
+    refuse('ARTIFACT_INVALID', '', 'verification');
+  }
+  if (!raw['usageReported']) {
+    return { usageReported: false, requests: [unknownExecRequest(operationId, attemptId)] };
+  }
+  const rawItems = list(raw['usage'], '', LIMITS.requests);
+  const seen = new Set<string>();
+  const requests: RequestUsage[] = [];
+  for (const item of rawItems) {
+    const entry = record(item, ['requestId', 'inputTokens', 'outputTokens', 'costMicrousd']);
+    const rawRequestId = id(entry['requestId']);
+    if (seen.has(rawRequestId)) refuse('ARTIFACT_INVALID', '', 'verification');
+    seen.add(rawRequestId);
+    requests.push({
+      requestId: execUsageRequestId(attemptId, rawRequestId),
+      inputTokens: { provenance: 'reported', value: integer(entry['inputTokens'], 0, Number.MAX_SAFE_INTEGER) },
+      outputTokens: { provenance: 'reported', value: integer(entry['outputTokens'], 0, Number.MAX_SAFE_INTEGER) },
+      costMicrousd: { provenance: 'reported', value: integer(entry['costMicrousd'], 0, Number.MAX_SAFE_INTEGER) },
+    });
+  }
+  return { usageReported: true, requests };
+}
+
+/** Collects `exec` usage records from operation receipts and `exec-outcome` artifacts without writing into frozen `LocalRunStore.requests`. */
+export async function collectExecUsage(
+  operations: readonly OperationRecord[],
+  artifacts: ArtifactReader | undefined,
+): Promise<CollectedExecUsage> {
+  const sorted = [...operations].sort((a, b) => a.sequence - b.sequence);
+  const entries: ExecUsageEntry[] = [];
+  const allRequests: RequestUsage[] = [];
+  const maxBuffered = LIMITS.requests + 1;
+
+  for (const op of sorted) {
+    if (!isExecOperation(op)) continue;
+    const receipt = op.reconciliation ?? op.initialReceipt;
+    if (op.state === 'confirmed' && receipt?.outcome === 'not_executed') continue;
+    if (op.dispatch === null && (op.state === 'intent' || op.state === 'abandoned') && receipt === null) continue;
+
+    let parsed: { readonly usageReported: boolean; readonly requests: readonly RequestUsage[] } | null = null;
+    if (
+      op.state === 'confirmed'
+      && receipt !== null
+      && receipt.evidence.producerId === EXEC_ROLE_PRODUCER_ID
+      && receipt.evidence.method === EXEC_ROLE_METHOD
+      && artifacts !== undefined
+    ) {
+      try {
+        const bytes = await artifacts.read(receipt.evidence.artifact, EXEC_OUTCOME_MAX_BYTES);
+        const doc = parsePrivateJson(bytes, EXEC_OUTCOME_MAX_BYTES, LIMITS.requests);
+        parsed = parseExecOutcomeUsage(doc, op.intent.operationId, op.intent.attemptId);
+      } catch {
+        parsed = null;
+      }
+    }
+    const resolved = parsed ?? {
+      usageReported: false,
+      requests: [unknownExecRequest(op.intent.operationId, op.intent.attemptId)],
+    };
+    entries.push({
+      operationId: op.intent.operationId,
+      attemptId: op.intent.attemptId,
+      nodeId: op.intent.nodeId,
+      state: op.state,
+      outcome: receipt?.outcome ?? null,
+      usageReported: resolved.usageReported,
+      requests: resolved.requests,
+    });
+    for (const req of resolved.requests) {
+      if (allRequests.length < maxBuffered) allRequests.push(req);
+    }
+  }
+
+  return { entries, requests: allRequests };
+}
 
 /** The two vault operations the exec runner needs. The controller's `process.env` is never read or passed. */
 export interface SecretResolver {

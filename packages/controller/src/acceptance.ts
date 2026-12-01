@@ -3,6 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import {
+  LIMITS,
   VERIFIER_ARTIFACT_LIMITS,
   bindSubject,
   constructRunResult,
@@ -25,6 +26,8 @@ import { authenticatedCheck, authenticatedRefusal, type PreflightRefusal, type V
 import { authenticatedGate } from './gate.js';
 import { authenticatedBenchmarkGate } from './benchmark-gate.js';
 import { LOCAL_CHECK_PRODUCER_ID, authenticatedLocalCheck } from './local-check.js';
+import { collectExecUsage, type CollectedExecUsage, type ExecUsageEntry } from './exec-role.js';
+export { collectExecUsage, type CollectedExecUsage, type ExecUsageEntry };
 import { STREAM_CHUNK_BYTES, inside } from './files.js';
 import { journal } from './progress.js';
 import { canonical, freeze, hash, same } from './schema.js';
@@ -363,7 +366,7 @@ function expectedProducerByImpl(impl: string | undefined): string {
   return 'loopwright.byte-verifier.v1';
 }
 export function evaluateControllerAcceptance(plan: CompiledPlan, lock: TaskLock, candidate: ArtifactManifest, candidateFiles: readonly (ResolvedArtifactInput | CandidateFileEntry)[], generation: number,
-  checks: readonly VerifiedCheck[], submission: Submission | null, store: LocalRunStore, forced: 'reconcile_required' | 'expired' | 'cancelled' | 'exhausted' | 'blocked' | 'failed' | null = null, graphComplete = true, refusals: readonly PreflightRefusal[] = [], forcedDiagnostic: ControllerDiagnostic['code'] | null = null, preverified?: PreverifiedVerifierArtifacts): AcceptanceObservation {
+  checks: readonly VerifiedCheck[], submission: Submission | null, store: LocalRunStore, forced: 'reconcile_required' | 'expired' | 'cancelled' | 'exhausted' | 'blocked' | 'failed' | null = null, graphComplete = true, refusals: readonly PreflightRefusal[] = [], forcedDiagnostic: ControllerDiagnostic['code'] | null = null, preverified?: PreverifiedVerifierArtifacts, execUsage: readonly RequestUsage[] = []): AcceptanceObservation {
   if (!same(plan.task, lock.spec.contract)) refuse('ARTIFACT_INVALID', '', 'verification');
   let authenticatedStamps: ReadonlyMap<string, PreverifiedCasStamp> | undefined;
   if (preverified !== undefined) {
@@ -485,6 +488,10 @@ export function evaluateControllerAcceptance(plan: CompiledPlan, lock: TaskLock,
     const observed = item.resolution?.kind === 'terminal_usage' ? item.resolution.observation : item.initialObservation;
     usage.push(observed?.usage ?? { requestId: item.admission.requestId, inputTokens: { provenance: 'unknown' }, outputTokens: { provenance: 'unknown' }, costMicrousd: { provenance: 'unknown' } });
   }
+  for (const item of execUsage) {
+    usage.push(item);
+  }
+  if (usage.length > LIMITS.requests) refuse('OUTPUT_LIMIT', '', 'verification');
   const external = records.operations.filter(item => item.intent.effect === 'external_write');
   let externalEffects: 'none' | 'possible' | 'confirmed' | 'unknown' = 'none', publicationNotExecuted = false;
   for (const item of external) {
