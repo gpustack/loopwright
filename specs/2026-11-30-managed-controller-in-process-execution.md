@@ -185,8 +185,10 @@ controller's own environment on a host whose isolation the registry attests.
   { command, args?, env?, credentialRefs?, timeoutMs, captureBytes? }`. `context` is not
   required and not read for `exec` roles. `command` is 1..64 entries; `command[0]` is an absolute
   path without NUL, newline, or a trailing slash, and no entry starts with `-` unless it is an
-  argument after `command[0]`. `env` holds non-secret values; `${NAME}` templates resolve
-  through `environmentBindings` as today.
+  argument after `command[0]`. `env` holds literal non-secret string values (the digest-pinned
+  `TrustedRegistry` is never template-interpolated; dynamic or secret values flow through
+  `credentialRefs` with `consumer: exec`). `timeoutMs` is bounded `1..3600000` so every dispatch
+  fits inside the `3_700_000 ms` state dispatch permit ceiling and 32-bit timer limit.
 - **Credentials.** `credentialBindings[]` gains `consumer: exec`. For a bound credential, the
   child receives one variable per name in `environmentNames`, each set to the resolved template
   value; the names in the template and in the child are the same. Values resolve in memory
@@ -215,11 +217,20 @@ controller's own environment on a host whose isolation the registry attests.
     synthesizes it today ([step.ts](../packages/controller/src/step.ts)); `completeCapture`
     never parses the child's free text, and no `exec` step enters format repair.
   - Exit `0` is `completed`. Exit `3` is `blocked` with the last non-empty stderr line as the
-    reason. Any other exit is `failed`. A run past `timeoutMs` is `failed` with reason
-    `exec_timeout` and the process group killed.
+    reason (halting the DAG so downstream required checks, `onRework`, and implementation repair
+    do not run or overwrite `blocked` into `failed`). Any other exit is `failed` (pruning
+    downstream agent steps). A run past `timeoutMs` is `failed` with reason
+    `exec_timeout` and the process group killed. On normal exit, the controller still kills and
+    confirms the process group gone before overlay capture so no background grandchild mutates
+    `candidateDir`.
   - After the exit, the controller writes the proof marker and captures the overlay through the
-    `adoptRoleCapture` path that `step submit` uses: `scope.v1`, overlay limits, symlink and
-    hard-link refusal, protected-path invariance.
+    same `scanCandidateDirectory` -> `captureDelegatedRole` -> `completeCapture` path that
+    `step submit` uses: `scope.v1`, overlay limits, symlink and hard-link refusal, protected-path
+    invariance.
+- **Same-UID trust boundary.** Like `command.v1` under `direct`, an `exec` command runs under the
+  controller's own user ID inside an already isolated host (a restricted Pod with network policy,
+  such as `forgevo`). Do not pair an `exec` command that executes untrusted model-generated shell
+  commands with unrelated host secrets or publication tokens in the same UID.
 - **Unknown outcomes.** The child's model calls are invisible to the store, so a re-dispatch
   would repeat an uncertain external effect. On recovery, an `exec` operation without a proof
   marker is settled as unknown: the run requires recovery (`RECOVERY_REQUIRED`), the recorded
@@ -228,23 +239,30 @@ controller's own environment on a host whose isolation the registry attests.
 - **Compilation.** [compile.ts](../packages/controller/src/compile.ts) branches on `exec`: no
   runtime profile, no provider credential, no `context` guard; `PlannedRole.policy` for an
   `exec` role is `{ tools: the declared tools, mcp: empty, limits: profile.limits or the role
-  defaults }`; the credential set must equal the vault references named by `credentialRefs`.
+  defaults }`; the credential set must equal the vault references named by `credentialRefs`;
+  steps with `purpose: 'review'` are refused (`CONFIG_SCHEMA`).
   [budget-observations.ts](../packages/controller/src/budget-observations.ts) counts an `exec`
   dispatch as one model call; [recovery.ts](../packages/controller/src/recovery.ts) handles
   `exec` nodes as this section says.
 - **Admission.** `run` and `resume` admit plans whose agent roles are all `exec`. A plan that
   mixes `exec` with `pi` or `delegated` roles fails admission (`CONFIG_SCHEMA`), and `step next`
-  refuses `exec` plans. Consequence: in a Pod without Docker, no reviewer step exists in this
-  version; the measured check is the reviewer.
+  refuses `exec` plans (`CAPABILITY_UNSUPPORTED`). Consequence: in a Pod without Docker, no
+  reviewer step exists in this version; the measured check is the reviewer.
 - **Budgets and usage.** `wallTime`, `modelCalls` (one per dispatch), and `concurrency` enforce
   as hard admission; admission is per dispatch and happens before the spawn. `check` refuses an
   `exec` `timeoutMs` that cannot fit between `controls.drainReserveMs` and `budgets.wallTimeMs`,
   the same rule as `command.v1` `timeoutMs`. Provider calls made inside one dispatch are the
   command's responsibility. Optional usage file: the controller sets `LOOPWRIGHT_USAGE_OUT` to a
-  path inside the attempt scratch directory; if the command wrote that file, the controller reads
-  `{ requests: [{ requestId, inputTokens, outputTokens, costMicrousd }] }` (bounded, scrubbed)
-  into the usage ledger with `provenance: 'reported'`; without the file, usage records
-  `provenance: 'unknown'`, never zero ([usage.ts](../packages/core/src/usage.ts)).
+  path inside the attempt scratch directory; if the command wrote that file (`usageReported: true`),
+  the controller reads `{ requests: [{ requestId, inputTokens, outputTokens, costMicrousd }] }`
+  (bounded up to `LIMITS.requests`, scrubbed, namespaced per attempt as `<attemptId>:<requestId>`
+  to prevent cross-rework collisions) into settled `exec-outcome` artifacts with
+  `provenance: 'reported'`; without the file (`usageReported: false`), usage records
+  `provenance: 'unknown'`, never zero ([usage.ts](../packages/core/src/usage.ts)). Because
+  `@loopwright/state` is frozen and treats any `provenance: 'unknown'` entry in
+  `LocalRunStore.requests` as `unresolvedRequests` (`reconcile_required`), `exec` usage records
+  are aggregated from settled `exec-outcome` artifacts in `acceptance.ts` and `inspect.ts` rather
+  than inserted into `LocalRunStore.requests`.
 - Acceptance:
   - `loopwright check` accepts an `exec` profile and refuses a missing `exec` block, a
     non-null `runtimeRef`, a relative `command[0]`, a `credentialRefs` entry whose binding is
@@ -306,10 +324,13 @@ controller's own environment on a host whose isolation the registry attests.
   individuals, lineage, islands, bandit arms, scratchpad, and team configs copied verbatim, and
   the snapshot digest recorded in a new `snapshot_provenance` table. Clock and fence columns are
   never copied. A tampered member or receipt fails the import.
-- Acceptance: export, import, and `evolve run` continue the campaign on a host whose monotonic
+- Acceptance: export, import, and `evolve resume` continue the campaign on a host whose monotonic
   clock is lower than the exporter's, with the Pareto archive, lineage, and bandit state intact
   and no `EVOLUTION_CLOCK_DRIFT`; a snapshot with failed or preempted individuals imports with
-  their status and `receipt: null`; a tampered receipt fails.
+  their status and `receipt: null`; a tampered receipt or tampered `individuals.jsonl` metric
+  fails. Note: `loopwright evolve` CLI currently drives Taskpack + Pi; consumers running Managed
+  Controller `exec` + `command.v1` invoke `loopwright run` or the `@loopwright/controller` +
+  `@loopwright/evolution` library APIs directly.
 
 #### F5. In-process `benchmark-gate.v1` (phase 2, feasibility first)
 
@@ -566,14 +587,14 @@ and T11 have disjoint `Owns:` and start together; T5 follows T2.
       Verify: `node scripts/run-tests.mjs --pkg controller`
 - [ ] **T6 · `exec` controller integration**
       Blocked by: T4, T5
-      Owns: `packages/controller/src/controller.ts`, `packages/controller/src/compile.ts`, `packages/controller/src/step.ts`, `packages/controller/src/credentials.ts`, `packages/controller/src/budget-observations.ts`, `packages/controller/src/recovery.ts`, `packages/controller/src/capture.ts`, `packages/controller/test/delegated-compile.test.ts`, `packages/controller/test/exec-role-integration.test.ts`, `packages/controller/test/recovery-owner.test.ts`
+      Owns: `packages/controller/src/controller.ts`, `packages/controller/src/compile.ts`, `packages/controller/src/step.ts`, `packages/controller/src/credentials.ts`, `packages/controller/src/budget-observations.ts`, `packages/controller/src/recovery.ts`, `packages/controller/src/capture.ts`, `packages/controller/src/retained.ts`, `packages/controller/test/delegated-compile.test.ts`, `packages/controller/test/exec-role-integration.test.ts`, `packages/controller/test/recovery-owner.test.ts`
       Gate: review
-      Acceptance: compile branches on `exec` (no runtime profile, provider credential, or context guard; the F2 `policy`; credentials equal the named refs); `role()` records the intent and binding marker, takes the task prompt from the bound `pi.agent.v1` handler, sets `LOOPWRIGHT_USAGE_OUT` to a path inside the attempt scratch directory, runs the T5 runner, synthesizes the submission as `step submit` does, captures through `adoptRoleCapture`, and never enters format repair; recovery settles an `exec` operation without a proof marker as `RECOVERY_REQUIRED`, kills the recorded group, and discards the attempt directory; `run` and `resume` admit all-`exec` plans and refuse mixes with `pi` or `delegated`; `step next` refuses `exec` plans; `consumer: exec` bindings resolve through the vault. Tests: in-scope write settles `completed` with the file exported; out-of-scope write fails `scope.v1`; exit `3` settles `blocked`; free-text stdout never repairs; a mid-exec kill resumes as `RECOVERY_REQUIRED` without re-dispatch; a bound credential appears in no `inspect` output.
+      Acceptance: compile branches on `exec` (no runtime profile, provider credential, or context guard; the F2 `policy`; credentials equal the named refs; refuses `purpose: 'review'`); `role()` records the intent (`effect: 'local_write'`) and binding marker, takes the task prompt from the bound `pi.agent.v1` handler, sets `LOOPWRIGHT_USAGE_OUT` to a path inside the attempt scratch directory, runs the T5 runner, synthesizes the submission as `step submit` does, captures through `scanCandidateDirectory -> captureDelegatedRole -> completeCapture`, and never enters format repair; exit `3` halts the DAG (no downstream checks or rework) and settles `blocked`; `CLEANUP_FAILED` leaves the operation `dispatch_uncertain` without releasing `holdLocalActivity()` or deleting `attemptDir`; `DEADLINE` aborts settle receipt after `store.renew` and rethrow `DEADLINE`; recovery settles an `exec` operation without a proof marker as `RECOVERY_REQUIRED`, kills the recorded group, verifies `binding.workspaceDir`, and discards the attempt directory; `run` and `resume` admit all-`exec` plans and refuse mixes with `pi` or `delegated` (`CONFIG_SCHEMA`); `step next` refuses `exec` plans (`CAPABILITY_UNSUPPORTED`); `consumer: exec` bindings resolve through the vault. Tests: in-scope write settles `completed` with the file exported; out-of-scope write fails `scope.v1`; exit `3` settles `blocked` even when a required check would fail; free-text stdout never repairs; a mid-exec kill resumes as `RECOVERY_REQUIRED` without re-dispatch; a bound credential appears in no `inspect` output.
       Verify: `node scripts/run-tests.mjs --pkg controller`
 - [ ] **T7 · `exec` budgets and usage ledger**
       Blocked by: T6
-      Owns: `packages/controller/src/budget-observations.ts`, `packages/controller/src/controller.ts`, `packages/core/src/usage.ts`, `packages/core/test/usage.test.ts`, `packages/controller/test/exec-usage.test.ts`
-      Acceptance: each `exec` dispatch charges one model call under `maxModelCalls` hard admission before the spawn; the usage file named by the controller-set `LOOPWRIGHT_USAGE_OUT` lands in the ledger as request records with `provenance: 'reported'`; without it, usage records `provenance: 'unknown'`; `usage.json` exports both.
+      Owns: `packages/controller/src/budget-observations.ts`, `packages/controller/src/controller.ts`, `packages/controller/src/acceptance.ts`, `packages/controller/src/inspect.ts`, `packages/controller/src/run-eval.ts`, `packages/controller/src/exec-role.ts`, `packages/core/src/usage.ts`, `packages/core/test/usage.test.ts`, `packages/controller/test/exec-usage.test.ts`
+      Acceptance: each `exec` dispatch charges one model call under `maxModelCalls` hard admission before the spawn; settled `exec-outcome` artifacts carry reported request records (namespaced per attempt as `<attemptId>:<requestId>`, `provenance: 'reported'`) or `usageReported: false` (`provenance: 'unknown'`) without inserting `unknown` entries into frozen `LocalRunStore.requests`; `acceptance.ts` and `inspect.ts` aggregate them into `RunResult` and `usage.json`; `run-eval.ts` classifies `exec` honestly instead of counting it as `piAttempts` with `toolTelemetry: 'available'`.
       Verify: `node scripts/run-tests.mjs --pkg controller && node scripts/run-tests.mjs --pkg core`
 - [ ] **T8 · Closure matrix, ADR, and documentation**
       Blocked by: T4, T6, T7
@@ -589,13 +610,13 @@ and T11 have disjoint `Owns:` and start together; T5 follows T2.
 - [ ] **T10 · Snapshot CLI and documentation (phase 2)**
       Blocked by: T8, T9
       Owns: `packages/cli/src/evolve.ts`, `packages/cli/src/main.ts`, `packages/cli/src/arguments.ts`, `packages/cli/test/evolve-snapshot.test.ts`, `docs/configuration/campaign-snapshots.md`, `docs/contribute/internals.md`, `docs/operations/cli.md`, `docs/README.md`, `site/data/navigation.yaml`
-      Acceptance: `evolve export --snapshot`, `evolve check --bundle`, and `evolve import` exist with `--receipt-secret-env`, `--allow-synthetic-probe`, and `--allow-host-attested`, and exit codes consistent with the other `evolve` commands; `evolve-snapshot.test.ts` asserts the real `evolve run` continuation on a host with a lower monotonic clock; `docs/contribute/internals.md` lists the `snapshot_provenance` table; `docs/README.md` and the site navigation index the new page; `lint:docs` and `site` pass.
+      Acceptance: `evolve export --snapshot`, `evolve check --bundle`, and `evolve import` exist with `--receipt-secret-env` (optional when the snapshot contains no signed receipts, required fail-closed when any individual has a non-null receipt), `--allow-synthetic-probe`, and `--allow-host-attested`, and exit codes consistent with the other `evolve` commands; `evolve-snapshot.test.ts` asserts the real `evolve resume` continuation on a host with a lower monotonic clock; `docs/contribute/internals.md` lists the `snapshot_provenance` table; `docs/README.md` and the site navigation index the new page; `lint:docs` and `site` pass.
       Verify: `node scripts/run-tests.mjs --pkg cli && npm run lint:docs && npm run site`
 - [ ] **T11 · In-process benchmark gate, feasibility first (phase 2)**
       Blocked by: None
       Owns: `packages/hardware-runner/src/config.ts`, `packages/hardware-runner/src/worker.ts`, `packages/hardware-runner/src/evaluator.ts`, `packages/hardware-runner/src/provenance.ts`, `packages/hardware-runner/src/relay-server.ts`, `packages/hardware-runner/src/index.ts`, `packages/hardware-runner/test/**`, `packages/cli/src/main.ts`, `packages/cli/src/arguments.ts`, `packages/cli/test/runner-inline.test.ts`
       Gate: review
-      Status: blocked_external (2026-12-01). The probe ran under PSA `restricted` on kind v0.33 (Kubernetes 1.37, containerd 2.3.4, kernel 6.17) and settled `namespaces_blocked`: RuntimeDefault seccomp denies namespace creation, the drop-ALL bounding set stops bubblewrap at uid mapping even with seccomp relaxed (which `restricted` forbids), and the node has no Landlock ABI. Stage 1 is delivered (`packages/hardware-runner/test/bwrap-namespace-probe.test.ts` holds `RECORDED_PROBE_OUTCOME`); no feature code was written and the stage-2 `Owns:` widenings are void.
+      Status: blocked_external (2026-12-01). The probe ran under PSA `restricted` on kind v0.33 (Kubernetes 1.37, containerd 2.3.4, kernel 6.17) and settled `namespaces_blocked`: RuntimeDefault seccomp denies namespace creation (`clone(CLONE_NEWUSER)` -> `EPERM`), and even with seccomp relaxed (which PSA `restricted` forbids) the host's Ubuntu `kernel.apparmor_restrict_unprivileged_userns=1` transition kept `unconfined` processes from setting up userns uid mapping/loopback; Landlock ABI was not probed via syscall. Stage 1 is delivered (`packages/hardware-runner/test/bwrap-namespace-probe.test.ts` holds `RECORDED_PROBE_OUTCOME`); no feature code was written and the stage-2 `Owns:` widenings are void.
       Acceptance: first, a recorded probe decides whether `native_os` can create its namespaces under the target Pod profile (RuntimeDefault seccomp, all capabilities dropped); if it cannot, the task reports that and stops before any feature code. Then `deviceOwnership: host` permits `sandboxBackend: native_os` with `probeMode: physical`, `hardwareProvenance.isolation` (the optional T9 field) records `docker` or `host_attested`, and `loopwright runner inline --config worker.yaml` serves relay and worker in one process on loopback; a loopback end-to-end test runs `benchmark-gate.v1` through the inline runner on `synthetic_fixture`; the physical evidence row stays `blocked_external`.
       Verify: `node scripts/run-tests.mjs --pkg hardware-runner && node scripts/run-tests.mjs --pkg cli`
 - [ ] **T12 · In-process gate documentation (phase 2)**
@@ -706,6 +727,39 @@ with the exact error code asserted.
 - **Binding controller and worker identities in-process for the inline runner, without HMAC.**
   Rejected: a second trust path that exists in one mode only. The relay's HMAC and bearer
   authentication stay unchanged.
+- **Coupling `campaign-snapshot.v1` (`manifest.json`) to `gpustack-forge-snapshot/v1` (`snapshot-manifest.json`), or adding a single-file archive mode inside Loopwright.**
+  Rejected: Loopwright stays agnostic to Kubernetes CRDs and `gpustack-operator` ingest rules, and
+  `gpustack-operator` stays agnostic to Loopwright's internal schema. The thin `forgevo` adapter
+  packs Loopwright's `campaign-snapshot.v1` directory into a single deterministic archive
+  (`campaign-snapshot.tar` / `.tar.zst`) alongside a 1-entry `snapshot-manifest.json` inside
+  `GPUSTACK_FORGE_STATE_DIR` (keeping well below the operator's `MaxFiles = 1024` limit and
+  avoiding small-file Peer Sync amplification), and unpacks to `/tmp` on the next Pod before
+  `evolve import`.
+- **Running F5 (`benchmark-gate.v1` + `sandboxBackend: native_os` / `bubblewrap` + `runner inline`) inside a PSA `restricted` Pod.**
+  Deferred / `blocked_external`: the recorded feasibility probe (`bwrap-namespace-probe.test.ts`)
+  proved `RuntimeDefault` seccomp blocks `clone(CLONE_NEWUSER)` (`EPERM`). In a `restricted` Pod
+  (`gpustack-operator` `ForgeSandbox`), `forgevo` closes the online forge loop through F1
+  (`command.v1` under `host.localChecks.backend: direct`) and F2 (`adapter: exec`) without
+  `bubblewrap`, user namespaces, or a loopback relay.
+- **Requiring a shared HMAC receipt secret for direct-mode campaign snapshot import.**
+  Rejected: when a campaign evaluates candidates via `command.v1 (direct)` rather than signed
+  `benchmark-gate.v1` receipts, individuals carry `receipt: null`; cross-Pod tamper resistance is
+  provided by the host's content-addressed read-only volume (`manifestDigest`), and `evolve
+  import` / `check` do not require `--receipt-secret-env` when no individual carries a non-null
+  receipt.
+- **Driving Managed Controller `exec` + `command.v1` directly from `loopwright evolve` CLI in this spec.**
+  Deferred: `loopwright evolve` CLI currently drives Taskpack + Pi. In the three-layer split
+  (`gpustack-operator` = Pod/GPU/PSA/NetworkPolicy/independent `forge-verifier`/state persistence;
+  `loopwright` = Managed Controller `command.v1` + `exec` + `@loopwright/evolution` store and
+  `campaign-snapshot.v1`; `forgevo` = thin domain orchestrator inside the runner container),
+  `forgevo` composes `loopwright run` (or `@loopwright/controller`) with `@loopwright/evolution`
+  directly. Bridging `loopwright evolve` CLI to Managed Controller is left for a dedicated follow-up
+  spec if needed.
+- **Writing `exec` usage records into frozen `LocalRunStore.requests`.**
+  Rejected: `@loopwright/state` is frozen and treats any `provenance: 'unknown'` request in
+  `LocalRunStore.requests` as `unresolvedRequests` (`reconcile_required`), and counts
+  `maxModelCalls` as `requests.length`. `exec` usage is instead aggregated from settled
+  `exec-outcome` artifacts in `acceptance.ts` and `inspect.ts` (T7).
 
 ## Open Questions
 
@@ -715,8 +769,9 @@ with the exact error code asserted.
    on stdout as a trailing JSON line?
 3. Does the inline runner (F5) need its own relay authentication, or may it bind the controller
    and worker identities in-process without HMAC? Resolved: unchanged HMAC and bearer, see F5.
-4. Can `native_os` create its namespaces under the target Pod profile at all? T11's probe
-   answers this before any feature code.
+4. Can `native_os` create its namespaces under the target Pod profile at all? Resolved (2026-12-01):
+   `namespaces_blocked` under PSA `restricted` (`RuntimeDefault` seccomp denies `clone(CLONE_NEWUSER)`);
+   F5 stays `blocked_external` in this version (see T11 and Alternatives).
 5. Which analytics export format (Parquet or JSONL) would operators read, and is it worth a
    dependency on a Parquet writer?
 6. Should the Taskpack reference page's `command.v1` parameter table gain the `networkMode`
