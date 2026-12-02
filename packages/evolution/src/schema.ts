@@ -30,6 +30,7 @@ import {
   EVOLUTION_CAMPAIGN_KIND,
   EVOLUTION_CAMPAIGN_MAX_BYTES,
   EvolutionError,
+  MAX_WARM_START_SEEDS,
   TEAM_PATCH_DIAGNOSIS_MAX_BYTES,
   TEAM_PATCH_KIND,
   TEAM_PATCH_MAX_BYTES,
@@ -42,6 +43,7 @@ import {
   type EvolutionCampaignMetadata,
   type EvolutionCampaignSpec,
   type EvolutionEnumNicheAxis,
+  type EvolutionEvaluationMode,
   type EvolutionExportFormat,
   type EvolutionExportSpec,
   type EvolutionModelBanditStrategy,
@@ -53,12 +55,15 @@ import {
   type EvolutionSpecialistBucket,
   type EvolutionStagesSpec,
   type EvolutionTeamSpec,
+  type EvolutionWarmStartSeed,
   type ObjectiveDirectionSpec,
   type TeamPatchDiagnosis,
   type TeamPatchRole,
   type TeamPatchStep,
   type TeamPatchV1,
   type TeamPlateauCategory,
+  type WeightedBucketTargetScope,
+  type WeightedBucketTargetSpec,
 } from './types.js';
 
 export type NullProtoJson =
@@ -661,8 +666,10 @@ const METADATA_KEYS = new Set(['name', 'description']);
 const SPEC_KEYS = new Set([
   'taskpack',
   'targetCellId',
+  'evaluationMode',
   'heldOutWorkloadId',
   'tracks',
+  'warmStartSeeds',
   'stages',
   'population',
   'sampling',
@@ -670,6 +677,17 @@ const SPEC_KEYS = new Set([
   'objectives',
   'budgets',
   'export',
+]);
+const WARM_START_SEED_KEYS = new Set(['id', 'sourcePath', 'codeSliceCasDigest', 'bucketId', 'trackId']);
+const WEIGHTED_BUCKET_TARGET_KEYS = new Set([
+  'scope',
+  'metric',
+  'units',
+  'targetValue',
+  'weights',
+  'fallbackValues',
+  'requiredBucketIds',
+  'maxBucketValue',
 ]);
 const STAGES_KEYS = new Set(['mode', 'heldOutWorkloadId', 'specialistBuckets', 'portfolioHeldOutWorkloadId']);
 const SPECIALIST_BUCKET_KEYS = new Set(['id', 'heldOutWorkloadId']);
@@ -695,9 +713,119 @@ const BUDGETS_KEYS = new Set([
   'maxEvaluations',
   'maxConcurrentEvaluations',
   'targetRooflineHeadroom',
+  'weightedBucketTarget',
   'scratchpadIntervalGenerations',
 ]);
 const EXPORT_KEYS = new Set(['format', 'outputDir']);
+
+/** Validate a `WeightedBucketTargetSpec` into a strict null-prototype record. */
+export function validateWeightedBucketTargetSpec(
+  input: unknown,
+  diagPath = '/spec/budgets/weightedBucketTarget',
+  scrubber: SecretScrubber = DEFAULT_SECRET_SCRUBBER,
+): WeightedBucketTargetSpec {
+  const sanitized = sanitizeUntrustedValue(input, { maxBytes: EVOLUTION_CAMPAIGN_MAX_BYTES, path: diagPath });
+  const obj = expectObject(
+    sanitized,
+    WEIGHTED_BUCKET_TARGET_KEYS,
+    ['scope', 'metric', 'units', 'targetValue', 'weights', 'fallbackValues', 'requiredBucketIds'],
+    diagPath,
+  );
+
+  const scope: WeightedBucketTargetScope = expectEnum(
+    obj['scope'],
+    ['per_key', 'joint_step'] as const,
+    `${diagPath}/scope`,
+  );
+  const metric = expectMetricKey(obj['metric'], `${diagPath}/metric`);
+  const units = expectString(obj['units'], 1, 64, `${diagPath}/units`);
+  if (!PRINTABLE_ASCII_RE.test(units)) {
+    schemaInvalid('units must be printable ASCII', `${diagPath}/units`);
+  }
+  const targetValue = expectFiniteNumber(obj['targetValue'], { minExclusive: 0 }, `${diagPath}/targetValue`);
+
+  const rawWeightsVal = obj['weights'];
+  if (rawWeightsVal === null || typeof rawWeightsVal !== 'object' || Array.isArray(rawWeightsVal)) {
+    schemaInvalid('weights must be a non-empty bucket-id map', `${diagPath}/weights`);
+  }
+  const rawWeights = rawWeightsVal as Record<string, NullProtoJson>;
+  const weightKeys = Object.keys(rawWeights).sort();
+  if (weightKeys.length < 1 || weightKeys.length > LIMITS.bucketMetrics) {
+    schemaInvalid(`weights must contain 1..${LIMITS.bucketMetrics} entries`, `${diagPath}/weights`);
+  }
+  const weights = createNullRecord<Record<string, number>>();
+  let weightSum = 0;
+  for (const key of weightKeys) {
+    const bucketId = expectBucketId(key, `${diagPath}/weights/${key}`);
+    const w = expectFiniteNumber(rawWeights[key], { min: 0 }, `${diagPath}/weights/${bucketId}`);
+    weights[bucketId] = w;
+    weightSum += w;
+  }
+  if (!Number.isFinite(weightSum) || weightSum <= 0) {
+    schemaInvalid('weights sum must be finite and strictly positive (> 0)', `${diagPath}/weights`);
+  }
+
+  const rawFallbacksVal = obj['fallbackValues'];
+  if (rawFallbacksVal === null || typeof rawFallbacksVal !== 'object' || Array.isArray(rawFallbacksVal)) {
+    schemaInvalid('fallbackValues must be a non-empty bucket-id map', `${diagPath}/fallbackValues`);
+  }
+  const rawFallbacks = rawFallbacksVal as Record<string, NullProtoJson>;
+  const fallbackKeys = Object.keys(rawFallbacks).sort();
+  if (fallbackKeys.length < 1 || fallbackKeys.length > LIMITS.bucketMetrics) {
+    schemaInvalid(`fallbackValues must contain 1..${LIMITS.bucketMetrics} entries`, `${diagPath}/fallbackValues`);
+  }
+  const fallbackValues = createNullRecord<Record<string, number>>();
+  for (const key of fallbackKeys) {
+    const bucketId = expectBucketId(key, `${diagPath}/fallbackValues/${key}`);
+    const fb = expectFiniteNumber(rawFallbacks[key], { minExclusive: 0 }, `${diagPath}/fallbackValues/${bucketId}`);
+    fallbackValues[bucketId] = fb;
+  }
+  for (const bucketId of weightKeys) {
+    if (!Object.hasOwn(fallbackValues, bucketId)) {
+      schemaInvalid(
+        `missing positive finite fallbackValues entry for weighted bucket "${bucketId}"`,
+        `${diagPath}/fallbackValues/${bucketId}`,
+      );
+    }
+  }
+
+  const rawRequired = expectArray(obj['requiredBucketIds'], 1, LIMITS.bucketMetrics, `${diagPath}/requiredBucketIds`);
+  const seenRequired = new Set<string>();
+  const requiredBucketIds: string[] = [];
+  for (let i = 0; i < rawRequired.length; i++) {
+    const reqId = expectBucketId(rawRequired[i], `${diagPath}/requiredBucketIds/${i}`);
+    if (seenRequired.has(reqId)) {
+      schemaInvalid(`duplicate requiredBucketId "${reqId}"`, `${diagPath}/requiredBucketIds/${i}`);
+    }
+    seenRequired.add(reqId);
+    requiredBucketIds.push(reqId);
+  }
+
+  const out = createNullRecord<{
+    scope: WeightedBucketTargetScope;
+    metric: string;
+    units: string;
+    targetValue: number;
+    weights: Readonly<Record<string, number>>;
+    fallbackValues: Readonly<Record<string, number>>;
+    requiredBucketIds: readonly string[];
+    maxBucketValue?: number;
+  }>();
+  out.scope = scope;
+  out.metric = metric;
+  out.units = units;
+  out.targetValue = targetValue;
+  out.weights = weights;
+  out.fallbackValues = fallbackValues;
+  out.requiredBucketIds = requiredBucketIds;
+
+  if (Object.hasOwn(obj, 'maxBucketValue') && obj['maxBucketValue'] !== undefined) {
+    out.maxBucketValue = expectFiniteNumber(obj['maxBucketValue'], { minExclusive: 0 }, `${diagPath}/maxBucketValue`);
+  }
+
+  assertCleanSecrets(canonicalizeJson(out), scrubber, diagPath);
+  return out as WeightedBucketTargetSpec;
+}
 
 /** Parse and validate an `EvolutionCampaign` YAML/JSON document (`<= 65,536` bytes) into null-prototype records. */
 export function parseEvolutionCampaignDocument(
@@ -734,6 +862,15 @@ export function parseEvolutionCampaignDocument(
   const taskpack = expectSafeRelativePath(specObj['taskpack'], '/spec/taskpack');
   const targetCellId = expectIdentifier(specObj['targetCellId'], '/spec/targetCellId');
 
+  let evaluationMode: EvolutionEvaluationMode | undefined;
+  if (Object.hasOwn(specObj, 'evaluationMode') && specObj['evaluationMode'] !== undefined) {
+    evaluationMode = expectEnum(
+      specObj['evaluationMode'],
+      ['benchmark-gate', 'host-execution'] as const,
+      '/spec/evaluationMode',
+    );
+  }
+
   let topHeldOutWorkloadId: string | undefined;
   if (Object.hasOwn(specObj, 'heldOutWorkloadId') && specObj['heldOutWorkloadId'] !== undefined) {
     topHeldOutWorkloadId = expectIdentifier(specObj['heldOutWorkloadId'], '/spec/heldOutWorkloadId');
@@ -751,6 +888,49 @@ export function parseEvolutionCampaignDocument(
       parsedTracks.push(trackId);
     }
     tracks = parsedTracks;
+  }
+
+  let warmStartSeeds: readonly EvolutionWarmStartSeed[] | undefined;
+  if (Object.hasOwn(specObj, 'warmStartSeeds') && specObj['warmStartSeeds'] !== undefined) {
+    const rawSeeds = expectArray(specObj['warmStartSeeds'], 0, MAX_WARM_START_SEEDS, '/spec/warmStartSeeds');
+    const seenSeedIds = new Set<string>();
+    const parsedSeeds: EvolutionWarmStartSeed[] = [];
+    for (let i = 0; i < rawSeeds.length; i++) {
+      const sPath = `/spec/warmStartSeeds/${i}`;
+      const sObj = expectObject(rawSeeds[i]!, WARM_START_SEED_KEYS, ['id'], sPath);
+      const id = expectIdentifier(sObj['id'], `${sPath}/id`);
+      if (seenSeedIds.has(id)) {
+        schemaInvalid(`duplicate warmStartSeed id "${id}"`, `${sPath}/id`);
+      }
+      seenSeedIds.add(id);
+      const hasSourcePath = Object.hasOwn(sObj, 'sourcePath') && sObj['sourcePath'] !== undefined;
+      const hasCasDigest = Object.hasOwn(sObj, 'codeSliceCasDigest') && sObj['codeSliceCasDigest'] !== undefined;
+      if (!hasSourcePath && !hasCasDigest) {
+        schemaInvalid('warmStartSeed must specify sourcePath or codeSliceCasDigest', sPath);
+      }
+      const seedRec = createNullRecord<{
+        id: string;
+        sourcePath?: string;
+        codeSliceCasDigest?: Digest;
+        bucketId?: string;
+        trackId?: string;
+      }>();
+      seedRec.id = id;
+      if (hasSourcePath) {
+        seedRec.sourcePath = expectSafeRelativePath(sObj['sourcePath'], `${sPath}/sourcePath`);
+      }
+      if (hasCasDigest) {
+        seedRec.codeSliceCasDigest = expectDigest(sObj['codeSliceCasDigest'], `${sPath}/codeSliceCasDigest`);
+      }
+      if (Object.hasOwn(sObj, 'bucketId') && sObj['bucketId'] !== undefined) {
+        seedRec.bucketId = expectBucketId(sObj['bucketId'], `${sPath}/bucketId`);
+      }
+      if (Object.hasOwn(sObj, 'trackId') && sObj['trackId'] !== undefined) {
+        seedRec.trackId = expectIdentifier(sObj['trackId'], `${sPath}/trackId`);
+      }
+      parsedSeeds.push(seedRec as EvolutionWarmStartSeed);
+    }
+    warmStartSeeds = parsedSeeds;
   }
 
   // Stages
@@ -1085,6 +1265,7 @@ export function parseEvolutionCampaignDocument(
     maxEvaluations: number;
     maxConcurrentEvaluations: number;
     targetRooflineHeadroom?: number;
+    weightedBucketTarget?: WeightedBucketTargetSpec;
     scratchpadIntervalGenerations: number;
   }>();
   budgets.maxGenerations = maxGenerations;
@@ -1095,6 +1276,13 @@ export function parseEvolutionCampaignDocument(
       budObj['targetRooflineHeadroom'],
       { min: 1.0 },
       '/spec/budgets/targetRooflineHeadroom',
+    );
+  }
+  if (Object.hasOwn(budObj, 'weightedBucketTarget') && budObj['weightedBucketTarget'] !== undefined) {
+    budgets.weightedBucketTarget = validateWeightedBucketTargetSpec(
+      budObj['weightedBucketTarget'],
+      '/spec/budgets/weightedBucketTarget',
+      scrubber,
     );
   }
   budgets.scratchpadIntervalGenerations = scratchpadIntervalGenerations;
@@ -1116,8 +1304,10 @@ export function parseEvolutionCampaignDocument(
   const spec = createNullRecord<{
     taskpack: string;
     targetCellId: string;
+    evaluationMode?: EvolutionEvaluationMode;
     heldOutWorkloadId?: string;
     tracks?: readonly string[];
+    warmStartSeeds?: readonly EvolutionWarmStartSeed[];
     stages: EvolutionStagesSpec;
     population: EvolutionPopulationSpec;
     sampling: EvolutionSamplingSpec;
@@ -1128,8 +1318,10 @@ export function parseEvolutionCampaignDocument(
   }>();
   spec.taskpack = taskpack;
   spec.targetCellId = targetCellId;
+  if (evaluationMode !== undefined) spec.evaluationMode = evaluationMode;
   if (topHeldOutWorkloadId !== undefined) spec.heldOutWorkloadId = topHeldOutWorkloadId;
   if (tracks !== undefined) spec.tracks = tracks;
+  if (warmStartSeeds !== undefined) spec.warmStartSeeds = warmStartSeeds;
   spec.stages = stages;
   spec.population = population as EvolutionPopulationSpec;
   spec.sampling = sampling as EvolutionSamplingSpec;

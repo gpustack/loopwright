@@ -800,6 +800,14 @@ export async function exportEvolutionBundle(
     throw new EvolutionError('EVOLUTION_NOT_FOUND', `campaign "${options.campaignId}" not found`, '/campaignId');
   }
 
+  if ((campaign.manifest.spec.evaluationMode ?? 'benchmark-gate') === 'host-execution') {
+    throw new EvolutionError(
+      'EVOLUTION_ATTESTED_BUNDLE_FORBIDDEN_IN_HOST_MODE',
+      `attested evolution-bundle.v1 export is forbidden for host-execution campaign "${campaign.campaignId}"; use writeCampaignSnapshot instead`,
+      '/spec/evaluationMode',
+    );
+  }
+
   const hasReceiptVerifier =
     (typeof options.receiptSigningSecret === 'string' && options.receiptSigningSecret.length > 0)
     || typeof options.verifyReceiptSignature === 'function';

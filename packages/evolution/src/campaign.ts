@@ -80,11 +80,16 @@ import {
   type ReceiptSignatureVerifier,
 } from './bundle.js';
 import {
+  assertNoSymlinkPath,
+  readVerifiedRegularFileNoFollow,
+} from './bundle-fs.js';
+import {
   computeHypervolume,
   computeHypervolumeDelta,
   computeNicheKey,
   computeNsga2Ranking,
   computeObjectiveReferenceStats,
+  evaluateWeightedBucketTarget,
   scalarizeFitness,
 } from './pareto.js';
 import {
@@ -125,12 +130,16 @@ import {
 } from './team-supervisor.js';
 import {
   EvolutionError,
+  MAX_WARM_START_SEEDS,
+  WARM_START_SEED_MAX_BYTES,
   type CampaignClockSource,
   type CampaignLease,
   type CampaignRecord,
   type CampaignStagePhase,
   type DispatchManifestV1,
   type EvolutionCampaignManifest,
+  type EvolutionEvaluationMode,
+  type EvolutionWarmStartSeed,
   type IndividualMutationKind,
   type IndividualRecord,
   type IndividualStatus,
@@ -196,11 +205,45 @@ export interface CheckEvolutionCampaignResult {
   readonly manifestDigest: Digest;
   readonly taskpack: TaskpackManifest;
   readonly targetCellId: string;
+  readonly evaluationMode: EvolutionEvaluationMode;
   readonly modelIds: readonly string[];
   readonly stageMode: 'single-target' | 'specialist-then-portfolio';
   readonly specialistBucketIds: readonly string[];
   readonly portfolioHeldOutWorkloadId: string | null;
 }
+
+export interface WarmStartSeedCandidateDescriptor {
+  readonly id: string;
+  readonly codeSliceCasDigest: Digest;
+  readonly receipt: null;
+  readonly measuredBucketCount: 0;
+}
+
+export interface ResolvedWarmStartSeed extends WarmStartSeedCandidateDescriptor {
+  readonly bucketId: string | null;
+  readonly trackId: string | null;
+  readonly codeSlice: string;
+  readonly byteLength: number;
+  readonly status: 'unverified';
+  readonly paretoRank: null;
+}
+
+export interface GenerationCommittedEvent {
+  readonly campaignId: string;
+  readonly campaignRoot: string;
+  readonly generation: number;
+  readonly stagePhase: CampaignStagePhase;
+  readonly bucketId: string | null;
+  readonly evaluationsUsed: number;
+  readonly committedIndividualIds: readonly string[];
+  readonly paretoFrontierIds: readonly string[];
+  readonly earlyStoppedByRoofline: boolean;
+  readonly earlyStoppedByProxyTarget: boolean;
+}
+
+export type OnGenerationCommittedHook = (
+  event: GenerationCommittedEvent,
+) => Promise<void> | void;
 
 export interface CandidateProposalContext {
   readonly campaignId: string;
@@ -218,6 +261,7 @@ export interface CandidateProposalContext {
   readonly stagedParentFiles: readonly StagedParentContextFile[];
   readonly stagedScratchpadPath?: string | undefined;
   readonly portfolioSpecialists?: readonly IndividualRecord[] | undefined;
+  readonly warmStartSeed?: WarmStartSeedCandidateDescriptor | undefined;
 }
 
 export interface ScreenCandidateNoveltyOptions {
@@ -294,6 +338,7 @@ export interface CandidateEvaluationResult {
   readonly outputArtifacts?: readonly ArtifactRef[] | undefined;
   readonly stageABlobs?: readonly StageABlobPayload[] | undefined;
   readonly rawVerdictReceiptBytes?: Uint8Array | undefined;
+  readonly verdictReceiptCasDigest?: Digest | null | undefined;
   readonly evidenceDigest?: Digest | null | undefined;
   readonly childRunRelPath?: string | undefined;
   readonly runEvalReport?: RunEvalReport | undefined;
@@ -372,6 +417,7 @@ export interface RunEvolutionCampaignOptions {
   readonly receiptSigningSecret?: string | undefined;
   readonly verifyReceiptSignature?: ReceiptSignatureVerifier | undefined;
   readonly dispatchManifest?: DispatchManifestV1 | undefined;
+  readonly onGenerationCommitted?: OnGenerationCommittedHook | undefined;
   readonly scrubber?: SecretScrubber | undefined;
 }
 
@@ -396,6 +442,7 @@ export interface ResumeEvolutionCampaignOptions {
   readonly receiptSigningSecret?: string | undefined;
   readonly verifyReceiptSignature?: ReceiptSignatureVerifier | undefined;
   readonly dispatchManifest?: DispatchManifestV1 | undefined;
+  readonly onGenerationCommitted?: OnGenerationCommittedHook | undefined;
   readonly scrubber?: SecretScrubber | undefined;
 }
 
@@ -408,6 +455,7 @@ export interface RunEvolutionCampaignResult {
   readonly cascadeSoftStopsCount: number;
   readonly advisoryDecisions: readonly EvolutionaryAdvisoryDecision[];
   readonly earlyStoppedByRoofline: boolean;
+  readonly earlyStoppedByProxyTarget: boolean;
   readonly exportedBundle?: ExportEvolutionBundleResult | undefined;
 }
 
@@ -943,25 +991,28 @@ export async function checkEvolutionCampaign(
     }
   }
 
+  const evaluationMode: EvolutionEvaluationMode = manifest.spec.evaluationMode ?? 'benchmark-gate';
   const targetMatrix = taskpack.spec.target?.matrix ?? null;
   const targetCell = targetMatrix?.find(cell => cell.id === manifest.spec.targetCellId);
-  if (targetCell === undefined || targetCell.hardware === undefined) {
-    throw new EvolutionError(
-      'EVOLUTION_SCHEMA_INVALID',
-      `targetCellId "${manifest.spec.targetCellId}" must match a hardware target.matrix cell in taskpack "${taskpack.metadata.name}"`,
-      '/spec/targetCellId',
-    );
-  }
+  if (evaluationMode === 'benchmark-gate') {
+    if (targetCell === undefined || targetCell.hardware === undefined) {
+      throw new EvolutionError(
+        'EVOLUTION_SCHEMA_INVALID',
+        `targetCellId "${manifest.spec.targetCellId}" must match a hardware target.matrix cell in taskpack "${taskpack.metadata.name}"`,
+        '/spec/targetCellId',
+      );
+    }
 
-  const matchingBenchGates = taskpack.spec.verification.externalGates.filter(
-    g => g.implementation === 'benchmark-gate.v1' && g.targetCellId === manifest.spec.targetCellId,
-  );
-  if (matchingBenchGates.length === 0) {
-    throw new EvolutionError(
-      'EVOLUTION_SCHEMA_INVALID',
-      `taskpack "${taskpack.metadata.name}" must declare a benchmark-gate.v1 externalGate for targetCellId "${manifest.spec.targetCellId}"`,
-      '/spec/targetCellId',
+    const matchingBenchGates = taskpack.spec.verification.externalGates.filter(
+      g => g.implementation === 'benchmark-gate.v1' && g.targetCellId === manifest.spec.targetCellId,
     );
+    if (matchingBenchGates.length === 0) {
+      throw new EvolutionError(
+        'EVOLUTION_SCHEMA_INVALID',
+        `taskpack "${taskpack.metadata.name}" must declare a benchmark-gate.v1 externalGate for targetCellId "${manifest.spec.targetCellId}"`,
+        '/spec/targetCellId',
+      );
+    }
   }
 
   let specialistBucketIds: readonly string[] = Object.freeze([]);
@@ -1020,11 +1071,149 @@ export async function checkEvolutionCampaign(
     manifestDigest,
     taskpack,
     targetCellId: manifest.spec.targetCellId,
+    evaluationMode,
     modelIds,
     stageMode: manifest.spec.stages.mode,
     specialistBucketIds,
     portfolioHeldOutWorkloadId,
   });
+}
+
+/** Alias for `checkEvolutionCampaign`. */
+export const validateEvolutionCampaign = checkEvolutionCampaign;
+
+export interface ResolveWarmStartSeedsOptions {
+  readonly seeds: readonly EvolutionWarmStartSeed[];
+  readonly store: EvolutionCampaignStore;
+  readonly repositoryRoot?: string | undefined;
+  readonly scrubber?: SecretScrubber | undefined;
+}
+
+/**
+ * Load and validate `warmStartSeeds[]` (`<= 32` seeds, `<= 32 KiB` each, `O_NOFOLLOW`, secret-scrubbed)
+ * strictly as unverified Generation-0 source candidates (`receipt: null`, `measuredBucketCount: 0`,
+ * `status: 'unverified'`, `paretoRank: null`).
+ */
+export async function resolveWarmStartSeeds(
+  options: ResolveWarmStartSeedsOptions,
+): Promise<readonly ResolvedWarmStartSeed[]> {
+  const scrubber = options.scrubber ?? DEFAULT_CAMPAIGN_SCRUBBER;
+  if (!Array.isArray(options.seeds) || options.seeds.length > MAX_WARM_START_SEEDS) {
+    throw new EvolutionError(
+      'EVOLUTION_SCHEMA_INVALID',
+      `warmStartSeeds cannot exceed ${MAX_WARM_START_SEEDS} entries`,
+      '/spec/warmStartSeeds',
+    );
+  }
+
+  const seenIds = new Set<string>();
+  const resolved: ResolvedWarmStartSeed[] = [];
+  const baseRoot = options.repositoryRoot !== undefined ? resolve(options.repositoryRoot) : undefined;
+  let canonicalBaseRoot: string | undefined;
+  if (baseRoot !== undefined) {
+    await assertNoSymlinkPath(baseRoot, { checkLeaf: true, diagPath: '/repositoryRoot' });
+    canonicalBaseRoot = await realpath(baseRoot);
+  }
+
+  for (let i = 0; i < options.seeds.length; i++) {
+    const seed = options.seeds[i]!;
+    const sPath = `/spec/warmStartSeeds/${i}`;
+    if (seenIds.has(seed.id)) {
+      throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', `duplicate warmStartSeed id "${seed.id}"`, `${sPath}/id`);
+    }
+    seenIds.add(seed.id);
+
+    let rawBytes: Buffer;
+    let casDigest: Digest;
+
+    if (seed.sourcePath !== undefined) {
+      if (canonicalBaseRoot === undefined) {
+        throw new EvolutionError(
+          'EVOLUTION_SCHEMA_INVALID',
+          `warmStartSeed "${seed.id}" specifies sourcePath "${seed.sourcePath}" but repositoryRoot was not provided`,
+          `${sPath}/sourcePath`,
+        );
+      }
+      const absSeedPath = resolve(canonicalBaseRoot, seed.sourcePath);
+      if (absSeedPath !== canonicalBaseRoot && !absSeedPath.startsWith(`${canonicalBaseRoot}${sep}`)) {
+        throw new EvolutionError(
+          'EVOLUTION_SCHEMA_INVALID',
+          `warmStartSeed "${seed.id}" sourcePath escapes repositoryRoot`,
+          `${sPath}/sourcePath`,
+        );
+      }
+      await assertNoSymlinkPath(absSeedPath, { checkLeaf: true, diagPath: `${sPath}/sourcePath` });
+      rawBytes = await readVerifiedRegularFileNoFollow(absSeedPath, {
+        maxBytes: WARM_START_SEED_MAX_BYTES,
+        ...(seed.codeSliceCasDigest !== undefined ? { expectedSha256Hex: seed.codeSliceCasDigest.hex } : {}),
+      });
+      if (rawBytes.byteLength === 0) {
+        throw new EvolutionError(
+          'EVOLUTION_SCHEMA_INVALID',
+          `warmStartSeed "${seed.id}" source file is empty`,
+          `${sPath}/sourcePath`,
+        );
+      }
+      const written = await options.store.writeCasBlob(rawBytes);
+      casDigest = written.digest;
+    } else if (seed.codeSliceCasDigest !== undefined) {
+      rawBytes = await options.store.readCasBlob(seed.codeSliceCasDigest.hex, WARM_START_SEED_MAX_BYTES);
+      if (rawBytes.byteLength === 0) {
+        throw new EvolutionError(
+          'EVOLUTION_SCHEMA_INVALID',
+          `warmStartSeed "${seed.id}" CAS blob is empty`,
+          `${sPath}/codeSliceCasDigest`,
+        );
+      }
+      casDigest = seed.codeSliceCasDigest;
+    } else {
+      throw new EvolutionError(
+        'EVOLUTION_SCHEMA_INVALID',
+        `warmStartSeed "${seed.id}" must specify sourcePath or codeSliceCasDigest`,
+        sPath,
+      );
+    }
+
+    let codeSlice: string;
+    try {
+      codeSlice = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes);
+    } catch {
+      throw new EvolutionError(
+        'EVOLUTION_SCHEMA_INVALID',
+        `warmStartSeed "${seed.id}" is not valid UTF-8 text`,
+        sPath,
+      );
+    }
+    if (codeSlice.includes('\0')) {
+      throw new EvolutionError(
+        'EVOLUTION_SCHEMA_INVALID',
+        `warmStartSeed "${seed.id}" contains NUL byte`,
+        sPath,
+      );
+    }
+    if (scrubber.containsSecret(codeSlice)) {
+      throw new EvolutionError(
+        'SECRET_LEAK_DETECTED',
+        `secret material detected in warmStartSeed "${seed.id}"`,
+        sPath,
+      );
+    }
+
+    resolved.push(Object.freeze({
+      id: seed.id,
+      bucketId: seed.bucketId ?? null,
+      trackId: seed.trackId ?? null,
+      codeSlice,
+      codeSliceCasDigest: casDigest,
+      byteLength: rawBytes.byteLength,
+      receipt: null,
+      measuredBucketCount: 0 as const,
+      status: 'unverified' as const,
+      paretoRank: null,
+    }));
+  }
+
+  return Object.freeze(resolved);
 }
 
 /**
@@ -2121,6 +2310,7 @@ interface InternalDriverOptions {
   readonly receiptSigningSecret?: string | undefined;
   readonly verifyReceiptSignature?: ReceiptSignatureVerifier | undefined;
   readonly dispatchManifest?: DispatchManifestV1 | undefined;
+  readonly onGenerationCommitted?: OnGenerationCommittedHook | undefined;
   readonly scrubber: SecretScrubber;
 }
 
@@ -2211,15 +2401,71 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
   const advisoryDecisions: EvolutionaryAdvisoryDecision[] = [];
   const decisionBudget = new DecisionBudgetTracker();
   let earlyStoppedByRoofline = false;
+  let earlyStoppedByProxyTarget = false;
   let sequenceCounter = (await store.listIndividuals(campaignId)).length;
+  const evaluationMode: EvolutionEvaluationMode = manifest.spec.evaluationMode ?? 'benchmark-gate';
 
   const islandRunEvals = new Map<number, RunEvalReport[]>();
   const islandTrajectories = new Map<number, IslandTrajectoryEntry[]>();
 
   const defaultBenchGate = taskpack.spec.verification.externalGates.find(
     g => g.implementation === 'benchmark-gate.v1' && g.targetCellId === manifest.spec.targetCellId,
-  )!;
-  const defaultHeldOutWorkloadId = defaultBenchGate.heldOutWorkloadId!;
+  );
+  const defaultHeldOutWorkloadId = defaultBenchGate?.heldOutWorkloadId
+    ?? manifest.spec.heldOutWorkloadId
+    ?? 'host-default';
+
+  const resolvedWarmStartSeeds = manifest.spec.warmStartSeeds !== undefined && manifest.spec.warmStartSeeds.length > 0
+    ? await resolveWarmStartSeeds({
+      seeds: manifest.spec.warmStartSeeds,
+      store,
+      ...(opts.repositoryRoot !== undefined ? { repositoryRoot: opts.repositoryRoot } : {}),
+      scrubber,
+    })
+    : Object.freeze([]);
+
+  const checkWeightedBucketTargetMet = async (bucketId: string | null): Promise<boolean> => {
+    if (budgets.weightedBucketTarget === undefined) return false;
+    const stagePassed = await store.listIndividuals(campaignId, { status: ['passed'], bucketId });
+    for (const ind of stagePassed) {
+      const result = evaluateWeightedBucketTarget(
+        ind.bucketMetrics ?? [],
+        budgets.weightedBucketTarget,
+        { candidateStatus: ind.status },
+      );
+      if (result.earlyStoppedByProxyTarget) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const emitGenerationCommitted = async (params: {
+    readonly generation: number;
+    readonly stagePhase: CampaignStagePhase;
+    readonly bucketId: string | null;
+    readonly committedIndividualIds: readonly string[];
+  }): Promise<void> => {
+    if (opts.onGenerationCommitted === undefined) return;
+    const freshCamp = (await store.getCampaign(campaignId))!;
+    const passed = await store.listIndividuals(campaignId, { status: ['passed'], bucketId: params.bucketId });
+    const frontierIds = passed
+      .filter(ind => ind.paretoRank === 1)
+      .map(ind => ind.individualId)
+      .sort();
+    await opts.onGenerationCommitted(Object.freeze({
+      campaignId,
+      campaignRoot: store.campaignRoot,
+      generation: params.generation,
+      stagePhase: params.stagePhase,
+      bucketId: params.bucketId,
+      evaluationsUsed: freshCamp.evaluationsUsed,
+      committedIndividualIds: Object.freeze([...params.committedIndividualIds]),
+      paretoFrontierIds: Object.freeze(frontierIds),
+      earlyStoppedByRoofline,
+      earlyStoppedByProxyTarget,
+    }));
+  };
 
   const loadValidatedActiveTeamPatch = async (teamConfigId: string): Promise<TeamPatchV1 | undefined> => {
     const activeTeamRec = await store.getTeamConfig(teamConfigId);
@@ -2252,6 +2498,169 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
     readonly maxGenInclusive: number;
     readonly maxEvalsCeiling: number;
   }): Promise<'completed_stage' | 'paused' | 'budget_reached'> => {
+    // Generation 0: evaluate warmStartSeeds strictly as unverified prior source candidates
+    // (`receipt: null`, `measuredBucketCount: 0`) requiring live evaluation before status/Pareto rank.
+    const stageSeeds = resolvedWarmStartSeeds.filter(
+      seed => seed.bucketId === null || seed.bucketId === params.bucketId,
+    );
+    if (stageSeeds.length > 0 && params.startGen === 1) {
+      const priorStageInds = await store.listIndividuals(campaignId, { bucketId: params.bucketId });
+      const hasExistingGen0 = priorStageInds.some(ind => ind.generation === 0);
+      if (!hasExistingGen0) {
+        const campBeforeGen0 = (await store.getCampaign(campaignId))!;
+        const remainingForSeeds = Math.min(
+          budgets.maxEvaluations - campBeforeGen0.evaluationsUsed,
+          params.maxEvalsCeiling - campBeforeGen0.evaluationsUsed,
+        );
+        if (remainingForSeeds > 0) {
+          await store.updateCampaignProgress(lease, {
+            campaignId,
+            status: 'active',
+            stagePhase: params.stagePhase,
+            activeBucketId: params.bucketId,
+          });
+          const islandsList = await store.listIslands(campaignId);
+          const seedsToRun = stageSeeds.slice(0, remainingForSeeds);
+          const seedTasks = seedsToRun.map((seed, seedIdx) => async (): Promise<IndividualRecord | null> => {
+            if (opts.signal?.aborted) return null;
+            const isl = seedIdx % population.islands;
+            const islandRec = islandsList.find(item => item.islandId === isl)!;
+            const seqIdx = sequenceCounter;
+            sequenceCounter += 1;
+            const nonce = randomBytes(3).toString('hex');
+            const individualId = sanitizeRunId(
+              `ind-g0-seed-${seed.id}-${nonce}`,
+            );
+            const childRunDir = join(store.campaignRoot, 'runs', individualId);
+            await mkdir(childRunDir, { recursive: true, mode: 0o700 });
+
+            const arms = await store.listModelBanditArms(campaignId);
+            const modelPick = selectModelCandidate({
+              strategy: sampling.modelBandit,
+              modelIds,
+              arms,
+              sequenceIndex: seqIdx,
+            });
+            const trackId = seed.trackId ?? declaredTracks[0] ?? 'triton';
+            const currentCampRow = (await store.getCampaign(campaignId))!;
+            const activeTeamPatch = await loadValidatedActiveTeamPatch(islandRec.activeTeamConfigId);
+
+            const evalOutcome = await evaluator({
+              campaignId,
+              individualId,
+              islandId: isl,
+              generation: 0,
+              stagePhase: params.stagePhase,
+              bucketId: params.bucketId,
+              heldOutWorkloadId: params.heldOutWorkloadId,
+              modelId: modelPick.modelId,
+              trackId,
+              mutationKind: 'baseline',
+              teamConfigId: islandRec.activeTeamConfigId,
+              parents: Object.freeze([]),
+              stagedParentFiles: Object.freeze([]),
+              warmStartSeed: Object.freeze({
+                id: seed.id,
+                codeSliceCasDigest: seed.codeSliceCasDigest,
+                receipt: null,
+                measuredBucketCount: 0 as const,
+              }),
+              campaignRoot: store.campaignRoot,
+              childRunDir,
+              baseRevision: currentCampRow.baseRevision,
+              manifest,
+              taskpack,
+              ...(activeTeamPatch !== undefined ? { teamPatch: activeTeamPatch } : {}),
+              proposedCodeSlice: seed.codeSlice,
+              ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+            });
+
+            const codeCas = await store.writeCasBlob(
+              Buffer.from(evalOutcome.codeSlice.length > 0 ? evalOutcome.codeSlice : seed.codeSlice, 'utf8'),
+            );
+            let seedVrDigest: Digest | null = null;
+            if (evaluationMode !== 'host-execution' && evalOutcome.rawVerdictReceiptBytes !== undefined) {
+              seedVrDigest = (await store.writeCasBlob(evalOutcome.rawVerdictReceiptBytes)).digest;
+            }
+            const storedArtifacts: ArtifactRef[] = [];
+            if (evalOutcome.stageABlobs !== undefined && evalOutcome.stageABlobs.length > 0) {
+              for (const blob of evalOutcome.stageABlobs) {
+                const wb = await store.writeCasBlob(blob.bytes);
+                storedArtifacts.push({
+                  name: blob.name,
+                  digest: wb.digest,
+                  byteLength: wb.byteLength,
+                  ...(blob.mediaType !== undefined && blob.mediaType !== null ? { mediaType: blob.mediaType } : {}),
+                });
+              }
+            } else if (evalOutcome.outputArtifacts !== undefined) {
+              storedArtifacts.push(...evalOutcome.outputArtifacts);
+            }
+
+            const retainsInArchive = evalOutcome.status === 'passed' || evalOutcome.status === 'soft_passed';
+            const nicheKey = retainsInArchive
+              ? computeNicheKey(population.nicheAxes, evalOutcome.metrics, evalOutcome.hardwareDiagnostics)
+              : null;
+
+            return store.recordIndividual(lease, {
+              individualId,
+              campaignId,
+              islandId: isl,
+              generation: 0,
+              bucketId: params.bucketId,
+              teamConfigId: islandRec.activeTeamConfigId,
+              modelId: modelPick.modelId,
+              trackId,
+              mutationKind: 'baseline',
+              status: evalOutcome.status,
+              failureReason: evalOutcome.failureReason ?? null,
+              nicheKey,
+              paretoRank: evalOutcome.status === 'passed' ? 1 : (evalOutcome.status === 'soft_passed' ? 2 : null),
+              crowdingDistance: retainsInArchive ? 0 : null,
+              scalarFitness: retainsInArchive ? 0.5 : null,
+              countEvaluation: true,
+              codeSliceCasDigest: codeCas.digest,
+              evidenceDigest: evalOutcome.evidenceDigest ?? null,
+              verdictReceiptCasDigest: seedVrDigest,
+              outputArtifacts: storedArtifacts,
+              metrics: evalOutcome.metrics,
+              ...(evalOutcome.bucketMetrics !== undefined && evalOutcome.bucketMetrics.length > 0 ? { bucketMetrics: evalOutcome.bucketMetrics } : {}),
+              ...(evalOutcome.hardwareDiagnostics !== undefined ? { hardwareDiagnostics: evalOutcome.hardwareDiagnostics } : {}),
+              ...(evalOutcome.hardwareProvenance !== undefined ? { hardwareProvenance: evalOutcome.hardwareProvenance } : {}),
+              ...(evalOutcome.findings !== undefined ? { findings: evalOutcome.findings } : {}),
+            });
+          });
+
+          const rawSeedOutcomes = await runWithConcurrencyLimit(seedTasks, budgets.maxConcurrentEvaluations);
+          const seedInds = rawSeedOutcomes.filter((item): item is IndividualRecord => item !== null);
+          await refreshStageParetoArchive(store, lease, campaignId, params.bucketId, objectives);
+          if (opts.signal?.aborted) {
+            await store.updateCampaignProgress(lease, { campaignId, status: 'paused' });
+            return 'paused';
+          }
+          await store.updateCampaignProgress(lease, {
+            campaignId,
+            status: 'active',
+            stagePhase: params.stagePhase,
+            activeBucketId: params.bucketId,
+            currentGeneration: 0,
+          });
+          if (await checkWeightedBucketTargetMet(params.bucketId)) {
+            earlyStoppedByProxyTarget = true;
+          }
+          await emitGenerationCommitted({
+            generation: 0,
+            stagePhase: params.stagePhase,
+            bucketId: params.bucketId,
+            committedIndividualIds: seedInds.map(ind => ind.individualId),
+          });
+          if (earlyStoppedByProxyTarget) {
+            return 'completed_stage';
+          }
+        }
+      }
+    }
+
     for (let gen = params.startGen; gen <= params.maxGenInclusive; gen += 1) {
       if (opts.signal?.aborted) {
         await store.updateCampaignProgress(lease, { campaignId, status: 'paused' });
@@ -2275,6 +2684,11 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
           earlyStoppedByRoofline = true;
           return 'completed_stage';
         }
+      }
+
+      if (await checkWeightedBucketTargetMet(params.bucketId)) {
+        earlyStoppedByProxyTarget = true;
+        return 'completed_stage';
       }
 
       await store.updateCampaignProgress(lease, {
@@ -2654,7 +3068,7 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
           );
 
           let verdictReceiptCasDigest: Digest | null = null;
-          if (evalOutcome.rawVerdictReceiptBytes !== undefined) {
+          if (evaluationMode !== 'host-execution' && evalOutcome.rawVerdictReceiptBytes !== undefined) {
             const vrCas = await store.writeCasBlob(evalOutcome.rawVerdictReceiptBytes);
             verdictReceiptCasDigest = vrCas.digest;
           }
@@ -2710,7 +3124,7 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
             verdictReceiptCasDigest,
             outputArtifacts: storedArtifacts,
             metrics: evalOutcome.metrics,
-            ...(evalOutcome.bucketMetrics !== undefined ? { bucketMetrics: evalOutcome.bucketMetrics } : {}),
+            ...(evalOutcome.bucketMetrics !== undefined && evalOutcome.bucketMetrics.length > 0 ? { bucketMetrics: evalOutcome.bucketMetrics } : {}),
             ...(evalOutcome.hardwareDiagnostics !== undefined ? { hardwareDiagnostics: evalOutcome.hardwareDiagnostics } : {}),
             ...(evalOutcome.hardwareProvenance !== undefined ? { hardwareProvenance: evalOutcome.hardwareProvenance } : {}),
             ...(evalOutcome.findings !== undefined ? { findings: evalOutcome.findings } : {}),
@@ -2899,6 +3313,21 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
             generation: gen,
             scrubber,
           });
+        }
+      }
+
+      if (!anyPreemptedOnly) {
+        if (await checkWeightedBucketTargetMet(params.bucketId)) {
+          earlyStoppedByProxyTarget = true;
+        }
+        await emitGenerationCommitted({
+          generation: gen,
+          stagePhase: params.stagePhase,
+          bucketId: params.bucketId,
+          committedIndividualIds: slotOutcomes.map(s => s.individual.individualId),
+        });
+        if (earlyStoppedByProxyTarget) {
+          return 'completed_stage';
         }
       }
     }
@@ -3095,7 +3524,7 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
           Buffer.from(portfolioOutcome.codeSlice.length > 0 ? portfolioOutcome.codeSlice : '// portfolio\n', 'utf8'),
         );
         let vrDigest: Digest | null = null;
-        if (portfolioOutcome.rawVerdictReceiptBytes !== undefined) {
+        if (evaluationMode !== 'host-execution' && portfolioOutcome.rawVerdictReceiptBytes !== undefined) {
           vrDigest = (await store.writeCasBlob(portfolioOutcome.rawVerdictReceiptBytes)).digest;
         }
         const storedPortfolioArts: ArtifactRef[] = [];
@@ -3138,7 +3567,7 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
           verdictReceiptCasDigest: vrDigest,
           outputArtifacts: storedPortfolioArts,
           metrics: portfolioOutcome.metrics,
-          ...(portfolioOutcome.bucketMetrics !== undefined ? { bucketMetrics: portfolioOutcome.bucketMetrics } : {}),
+          ...(portfolioOutcome.bucketMetrics !== undefined && portfolioOutcome.bucketMetrics.length > 0 ? { bucketMetrics: portfolioOutcome.bucketMetrics } : {}),
           ...(portfolioOutcome.hardwareDiagnostics !== undefined ? { hardwareDiagnostics: portfolioOutcome.hardwareDiagnostics } : {}),
           ...(portfolioOutcome.hardwareProvenance !== undefined ? { hardwareProvenance: portfolioOutcome.hardwareProvenance } : {}),
           ...(portfolioOutcome.findings !== undefined ? { findings: portfolioOutcome.findings } : {}),
@@ -3159,6 +3588,15 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
           stagePhase: 'portfolio',
           activeBucketId: portfolioWorkloadId,
           currentGeneration: portfolioGen,
+        });
+        if (await checkWeightedBucketTargetMet(portfolioWorkloadId)) {
+          earlyStoppedByProxyTarget = true;
+        }
+        await emitGenerationCommitted({
+          generation: portfolioGen,
+          stagePhase: 'portfolio',
+          bucketId: portfolioWorkloadId,
+          committedIndividualIds: [portfolioId],
         });
       }
     }
@@ -3199,6 +3637,7 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
     cascadeSoftStopsCount,
     advisoryDecisions: Object.freeze(advisoryDecisions),
     earlyStoppedByRoofline,
+    earlyStoppedByProxyTarget,
     ...(exportedBundle !== undefined ? { exportedBundle } : {}),
   });
 }
@@ -3320,6 +3759,7 @@ export async function runEvolutionCampaign(
       ...(options.receiptSigningSecret !== undefined ? { receiptSigningSecret: options.receiptSigningSecret } : {}),
       ...(options.verifyReceiptSignature !== undefined ? { verifyReceiptSignature: options.verifyReceiptSignature } : {}),
       ...(options.dispatchManifest !== undefined ? { dispatchManifest: options.dispatchManifest } : {}),
+      ...(options.onGenerationCommitted !== undefined ? { onGenerationCommitted: options.onGenerationCommitted } : {}),
       scrubber,
     });
   } catch (err: unknown) {
@@ -3373,6 +3813,7 @@ export async function resumeEvolutionCampaign(
         cascadeSoftStopsCount: 0,
         advisoryDecisions: Object.freeze([]),
         earlyStoppedByRoofline: false,
+        earlyStoppedByProxyTarget: false,
       });
     }
 
@@ -3439,6 +3880,7 @@ export async function resumeEvolutionCampaign(
       ...(options.receiptSigningSecret !== undefined ? { receiptSigningSecret: options.receiptSigningSecret } : {}),
       ...(options.verifyReceiptSignature !== undefined ? { verifyReceiptSignature: options.verifyReceiptSignature } : {}),
       ...(options.dispatchManifest !== undefined ? { dispatchManifest: options.dispatchManifest } : {}),
+      ...(options.onGenerationCommitted !== undefined ? { onGenerationCommitted: options.onGenerationCommitted } : {}),
       scrubber,
     });
   } catch (err: unknown) {

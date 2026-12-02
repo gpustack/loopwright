@@ -1,7 +1,7 @@
 export { MemoryDiagnosticError, diagnostic, fail, digestEqual, canonical, hashDomain, digestBytes, storeDigestOf,
   incidentReferenceDigest, syntheticIncidentArtifact, memoryIdentifierPattern, hasControlCharacter, hardwareMemoryScopeSchema,
   memoryEntrySchema, memoryStoreIndexSchema, memoryProposalSchema, renderEntryMarkdown, serializeMemoryStoreIndex,
-  parseEntryMarkdown, unifiedFileDiff, MEMORY_STORE_DIGEST_DOMAIN, MEMORY_ENTRY_HEADER_FENCE } from './schema.js';
+  parseEntryMarkdown, unifiedFileDiff, MEMORY_STORE_DIGEST_DOMAIN, MEMORY_ENTRY_HEADER_FENCE, MEMORY_CREDENTIAL_PATTERNS } from './schema.js';
 export { MEMORY_ROOT, normalizeMemoryRoot, memoryDirectoryFor, forbiddenMemoryArtifactName, isMemoryManagedPath, emptyMemoryStoreIndex,
   loadMemoryStore, computeCodeFingerprint, compileScopePattern, matchScopePattern, entryFileBytes, projectMemoryStore,
   ensureMemoryDirectories } from './store.js';
@@ -17,7 +17,7 @@ export {
 } from './types.js';
 export { selectActiveMemory, bindMemorySnapshotToResource, memorySnapshotBindingMatches, memorySnapshotResourceId } from './selector.js';
 export { finalizeRunMemory, resolveSettledCycleContext, type ResolvedSettledCycleContext } from './finalizer.js';
-export { verifyMemoryProposal, verifyRebasedProposal } from './verifier.js';
+export { verifyMemoryProposal, verifyRebasedProposal, MEMORY_INJECTION_PATTERNS } from './verifier.js';
 export { applyMemoryProposalCAS } from './cas.js';
 export { evaluateCompactionPolicy, buildCompactionSummary, restoreFromCompactionLedger } from './compaction.js';
 export type { HardwareMemoryScope, MemoryEntryKind, MemoryEvidenceRef, MemoryEntryScope, MemoryEntrySourceRef, MemoryEntryValidity, MemoryEntry,

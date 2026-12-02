@@ -22,6 +22,15 @@ const WORKSPACE_PACKAGES = [
   'cli'
 ];
 
+const SDK_SHIMS = [
+  { exportKey: '.', fileBase: 'index', workspacePkg: '@loopwright/cli' },
+  { exportKey: './core', fileBase: 'core', workspacePkg: '@loopwright/core' },
+  { exportKey: './controller', fileBase: 'controller', workspacePkg: '@loopwright/controller' },
+  { exportKey: './evolution', fileBase: 'evolution', workspacePkg: '@loopwright/evolution' },
+  { exportKey: './memory', fileBase: 'memory', workspacePkg: '@loopwright/memory' },
+  { exportKey: './decisions', fileBase: 'decisions', workspacePkg: '@loopwright/decisions' }
+];
+
 const SEMVER_REGEX = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
 
 function copyNonSymlinkTree(src, dest) {
@@ -85,7 +94,18 @@ export function packNpmPackage(options = {}) {
   try {
     const pkgDir = join(stageRoot, 'package');
     mkdirSync(join(pkgDir, 'bin'), { recursive: true });
+    mkdirSync(join(pkgDir, 'sdk'), { recursive: true });
     mkdirSync(join(pkgDir, 'node_modules', '@loopwright'), { recursive: true });
+
+    const publishedExports = Object.fromEntries(
+      SDK_SHIMS.map(shim => [
+        shim.exportKey,
+        {
+          types: `./sdk/${shim.fileBase}.d.ts`,
+          import: `./sdk/${shim.fileBase}.js`
+        }
+      ])
+    );
 
     const publishedManifest = {
       name: '@gpustack/loopwright',
@@ -111,17 +131,18 @@ export function packNpmPackage(options = {}) {
       bin: {
         loopwright: './bin/loopwright.js'
       },
-      exports: {
-        '.': {
-          types: './node_modules/@loopwright/cli/dist/index.d.ts',
-          import: './node_modules/@loopwright/cli/dist/index.js'
-        }
-      },
+      exports: publishedExports,
       bundledDependencies,
       dependencies: sortedDependencies
     };
 
     writeFileSync(join(pkgDir, 'package.json'), `${JSON.stringify(publishedManifest, null, 2)}\n`, 'utf8');
+
+    for (const shim of SDK_SHIMS) {
+      const shimContent = `export * from '${shim.workspacePkg}';\n`;
+      writeFileSync(join(pkgDir, 'sdk', `${shim.fileBase}.js`), shimContent, 'utf8');
+      writeFileSync(join(pkgDir, 'sdk', `${shim.fileBase}.d.ts`), shimContent, 'utf8');
+    }
 
     const binScript = [
       '#!/usr/bin/env node',

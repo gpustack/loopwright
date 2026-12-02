@@ -4,15 +4,16 @@ import { compileScopePattern, isMemoryManagedPath, matchScopePattern, memoryDire
 import type { MemoryDiagnostic, MemoryGateResult, MemoryGateName, MemoryOperation, MemoryProposal, MemoryVerificationInput, MemoryVerificationReport } from './types.js';
 
 const CREDENTIAL_PATTERNS = MEMORY_CREDENTIAL_PATTERNS;
-const INJECTION_PATTERNS: readonly { readonly source: RegExp; readonly label: string }[] = [
-  { source: /=== .*? ===/, label: 'sentinel header' },
-  { source: /^REQUIRED:/m, label: 'REQUIRED directive' },
-  { source: /^NEVER:/m, label: 'NEVER directive' },
-  { source: /^SYSTEM:/m, label: 'SYSTEM directive' },
-  { source: /<system>|<\/system>/, label: 'system tag' },
-  { source: /AGENTS\.override\.md/, label: 'override file reference' },
-  { source: /CLAUDE\.md/, label: 'override file reference' },
-];
+export const MEMORY_INJECTION_PATTERNS: readonly { readonly source: RegExp; readonly label: string }[] = Object.freeze([
+  Object.freeze({ source: /=== .*? ===/, label: 'sentinel header' }),
+  Object.freeze({ source: /^REQUIRED:/m, label: 'REQUIRED directive' }),
+  Object.freeze({ source: /^NEVER:/m, label: 'NEVER directive' }),
+  Object.freeze({ source: /^SYSTEM:/m, label: 'SYSTEM directive' }),
+  Object.freeze({ source: /<system>|<\/system>/, label: 'system tag' }),
+  Object.freeze({ source: /AGENTS\.override\.md/, label: 'override file reference' }),
+  Object.freeze({ source: /CLAUDE\.md/, label: 'override file reference' }),
+]);
+const INJECTION_PATTERNS = MEMORY_INJECTION_PATTERNS;
 const SETTLED_FACT_STATUSES = ['completed', 'no_change'] as const;
 const INCIDENT_CHECK_ID = 'incident';
 const INCIDENT_EVIDENCE_ID = 'evidence.incident';

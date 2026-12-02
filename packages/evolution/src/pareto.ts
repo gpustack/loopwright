@@ -1,8 +1,12 @@
-import type { HardwareDiagnostics, MetricValue } from '@loopwright/core';
+import type { BucketMetricEntry, HardwareDiagnostics, MetricValue } from '@loopwright/core';
+import { validateWeightedBucketTargetSpec } from './schema.js';
 import {
   EvolutionError,
   type EvolutionNicheAxis,
+  type IndividualStatus,
   type ObjectiveDirectionSpec,
+  type WeightedBucketTargetScope,
+  type WeightedBucketTargetSpec,
 } from './types.js';
 
 export interface ParetoCandidateEntry {
@@ -621,4 +625,346 @@ export function computeMedianFitness(fitnessValues: readonly number[]): number {
     ? sorted[mid]!
     : (sorted[mid - 1]! + sorted[mid]!) / 2;
   return Object.is(median, -0) ? 0 : median;
+}
+
+// ---------------------------------------------------------------------------
+// Parity-Gated Weighted Bucket Proxy Target (`weightedBucketTarget`)
+// ---------------------------------------------------------------------------
+
+export type WeightedBucketTargetRefusalReason =
+  | 'COMPLETE_WIRE_ROWS_FALSE'
+  | 'CANDIDATE_NOT_PASSED'
+  | 'NO_MEASURED_BUCKETS'
+  | 'MISSING_REQUIRED_BUCKET'
+  | 'PARITY_FAILED'
+  | 'MAX_BUCKET_VALUE_EXCEEDED'
+  | 'TARGET_NOT_MET';
+
+export interface WeightedBucketRankInput {
+  readonly rankId: string | number;
+  readonly fixedOffset: number;
+  readonly scaleFactor?: number | undefined;
+  readonly bucketMetrics?: readonly BucketMetricEntry[] | undefined;
+  readonly weights?: Readonly<Record<string, number>> | undefined;
+  readonly fallbackValues?: Readonly<Record<string, number>> | undefined;
+}
+
+export interface WeightedBucketRankStageInput {
+  readonly stageId: string;
+  readonly ranks: readonly WeightedBucketRankInput[];
+}
+
+export interface EvaluateWeightedBucketTargetOptions {
+  readonly parityPassedByBucket?: Readonly<Record<string, boolean>> | undefined;
+  readonly completeWireRows?: boolean | undefined;
+  readonly fixedOffset?: number | undefined;
+  readonly scaleFactor?: number | undefined;
+  readonly candidateStatus?: IndividualStatus | undefined;
+  readonly rankStages?: readonly WeightedBucketRankStageInput[] | undefined;
+}
+
+export interface WeightedBucketContribution {
+  readonly bucketId: string;
+  readonly weight: number;
+  readonly value: number;
+  readonly source: 'measured' | 'fallback';
+  readonly parityPassed: boolean;
+}
+
+export interface WeightedBucketTargetEvaluationResult {
+  readonly met: boolean;
+  readonly earlyStoppedByProxyTarget: boolean;
+  readonly scope: WeightedBucketTargetScope;
+  readonly metric: string;
+  readonly units: string;
+  readonly weightedValue: number;
+  readonly targetValue: number;
+  readonly totalWeight: number;
+  readonly measuredBucketCount: number;
+  readonly fallbackBucketCount: number;
+  readonly parityPassed: boolean;
+  readonly maxObservedBucketValue: number;
+  readonly refusalReason: WeightedBucketTargetRefusalReason | null;
+  readonly bucketBreakdown: readonly WeightedBucketContribution[];
+}
+
+function indexMeasuredBuckets(
+  bucketMetrics: readonly BucketMetricEntry[],
+  metricKey: string,
+  diagPath: string,
+): ReadonlyMap<string, { readonly value: number; readonly parityMetric: number | undefined }> {
+  if (!Array.isArray(bucketMetrics)) {
+    throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'bucketMetrics must be an array', diagPath);
+  }
+  const map = new Map<string, { readonly value: number; readonly parityMetric: number | undefined }>();
+  for (let i = 0; i < bucketMetrics.length; i++) {
+    const entry = bucketMetrics[i]!;
+    if (entry === null || typeof entry !== 'object' || typeof entry.bucketId !== 'string' || entry.bucketId.length === 0) {
+      throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'invalid BucketMetricEntry', `${diagPath}/${i}`);
+    }
+    if (map.has(entry.bucketId)) {
+      throw new EvolutionError(
+        'EVOLUTION_SCHEMA_INVALID',
+        `duplicate bucketId "${entry.bucketId}" in bucketMetrics`,
+        `${diagPath}/${i}/bucketId`,
+      );
+    }
+    if (entry.metrics === null || typeof entry.metrics !== 'object') {
+      throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'bucket metrics must be an object', `${diagPath}/${i}/metrics`);
+    }
+    if (!Object.hasOwn(entry.metrics, metricKey)) continue;
+    const rawVal = entry.metrics[metricKey];
+    if (typeof rawVal !== 'number' || !Number.isFinite(rawVal) || Object.is(rawVal, -0) || rawVal < 0) {
+      throw new EvolutionError(
+        'EVOLUTION_SCHEMA_INVALID',
+        `bucket "${entry.bucketId}" metric "${metricKey}" must be a finite non-negative number`,
+        `${diagPath}/${i}/metrics/${metricKey}`,
+      );
+    }
+    let parityMetric: number | undefined;
+    if (Object.hasOwn(entry.metrics, 'parity_ok')) {
+      const rawParity = entry.metrics['parity_ok'];
+      if (typeof rawParity !== 'number' || (rawParity !== 0 && rawParity !== 1)) {
+        throw new EvolutionError(
+          'EVOLUTION_SCHEMA_INVALID',
+          `bucket "${entry.bucketId}" parity_ok must be 0 or 1`,
+          `${diagPath}/${i}/metrics/parity_ok`,
+        );
+      }
+      parityMetric = rawParity;
+    }
+    map.set(entry.bucketId, { value: rawVal, parityMetric });
+  }
+  return map;
+}
+
+function validateNonNegativeFinite(value: number, path: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || Object.is(value, -0) || value < 0) {
+    throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', `${path} must be a finite non-negative number`, path);
+  }
+  return value;
+}
+
+function validateScaleFactor(value: number, path: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || Object.is(value, -0) || value <= 0 || value > 1) {
+    throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', `${path} must be a finite number in (0, 1]`, path);
+  }
+  return value;
+}
+
+function resolveBucketParity(
+  bucketId: string,
+  measured: { readonly value: number; readonly parityMetric: number | undefined } | undefined,
+  parityOverride: Readonly<Record<string, boolean>> | undefined,
+  isRequired: boolean,
+): boolean {
+  const hasExplicit = parityOverride !== undefined && Object.hasOwn(parityOverride, bucketId);
+  const explicitOk = hasExplicit ? parityOverride[bucketId] === true : true;
+  if (measured === undefined) {
+    return isRequired ? false : explicitOk;
+  }
+  const metricOk = measured.parityMetric === undefined ? true : measured.parityMetric === 1;
+  return explicitOk && metricOk;
+}
+
+/**
+ * Pure parity-gated evaluator for `budgets.weightedBucketTarget`.
+ *
+ * Enforces:
+ * - finite non-negative weights (rejecting `-0`) with `sum(weights) > 0`;
+ * - positive finite `fallbackValues[b]` for every weighted bucket (unmeasured buckets never default to `0`);
+ * - `measuredBucketCount >= 1`;
+ * - candidate parity pass across all `requiredBucketIds` (all required buckets measured and parity-passing);
+ * - `completeWireRows !== false`;
+ * - optional `maxBucketValue` ceiling across weighted/required buckets;
+ * - optional multi-rank barrier `max_r` aggregation across `rankStages` for `joint_step` targets.
+ */
+export function evaluateWeightedBucketTarget(
+  bucketMetrics: readonly BucketMetricEntry[],
+  spec: WeightedBucketTargetSpec,
+  options: EvaluateWeightedBucketTargetOptions = {},
+): WeightedBucketTargetEvaluationResult {
+  const target = validateWeightedBucketTargetSpec(spec, '/weightedBucketTarget');
+  const measuredMap = indexMeasuredBuckets(bucketMetrics, target.metric, '/bucketMetrics');
+
+  const fixedOffset = options.fixedOffset !== undefined
+    ? validateNonNegativeFinite(options.fixedOffset, '/options/fixedOffset')
+    : 0;
+  const scaleFactor = options.scaleFactor !== undefined
+    ? validateScaleFactor(options.scaleFactor, '/options/scaleFactor')
+    : 1;
+
+  const requiredSet = new Set<string>(target.requiredBucketIds);
+  const sortedWeightBuckets = Object.keys(target.weights).sort();
+  const breakdown: WeightedBucketContribution[] = [];
+
+  let totalWeight = 0;
+  let weightedSum = 0;
+  let measuredBucketCount = 0;
+  let fallbackBucketCount = 0;
+  let maxObservedBucketValue = 0;
+  let anyMeasuredParityFailed = false;
+
+  for (const bucketId of sortedWeightBuckets) {
+    const weight = target.weights[bucketId]!;
+    totalWeight += weight;
+    const measured = measuredMap.get(bucketId);
+    const isRequired = requiredSet.has(bucketId);
+    const parityPassed = resolveBucketParity(bucketId, measured, options.parityPassedByBucket, isRequired);
+
+    let value: number;
+    let source: 'measured' | 'fallback';
+    if (measured !== undefined) {
+      value = measured.value;
+      source = 'measured';
+      measuredBucketCount += 1;
+      if (!parityPassed) anyMeasuredParityFailed = true;
+    } else {
+      value = target.fallbackValues[bucketId]!;
+      source = 'fallback';
+      fallbackBucketCount += 1;
+    }
+
+    if (weight > 0 || isRequired) {
+      if (value > maxObservedBucketValue) maxObservedBucketValue = value;
+    }
+    weightedSum += weight * value;
+    breakdown.push(Object.freeze({
+      bucketId,
+      weight,
+      value,
+      source,
+      parityPassed,
+    }));
+  }
+
+  // Check required buckets (including any requiredBucketId not in weights)
+  let missingRequiredBucket = false;
+  let requiredParityFailed = false;
+  for (const reqId of target.requiredBucketIds) {
+    const measured = measuredMap.get(reqId);
+    if (measured === undefined) {
+      missingRequiredBucket = true;
+      requiredParityFailed = true;
+      continue;
+    }
+    const reqParity = resolveBucketParity(reqId, measured, options.parityPassedByBucket, true);
+    if (!reqParity) {
+      requiredParityFailed = true;
+    }
+    if (!Object.hasOwn(target.weights, reqId)) {
+      measuredBucketCount += 1;
+      if (measured.value > maxObservedBucketValue) maxObservedBucketValue = measured.value;
+    }
+  }
+
+  let weightedValue = fixedOffset + scaleFactor * weightedSum;
+
+  // Optional multi-stage, multi-rank barrier `max_r` computation for `joint_step` targets
+  if (options.rankStages !== undefined) {
+    if (options.rankStages.length === 0) {
+      throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'rankStages must be non-empty when provided', '/options/rankStages');
+    }
+    let stageTotal = 0;
+    let rankMeasuredCount = 0;
+    for (let sIdx = 0; sIdx < options.rankStages.length; sIdx++) {
+      const stage = options.rankStages[sIdx]!;
+      const sPath = `/options/rankStages/${sIdx}`;
+      if (!Array.isArray(stage.ranks) || stage.ranks.length === 0) {
+        throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'each stage must contain >= 1 rank', `${sPath}/ranks`);
+      }
+      let stageMax = 0;
+      for (let rIdx = 0; rIdx < stage.ranks.length; rIdx++) {
+        const rank = stage.ranks[rIdx]!;
+        const rPath = `${sPath}/ranks/${rIdx}`;
+        const rFixed = validateNonNegativeFinite(rank.fixedOffset, `${rPath}/fixedOffset`);
+        const rScale = rank.scaleFactor !== undefined
+          ? validateScaleFactor(rank.scaleFactor, `${rPath}/scaleFactor`)
+          : 1;
+        const rWeights = rank.weights ?? target.weights;
+        const rFallbacks = rank.fallbackValues ?? target.fallbackValues;
+        const rMeasured = rank.bucketMetrics !== undefined
+          ? indexMeasuredBuckets(rank.bucketMetrics, target.metric, `${rPath}/bucketMetrics`)
+          : measuredMap;
+
+        const rWeightKeys = Object.keys(rWeights).sort();
+        if (rWeightKeys.length === 0) {
+          throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'rank weights must be non-empty', `${rPath}/weights`);
+        }
+        let rWeightSum = 0;
+        let rBucketSum = 0;
+        for (const bId of rWeightKeys) {
+          const w = validateNonNegativeFinite(rWeights[bId]!, `${rPath}/weights/${bId}`);
+          rWeightSum += w;
+          const fb = Object.hasOwn(rFallbacks, bId) ? rFallbacks[bId] : undefined;
+          if (typeof fb !== 'number' || !Number.isFinite(fb) || Object.is(fb, -0) || fb <= 0) {
+            throw new EvolutionError(
+              'EVOLUTION_SCHEMA_INVALID',
+              `rank missing positive finite fallback value for bucket "${bId}"`,
+              `${rPath}/fallbackValues/${bId}`,
+            );
+          }
+          const m = rMeasured.get(bId);
+          const v = m !== undefined ? m.value : fb;
+          if (m !== undefined) {
+            rankMeasuredCount += 1;
+            const pOk = resolveBucketParity(bId, m, options.parityPassedByBucket, requiredSet.has(bId));
+            if (!pOk) anyMeasuredParityFailed = true;
+          }
+          if (w > 0 && v > maxObservedBucketValue) maxObservedBucketValue = v;
+          rBucketSum += w * v;
+        }
+        if (!Number.isFinite(rWeightSum) || rWeightSum <= 0) {
+          throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'rank weights sum must be > 0', `${rPath}/weights`);
+        }
+        const rankStepVal = rFixed + rScale * rBucketSum;
+        if (rankStepVal > stageMax) stageMax = rankStepVal;
+      }
+      stageTotal += stageMax;
+    }
+    weightedValue = stageTotal;
+    if (rankMeasuredCount > measuredBucketCount) {
+      measuredBucketCount = rankMeasuredCount;
+    }
+  }
+
+  const normalizedWeightedValue = Object.is(weightedValue, -0) ? 0 : weightedValue;
+  const normalizedMaxObserved = Object.is(maxObservedBucketValue, -0) ? 0 : maxObservedBucketValue;
+  const parityPassed = !missingRequiredBucket && !requiredParityFailed && !anyMeasuredParityFailed;
+
+  let refusalReason: WeightedBucketTargetRefusalReason | null = null;
+  if (options.completeWireRows === false) {
+    refusalReason = 'COMPLETE_WIRE_ROWS_FALSE';
+  } else if (options.candidateStatus !== undefined && options.candidateStatus !== 'passed') {
+    refusalReason = 'CANDIDATE_NOT_PASSED';
+  } else if (measuredBucketCount < 1) {
+    refusalReason = 'NO_MEASURED_BUCKETS';
+  } else if (missingRequiredBucket) {
+    refusalReason = 'MISSING_REQUIRED_BUCKET';
+  } else if (!parityPassed) {
+    refusalReason = 'PARITY_FAILED';
+  } else if (target.maxBucketValue !== undefined && normalizedMaxObserved > target.maxBucketValue) {
+    refusalReason = 'MAX_BUCKET_VALUE_EXCEEDED';
+  } else if (normalizedWeightedValue > target.targetValue) {
+    refusalReason = 'TARGET_NOT_MET';
+  }
+
+  const met = refusalReason === null;
+
+  return Object.freeze({
+    met,
+    earlyStoppedByProxyTarget: met,
+    scope: target.scope,
+    metric: target.metric,
+    units: target.units,
+    weightedValue: normalizedWeightedValue,
+    targetValue: target.targetValue,
+    totalWeight: Object.is(totalWeight, -0) ? 0 : totalWeight,
+    measuredBucketCount,
+    fallbackBucketCount,
+    parityPassed,
+    maxObservedBucketValue: normalizedMaxObserved,
+    refusalReason,
+    bucketBreakdown: Object.freeze(breakdown),
+  });
 }
