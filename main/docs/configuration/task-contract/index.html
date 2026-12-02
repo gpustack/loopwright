@@ -239,6 +239,11 @@
       
     
   
+    
+    
+      
+    
+  
 
 
 <details class="nav-section" >
@@ -256,6 +261,12 @@
         
           
           <a title="Managed Controller" href="/loopwright/main/docs/walkthroughs/managed-controller/" >Managed Controller</a>
+        
+      
+        
+        
+          
+          <a title="Managed Controller in Isolated Host" href="/loopwright/main/docs/walkthroughs/managed-controller-in-isolated-host/" >Managed Controller in Isolated Host</a>
         
       
         
@@ -287,6 +298,11 @@
     
       
         
+      
+    
+  
+    
+    
       
     
   
@@ -351,6 +367,12 @@
         
           
           <a title="Evolution Campaign" href="/loopwright/main/docs/configuration/evolution-campaign/" >Evolution Campaign</a>
+        
+      
+        
+        
+          
+          <a title="Campaign Snapshots" href="/loopwright/main/docs/configuration/campaign-snapshots/" >Campaign Snapshots</a>
         
       
     
@@ -528,8 +550,9 @@
 </table>
 <h2 id="roles-and-steps">Roles and steps</h2>
 <ul>
-<li><strong>Roles (<code>1..64</code>)</strong>: Bind <code>adapter</code> (<code>pi</code> or <code>delegated</code>), <code>provider</code>, <code>model</code>, <code>thinking</code>, <code>tools</code>, and optional <code>resourceIds</code> (see <a href="/loopwright/main/docs/configuration/taskpack/#model-configuration">Model configuration</a>
-).</li>
+<li><strong>Roles (<code>1..64</code>)</strong>: Bind <code>adapter</code> (<code>pi</code>, <code>delegated</code>, or <code>exec</code>), <code>provider</code>, <code>model</code>, <code>thinking</code>, <code>tools</code>, and optional <code>resourceIds</code> (see <a href="/loopwright/main/docs/configuration/controller-and-registry/#role-and-runtime-profiles">Controller and Registry</a>
+ and <a href="/loopwright/main/docs/configuration/taskpack/#model-configuration">Model configuration</a>
+). Plans cannot mix <code>exec</code> with <code>pi</code> or <code>delegated</code> roles.</li>
 <li><strong>Steps (<code>1..256</code> acyclic nodes)</strong>: <code>agent</code> steps bind a <code>roleId</code>; <code>check</code> steps set <code>roleId: null</code>. Optional <code>onRework: { rejectTo, maxReworks }</code> resets an ancestor (<code>1..8</code> times).</li>
 </ul>
 <h3 id="handoff-selectors">Handoff selectors</h3>
@@ -607,7 +630,12 @@
 			<tr>
 					<td><code>local_execution</code></td>
 					<td>Isolated host verifier worker</td>
-					<td>Scoped to current host (<code>json-artifact.v1</code>, <code>scope.v1</code>, <code>command.v1</code>)</td>
+					<td>Scoped to current host (<code>json-artifact.v1</code>, <code>scope.v1</code>, Taskpack <code>command.v1</code>)</td>
+			</tr>
+			<tr>
+					<td><code>host_execution</code></td>
+					<td>Managed Controller <code>command.v1</code> (<code>direct</code>)</td>
+					<td>Host isolation attested by <code>TrustedRegistry</code>; runs under controller UID</td>
 			</tr>
 			<tr>
 					<td><code>external_service</code></td>
@@ -626,6 +654,8 @@
 <ul>
 <li><strong>Metric thresholds</strong>: <code>metricThresholds[]</code> (<code>0..32</code>) enforces <code>bounds</code> or <code>comparative</code> (<code>min_ratio</code>/<code>max_ratio</code>/<code>max_delta</code>) rules across optional <code>bucketScope</code>.</li>
 <li><strong>Physical provenance</strong>: <code>hardware_execution</code> requires <code>hardwareProvenance</code> with <code>probeKind: 'physical'</code> unless <code>allowSyntheticHardwareProbe: true</code>, failing closed on mismatch (<code>hardware_provenance_mismatch</code>, <code>metric_threshold_failed</code>).</li>
+<li><strong>Provenance isolation</strong>: Optional <code>hardwareProvenance.isolation</code> (<code>docker</code> | <code>host_attested</code>) marks receipt isolation; absent marks pre-field Docker receipts. <code>benchmark-gate.v1</code> accepts <code>docker</code> and refuses <code>host_attested</code> fail-closed.</li>
+<li><strong>Host-attested gate</strong>: Evolution export, check, and import refuse <code>host_attested</code> without <code>--allow-host-attested</code>. No worker emits <code>host_attested</code> in this version because <code>deviceOwnership: host</code> and <code>runner inline</code> remain unimplemented after <code>namespaces_blocked</code>.</li>
 </ul>
 <nav class="reading-footer" aria-label="Further reading">
     <section>

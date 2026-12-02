@@ -111,11 +111,11 @@ Strict `contractSchema` validation (`<= 1 MiB` input) requires `apiVersion`, `ki
 | `spec.scope.writable` / `protected` | Yes | `1..128` / `0..128` globs | Relative path globs; protected overrides writable |
 | `trustedContext.revision` / `discovery` | Yes | `1..128` chars / `'disabled'` | Pinned context revision with runtime prompt discovery disabled |
 | `trustedContext.resources[]` | Yes | `0..128` items (`<= 1 MiB` total) | `{ id, kind: 'instruction'\|'skill'\|'document', path, digest: { algorithm: 'sha256', hex }, when? }` |
-| `spec.roles[]` | Yes | `1..64` roles | `{ id, adapter: 'pi'\|'delegated', provider, model, thinking, tools (0..128), resourceIds? (0..128) }` |
+| `spec.roles[]` | Yes | `1..64` roles | `{ id, adapter: 'pi'\|'delegated'\|'exec', provider, model, thinking, tools (0..128), resourceIds? (0..128) }` |
 | `spec.steps[]` | Yes | `1..256` nodes (`<= 2048` edges, `<= 256` checkpoints) | `{ id, kind: 'agent'\|'check', uses, roleId, dependsOn, onRework?, handoffs? }` |
 | `spec.budgets.*` | Yes | Positive ints (`<= parent`) | `wallTimeMs`, `totalTokens`, `perCallOutputTokens` (`<= 262144`), `maxModelCalls`, `maxConcurrency`, repair/retry caps, `enforcement.*` (7 keys) |
 | `spec.budgets.overlay` | No | `maxFiles: 1..16384`, `maxBytes: 1024..16 GiB` | Optional candidate overlay limits (default `128` files / `4 MiB`) |
-| `spec.acceptance.required` / `checks` | Yes | `1..256` IDs / `1..256` check objects | `{ id, allowedEvidenceLevels (1..5), targetCellId?, allowSyntheticHardwareProbe?, metricThresholds? (0..32) }` |
+| `spec.acceptance.required` / `checks` | Yes | `1..256` IDs / `1..256` check objects | `{ id, allowedEvidenceLevels (1..6, incl. host_execution), targetCellId?, allowSyntheticHardwareProbe?, metricThresholds? (0..32) }` |
 
 ### Activation and handoff selectors
 
@@ -141,7 +141,7 @@ Strict `contractSchema` validation (`<= 1 MiB` input) requires `apiVersion`, `ki
 | `hardware.maxRegisterCount` / `maxLocalSpillBytes` | No | Safe integer (`>= 0`) | Stage A register and local spill ceilings (`STAGE_A_STATIC_AUDIT_FAILED`) |
 | `metricThresholds[]` | No | `0..32` `bounds` or `comparative` | `bounds`: `{ metric, min?, max? }`; `comparative`: `min_ratio\|max_ratio\|max_delta`; optional `bucketScope` |
 
-- **`hardwareProvenance` fields**: Passing `hardware_execution` `Evidence` requires `targetCellId`, `probeKind: 'physical' | 'synthetic_fixture'`, `vendor`, `deviceModel`, `accelerator`, `isolationMode`, `deviceCount`, `driverVersion`, `runtimeVersion`, `topology?`, `workloadDigest`, and `clockLockMode: 'locked' | 'unlocked' | 'unknown'`. `evaluateAcceptance` requires `probeKind: 'physical'` unless `allowSyntheticHardwareProbe: true` (`hardware_provenance_mismatch`, `metric_threshold_failed`).
+- **`hardwareProvenance` fields**: Passing `hardware_execution` `Evidence` requires `targetCellId`, `probeKind: 'physical' | 'synthetic_fixture'`, `vendor`, `deviceModel`, `accelerator`, `isolationMode`, `deviceCount`, `driverVersion`, `runtimeVersion`, `topology?`, `isolation?: 'docker' | 'host_attested'`, `workloadDigest`, and `clockLockMode: 'locked' | 'unlocked' | 'unknown'`. `benchmark-gate.v1` refuses `host_attested` fail-closed; evolution export/check/import requires `--allow-host-attested`.
 
 ## EvolutionCampaign bounds
 

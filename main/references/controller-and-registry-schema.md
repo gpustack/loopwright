@@ -16,17 +16,18 @@ Machine-readable field, bound, enum, interpolation, and hook dictionary for `Tru
 
 ## Registry and handlers
 
-Store `TrustedRegistry` (`registry.yaml`, `metadata.name` `1..64` chars) outside `cwd`, outside `dirname(controller.yaml)`, and outside `--repo` (`REGISTRY_UNTRUSTED` otherwise). Top-level `spec` requires `version: 1`, `resourceVersion`, `handlers`, `roleProfiles`, `resources`, `runtimeProfiles`, `credentialBindings`, and `environmentBindings`; `gateEndpoints` and `publicationEndpoints` are optional (`0..16` items).
+Store `TrustedRegistry` (`registry.yaml`, `metadata.name` `1..64` chars) outside `cwd`, outside `dirname(controller.yaml)`, and outside `--repo` (`REGISTRY_UNTRUSTED` otherwise). Top-level `spec` requires `version: 1`, `resourceVersion`, `handlers`, `roleProfiles`, `resources`, `runtimeProfiles`, `credentialBindings`, and `environmentBindings`; `host` (`localChecks: { backend: 'direct' }`), `gateEndpoints`, and `publicationEndpoints` (`0..16`) are optional.
 
 | Implementation | `kind` | Required `capabilities` | Required `parameters` keys |
 | --- | --- | --- | --- |
 | `pi.agent.v1` | `agent` | `['pi']` | `prompt` (string), `purpose` (`'task'` or `'review'`) |
-| `pi.compact.v1` | `agent` | `['pi', 'compaction']` | `{}` (empty mapping; cannot target delegated roles) |
+| `pi.compact.v1` | `agent` | `['pi', 'compaction']` | `{}` (empty mapping; cannot target delegated or `exec` roles) |
 | `scope.v1` | `check` | `['inert_bytes', 'read_only']` | `checkId` (identifier or `null` for implicit guard) |
 | `json-artifact.v1` | `check` | `['inert_bytes', 'read_only']` | `checkId`, `path`, `required` (key list), `equals` (scalar map) |
 | `json-keys-guard.v1` | `check` | `['inert_bytes', 'read_only']` | `checkId`, `path`, `allowedPointers` (JSON pointer list) |
 | `line-section-guard.v1` | `check` | `['inert_bytes', 'read_only']` | `checkId`, `path`, `startMarker`, `endMarker` |
 | `no-change.v1` | `check` | `['inert_bytes', 'read_only']` | `checkId` (identifier or `null` for implicit comparison) |
+| `command.v1` | `check` | `['host_execution']` | `checkId`, `script`, `args`, `env`, `toolchainPaths`, `timeoutMs` (`1000..3600000`; requires `host.localChecks.backend: direct`) |
 | `gate.v1` | `check` | `['external_service', 'read_only']` | `checkId`, `endpointRef` (`gateEndpoints[].id`), `gateId` |
 | `benchmark-gate.v1` | `check` | `['hardware_execution', 'read_only']` | `checkId`, `endpointRef`, `gateId`, `heldOutWorkloadId`, optional `maxPreemptions` (`0..16`) |
 
@@ -34,15 +35,16 @@ Store `TrustedRegistry` (`registry.yaml`, `metadata.name` `1..64` chars) outside
 
 ### Role and runtime fields
 
-`roleProfiles[]` accepts `adapter: 'pi'` or `'delegated'`. Secret-free delegated profiles set `runtimeRef: null`, `providerCredentialRef: null`, and `mcp: null`, defaulting `context` to `DEFAULT_DELEGATED_CONTEXT`. Unattended `run`/`resume` refuse active or parked delegated roles (`CAPABILITY_UNSUPPORTED`). `ControllerConfig.spec.profiles.roles[]` accepts optional `selection` (`provider`, `model`, `thinking`); CLI `--role-model` takes precedence and persists in `run.json`.
+`roleProfiles[]` accepts `adapter: 'pi'`, `'delegated'`, or `'exec'`. Delegated and `exec` profiles set `runtimeRef: null`, `providerCredentialRef: null`, and `mcp: null`. Unattended `run`/`resume` admit all-`exec` plans (refusing mixed plans with `CONFIG_SCHEMA`) and refuse delegated roles; `step` refuses `exec` plans (`CAPABILITY_UNSUPPORTED`). `ControllerConfig.spec.profiles.roles[]` accepts optional `selection`; `--role-model` takes precedence.
 
 | Field path | Required | Values and bounds | Meaning |
 | --- | --- | --- | --- |
 | `roleProfiles[].id` | Yes | Identifier (`1..64` chars) | Unique role profile ID referenced by `ControllerConfig` |
 | `roleProfiles[].selection` | Yes | `{ provider, model, thinking, api, customProvider? }` | `thinking`: `off..max`; `api`: `anthropic-messages`, `openai-completions`, `openai-responses` |
 | `roleProfiles[].tools` | Yes | Subset of `read`, `write`, `edit`, `bash`, `codemode`, `mcp__workspace__read_file` | Host-approved tool ceiling for bound task roles |
-| `roleProfiles[].runtimeRef` | Yes | `runtimeProfiles[].id` or `null` for delegated | Binds a Pi role to a verified runtime identity |
+| `roleProfiles[].runtimeRef` | Yes | `runtimeProfiles[].id`, or `null` for `delegated`/`exec` | Binds a Pi role to a verified runtime identity |
 | `roleProfiles[].providerCredentialRef` | Yes | `credentialBindings[].id` or `null` | Selects the `provider` credential injected into the broker |
+| `roleProfiles[].exec` | Conditional | `command` (`1..64`, abs `[0]`), `args?`, `env?`, `credentialRefs?`, `timeoutMs` (`1..3600000`), `captureBytes?` | Required when `adapter: 'exec'`; `captureBytes`: `1024..1048576` (default `65536`) |
 | `roleProfiles[].limits` | No | Positive integer map | Optional `promptBytes`, `responseBytes`, `toolArgsBytes`, `toolResultBytes`, `sessionBytes`, `fileBytes`, `candidateEntries`, `toolWallMs` |
 | `runtimeProfiles[].id` | Yes | Identifier (`1..64` chars) | Unique runtime profile ID |
 | `runtimeProfiles[].dockerExecutable` / `dockerSocket` | Yes | Absolute host paths | Verified container binary and UNIX socket paths |
@@ -71,7 +73,7 @@ Secrets resolve in memory into a `CredentialVault` (`vault.assertClean` aborts i
 | Field path | Required | Values and bounds | Meaning |
 | --- | --- | --- | --- |
 | `credentialBindings[].id` | Yes | Identifier (`1..64` chars) | Unique credential ID referenced by profiles or endpoints |
-| `credentialBindings[].consumer` | Yes | `'provider'` \| `'mcp'` \| `'gate'` \| `'publisher'` | Subsystem restriction for resolved secret |
+| `credentialBindings[].consumer` | Yes | `'provider'` \| `'mcp'` \| `'gate'` \| `'publisher'` \| `'exec'` | Subsystem restriction for resolved secret |
 | `credentialBindings[].destinationRef` | Yes | Identifier (`1..64` chars) | Target service identifier bound to the credential |
 | `credentialBindings[].environmentNames` | Yes | Env var list (`[A-Za-z_][A-Za-z0-9_]*`) | Host environment variables permitted inside `template` |
 | `credentialBindings[].template` | Yes | Template string (`${ENV_VAR}`) | Secret assembly pattern matched identically in `ControllerConfig.spec.credentials` |

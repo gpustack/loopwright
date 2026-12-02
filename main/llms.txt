@@ -2,7 +2,7 @@
 
 > Loopwright is a TypeScript harness and GitHub Action/App control plane for bounded, verified work.
 
-Documentation version: main. Source revision: a43ee9184bbd07bd75cc0975b4a9116639cd8e0d.
+Documentation version: main. Source revision: f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b.
 These pages come from the repository's docs/ sources. For version-specific behavior, use the
 documentation and code for your release. This index routes questions; follow its links for evidence.
 
@@ -22,6 +22,7 @@ documentation and code for your release. This index routes questions; follow its
 
 - [Declarative Taskpack](https://docs.gpustack.ai/loopwright/main/docs/walkthroughs/declarative-taskpack/index.md): Author or migrate a single-file repository taskpack
 - [Managed Controller](https://docs.gpustack.ai/loopwright/main/docs/walkthroughs/managed-controller/index.md): Configure out-of-repo registries, contracts, and CLI runs
+- [Managed Controller in Isolated Host](https://docs.gpustack.ai/loopwright/main/docs/walkthroughs/managed-controller-in-isolated-host/index.md): Run `command.v1` checks and `exec` roles unattended inside an isolated host
 - [Evolutionary Campaign](https://docs.gpustack.ai/loopwright/main/docs/walkthroughs/evolutionary-campaign/index.md): Run bounded island optimization with hardware gates and bundle export
 
 ## Configuration
@@ -32,6 +33,7 @@ documentation and code for your release. This index routes questions; follow its
 - [Sandbox Backends](https://docs.gpustack.ai/loopwright/main/docs/configuration/sandbox-backends/index.md): Select OS or container sandboxes and required capabilities
 - [Decision Routing](https://docs.gpustack.ai/loopwright/main/docs/configuration/decision-routing/index.md): Configure advisory routing policies, providers, and thresholds
 - [Evolution Campaign](https://docs.gpustack.ai/loopwright/main/docs/configuration/evolution-campaign/index.md): Configure stages, islands, objectives, budgets, teamEvolution, and export
+- [Campaign Snapshots](https://docs.gpustack.ai/loopwright/main/docs/configuration/campaign-snapshots/index.md): Export, verify, and import portable campaign-snapshot.v1 archives
 
 ## Reference
 
@@ -44,16 +46,17 @@ documentation and code for your release. This index routes questions; follow its
 
 ## Optional
 
-- [Repository navigation](https://github.com/gpustack/loopwright/blob/a43ee9184bbd07bd75cc0975b4a9116639cd8e0d/docs/README.md): Module relationships, design records, code entry points and applicable skills for contributors.
-- [Development and Verification](https://github.com/gpustack/loopwright/blob/a43ee9184bbd07bd75cc0975b4a9116639cd8e0d/docs/development.md): Build, test, lint, and verify workspace changes
-- [Workspace Internals and Boundaries](https://github.com/gpustack/loopwright/blob/a43ee9184bbd07bd75cc0975b4a9116639cd8e0d/docs/contribute/internals.md): Navigate package layers, code ownership, and invariants
-- [Canonical Identity and Digests](https://github.com/gpustack/loopwright/blob/a43ee9184bbd07bd75cc0975b4a9116639cd8e0d/docs/contribute/identity.md): Implement RFC 8785 JCS canonicalization and SHA-256 digests
-- [Verification Evidence and Authority](https://github.com/gpustack/loopwright/blob/a43ee9184bbd07bd75cc0975b4a9116639cd8e0d/docs/contribute/evidence.md): Implement independent check hooks and HMAC gate receipts
-- [Persistent Local State Store](https://github.com/gpustack/loopwright/blob/a43ee9184bbd07bd75cc0975b4a9116639cd8e0d/docs/contribute/state.md): Implement SQLite WAL lease fencing and monotonic clock guards
-- [Isolated Pi Runtime Adapter](https://github.com/gpustack/loopwright/blob/a43ee9184bbd07bd75cc0975b4a9116639cd8e0d/docs/contribute/pi-adapter.md): Implement isolated Pi sessions, brokers, and secret scrubbing
-- [Runner Taskpack and Offline Parity](https://github.com/gpustack/loopwright/blob/a43ee9184bbd07bd75cc0975b4a9116639cd8e0d/docs/contribute/runner-taskpack.md): Maintain runner parity and frozen taskpack fixtures
-- [Reviewed Memory and CAS Compaction](https://github.com/gpustack/loopwright/blob/a43ee9184bbd07bd75cc0975b4a9116639cd8e0d/docs/contribute/memory.md): Implement CAS reviewed memory proposals and compaction
-- [GitHub App Control Plane Internals](https://github.com/gpustack/loopwright/blob/a43ee9184bbd07bd75cc0975b4a9116639cd8e0d/docs/contribute/github-app-internals.md): Implement webhook verification, intake gates, and compilation
-- [Capability Closure Matrix and Failure Semantics](https://github.com/gpustack/loopwright/blob/a43ee9184bbd07bd75cc0975b4a9116639cd8e0d/docs/contribute/closure-matrix.md): Maintain capability closure ledger and failure injection suites
-- [ADR 0001: Local State Authority](https://github.com/gpustack/loopwright/blob/a43ee9184bbd07bd75cc0975b4a9116639cd8e0d/docs/contribute/adr/0001-local-state-authority.md): Record the fenced local SQLite authority decision
-- [ADR 0002: Isolated Pi SDK](https://github.com/gpustack/loopwright/blob/a43ee9184bbd07bd75cc0975b4a9116639cd8e0d/docs/contribute/adr/0002-isolated-pi-sdk.md): Record the isolated Pi runtime boundary decision
+- [Repository navigation](https://github.com/gpustack/loopwright/blob/f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b/docs/README.md): Module relationships, design records, code entry points and applicable skills for contributors.
+- [Development and Verification](https://github.com/gpustack/loopwright/blob/f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b/docs/development.md): Build, test, lint, and verify workspace changes
+- [Workspace Internals and Boundaries](https://github.com/gpustack/loopwright/blob/f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b/docs/contribute/internals.md): Navigate package layers, code ownership, and invariants
+- [Canonical Identity and Digests](https://github.com/gpustack/loopwright/blob/f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b/docs/contribute/identity.md): Implement RFC 8785 JCS canonicalization and SHA-256 digests
+- [Verification Evidence and Authority](https://github.com/gpustack/loopwright/blob/f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b/docs/contribute/evidence.md): Implement independent check hooks and HMAC gate receipts
+- [Persistent Local State Store](https://github.com/gpustack/loopwright/blob/f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b/docs/contribute/state.md): Implement SQLite WAL lease fencing and monotonic clock guards
+- [Isolated Pi Runtime Adapter](https://github.com/gpustack/loopwright/blob/f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b/docs/contribute/pi-adapter.md): Implement isolated Pi sessions, brokers, and secret scrubbing
+- [Runner Taskpack and Offline Parity](https://github.com/gpustack/loopwright/blob/f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b/docs/contribute/runner-taskpack.md): Maintain runner parity and frozen taskpack fixtures
+- [Reviewed Memory and CAS Compaction](https://github.com/gpustack/loopwright/blob/f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b/docs/contribute/memory.md): Implement CAS reviewed memory proposals and compaction
+- [GitHub App Control Plane Internals](https://github.com/gpustack/loopwright/blob/f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b/docs/contribute/github-app-internals.md): Implement webhook verification, intake gates, and compilation
+- [Capability Closure Matrix and Failure Semantics](https://github.com/gpustack/loopwright/blob/f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b/docs/contribute/closure-matrix.md): Maintain capability closure ledger and failure injection suites
+- [ADR 0001: Local State Authority](https://github.com/gpustack/loopwright/blob/f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b/docs/contribute/adr/0001-local-state-authority.md): Record the fenced local SQLite authority decision
+- [ADR 0002: Isolated Pi SDK](https://github.com/gpustack/loopwright/blob/f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b/docs/contribute/adr/0002-isolated-pi-sdk.md): Record the isolated Pi runtime boundary decision
+- [ADR 0003: Linux SQLite Profiles](https://github.com/gpustack/loopwright/blob/f6e1ec528042cb1a96aaf00ac07f3a0ddcf7335b/docs/contribute/adr/0003-linux-sqlite-profiles.md): Record Linux x64 and arm64 SQLite qualification and `fullfsync` semantics

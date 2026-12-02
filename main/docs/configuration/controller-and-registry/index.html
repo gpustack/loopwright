@@ -239,6 +239,11 @@
       
     
   
+    
+    
+      
+    
+  
 
 
 <details class="nav-section" >
@@ -256,6 +261,12 @@
         
           
           <a title="Managed Controller" href="/loopwright/main/docs/walkthroughs/managed-controller/" >Managed Controller</a>
+        
+      
+        
+        
+          
+          <a title="Managed Controller in Isolated Host" href="/loopwright/main/docs/walkthroughs/managed-controller-in-isolated-host/" >Managed Controller in Isolated Host</a>
         
       
         
@@ -292,6 +303,11 @@
     
       
         
+      
+    
+  
+    
+    
       
     
   
@@ -351,6 +367,12 @@
         
           
           <a title="Evolution Campaign" href="/loopwright/main/docs/configuration/evolution-campaign/" >Evolution Campaign</a>
+        
+      
+        
+        
+          
+          <a title="Campaign Snapshots" href="/loopwright/main/docs/configuration/campaign-snapshots/" >Campaign Snapshots</a>
         
       
     
@@ -669,15 +691,24 @@
 					<td><code>['inert_bytes', 'read_only']</code></td>
 			</tr>
 			<tr>
+					<td><code>command.v1</code></td>
+					<td><code>check</code></td>
+					<td><code>['host_execution']</code></td>
+			</tr>
+			<tr>
 					<td><code>gate.v1</code> / <code>benchmark-gate.v1</code></td>
 					<td><code>check</code></td>
 					<td><code>['external_service', 'read_only']</code> / <code>['hardware_execution', 'read_only']</code></td>
 			</tr>
 	</tbody>
 </table>
+<ul>
+<li><strong>Direct check attestation (<code>spec.host.localChecks</code>)</strong>: Registries declaring <code>command.v1</code> must set <code>host.localChecks.backend: direct</code> (<code>CONFIG_SCHEMA</code> otherwise). <code>command.v1</code> accepts <code>checkId</code>, <code>script</code> (executable file inside a <code>scope.protected</code> directory), <code>args</code> (<code>0..64</code>), <code>env</code> (<code>0..32</code>, uppercase, <code>LOOPWRIGHT_*</code> refused), <code>toolchainPaths</code> (<code>0..32</code>), and <code>timeoutMs</code> (<code>1000..3600000</code>, fitting inside <code>wallTimeMs - drainReserveMs</code>), producing <code>host_execution</code> evidence.</li>
+</ul>
 <h3 id="role-and-runtime-profiles">Role and runtime profiles</h3>
 <ul>
-<li><strong>Adapter choice</strong>: <code>roleProfiles[]</code> accepts <code>adapter: pi</code> (with <code>runtimeRef</code> and <code>mcp</code>) or <code>adapter: delegated</code> (<code>runtimeRef: null</code>, <code>mcp: null</code>). Unattended <code>run</code>/<code>resume</code> refuse delegated roles (<code>CAPABILITY_UNSUPPORTED</code>).</li>
+<li><strong>Adapter choice</strong>: <code>roleProfiles[]</code> accepts <code>adapter: pi</code> (with <code>runtimeRef</code> and <code>mcp</code>), <code>adapter: delegated</code> (<code>runtimeRef: null</code>, <code>mcp: null</code>), or <code>adapter: exec</code> (<code>runtimeRef: null</code>, <code>providerCredentialRef: null</code>, <code>mcp: null</code>, and <code>exec.{command,args,env,credentialRefs,timeoutMs,captureBytes}</code>).</li>
+<li><strong>Plan mixing rules</strong>: Unattended <code>run</code>/<code>resume</code> admit all-<code>pi</code> or all-<code>exec</code> plans (refusing <code>delegated</code> and mixed <code>exec</code> plans); <code>step</code> admits <code>delegated</code> only and refuses <code>exec</code> (<code>CAPABILITY_UNSUPPORTED</code>).</li>
 <li><strong>Model selection</strong>: Configure <code>selection</code> (see <a href="/loopwright/main/docs/configuration/taskpack/#model-configuration">Model configuration</a>
 ); CLI <code>--role-model</code> overrides take precedence and persist in <code>run.json</code>.</li>
 <li><strong>Runtime identity</strong>: <code>runtimeProfiles[]</code> locks <code>dockerExecutable</code>, <code>dockerSocket</code>, <code>sdkIntegrity</code>, <code>graphDigest</code>, <code>imageDigest</code>, <code>configDigest</code>, and <code>profile</code> via <code>describePiAdapterFiles()</code>.</li>
@@ -692,7 +723,7 @@
 <ul>
 <li><strong>Escape &amp; safety</strong>: Use <code>$$</code> for a literal <code>$</code>. Shell <code>$(...)</code>, <code>!command</code>, and <code>${NAME:-default}</code> fail closed (<code>CONFIG_ENV_SYNTAX</code>).</li>
 <li><strong>JSON Pointer allowlist</strong>: Every <code>${NAME}</code> must match <code>environmentBindings[]</code> at that exact pointer (<code>CONFIG_ENV_DENIED</code> / <code>CONFIG_ENV_MISSING</code>): <code>credential</code> only under <code>/spec/credentials/&lt;n&gt;/template</code>, <code>nonsecret</code> under task fields.</li>
-<li><strong>Scoped endpoints</strong>: <code>gateEndpoints[]</code> (<code>consumer: gate</code>) and <code>publicationEndpoints[]</code> (<code>consumer: publisher</code>) require <code>https://</code> or loopback URLs with HMAC <code>signingCredentialRef</code> and optional bearer <code>authCredentialRef</code>.</li>
+<li><strong>Scoped consumers &amp; endpoints</strong>: <code>credentialBindings[]</code> binds <code>consumer</code> (<code>provider</code>, <code>mcp</code>, <code>gate</code>, <code>publisher</code>, or <code>exec</code> for <code>roleProfiles[].exec.credentialRefs</code>). <code>gateEndpoints[]</code> and <code>publicationEndpoints[]</code> require <code>https://</code> or loopback URLs with HMAC <code>signingCredentialRef</code> and optional bearer <code>authCredentialRef</code>.</li>
 </ul>
 <h2 id="controller-controls">Controller controls</h2>
 <table>
@@ -742,7 +773,8 @@
     <section>
       <h2>See also</h2>
       <ul class="related-pages"><li><a href="/loopwright/main/docs/walkthroughs/managed-controller/">Managed Controller</a>
- (relationship diagram, setup, and digest commands)</li><li><a href="/loopwright/main/docs/configuration/task-contract/">Task Contract</a>
+ (relationship diagram, setup, and digest commands)</li><li><a href="/loopwright/main/docs/walkthroughs/managed-controller-in-isolated-host/">Managed Controller in Isolated Host</a>
+ (<code>direct</code> checks and <code>exec</code> roles)</li><li><a href="/loopwright/main/docs/configuration/task-contract/">Task Contract</a>
  (<code>TaskContract</code> fields and budget rules)</li></ul>
     </section><section class="next-page">
         <h2>Next</h2>

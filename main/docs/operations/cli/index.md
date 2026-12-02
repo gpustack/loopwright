@@ -39,6 +39,7 @@ loopwright resume --config CONFIG --registry REGISTRY --registry-sha256 DIGEST -
 ```
 
 - **Local taskpack mode**: `--taskpack` accepts `--mode`, `--baseline-alignment`, `--source-revision`, and `--role-model`. PR publication or PR memory fails closed locally (`TASKPACK_HOST_BINDING_INVALID`).
+- **Exec role plans**: `run` and `resume` admit all-`exec` plans (refusing mixed `exec` + `pi`/`delegated` plans with `CONFIG_SCHEMA`); `step` refuses `exec` plans (`CAPABILITY_UNSUPPORTED`).
 - **Dual-key privileges**: `run`, `resume`, `step next`, and `step submit` accept `--allow-privileged` and `--allow-workflow-writes`; `run` and `step` also accept `--allow-host-mounts <csv>`.
 - **Diagnostics & decisions**: `--output-format` (`json`, `github-step-summary`, `markdown`, `text`) and `--step-summary-file` emit `RunEval`. Enabled `spec.decisions` wires live adapters with fallback.
 
@@ -56,7 +57,7 @@ loopwright inspect --run-root TRUSTED_ROOT --run-id demo --output INSPECTION_DIR
 loopwright reconcile --config CONFIG --registry REGISTRY --registry-sha256 DIGEST --repo REPO --run-root TRUSTED_ROOT --run-id demo --receipt RECEIPT --json
 ```
 
-Inspect state and `run-eval.json` offline before recovery. Settle any `unknown` external outcome with its matching authenticated receipt via `reconcile`; never silently retry uncertain remote effects.
+Inspect state, `verifier-receipts.json`, `usage.json`, and `run-eval.json` offline before recovery. Settle any `unknown` external outcome with its matching authenticated receipt via `reconcile`; never silently retry uncertain remote effects.
 
 ## Step 4: Audit closure
 
@@ -64,7 +65,7 @@ Inspect state and `run-eval.json` offline before recovery. Settle any `unknown` 
 loopwright closure --verify-failures --json
 ```
 
-Closure audits the 23-capability matrix and 14-case failure suite, exiting `0` when valid, `3` on unsupported/falsified capability, `4` on failure-matrix failure, and `8` on integrity failure.
+Closure audits the 26-capability matrix and 14-case failure suite, exiting `0` when valid, `3` on unsupported/falsified capability, `4` on failure-matrix failure, and `8` on integrity failure.
 
 | Disposition | Evidence scope | Meaning |
 | --- | --- | --- |
@@ -123,6 +124,10 @@ loopwright runner worker --config worker.yaml --once --json
 
 `runner relay` isolates controller HMAC secrets from worker tokens, enforces `leaseEpoch` fencing, and streams `1 MiB` CAS artifacts so private GPU workers open zero inbound ports. Workers compile Stage A without `held_out_workloads` and execute Stage B read-only with `networkMode: none`.
 
+`loopwright runner inline` and `deviceOwnership: host` are not implemented in this version. The Pod Security Admission `restricted` feasibility probe recorded `namespaces_blocked` because `RuntimeDefault` seccomp denies `clone(CLONE_NEWUSER)`.
+
+Single-host isolated Pod runs use Managed Controller `command.v1` (`direct`) and `adapter: exec` instead; see [Managed Controller in Isolated Host](/loopwright/main/docs/walkthroughs/managed-controller-in-isolated-host/index.md).
+
 ### Evolution campaigns
 
 ```sh
@@ -132,9 +137,14 @@ loopwright evolve status --campaign ../campaign-state --json
 loopwright evolve inspect --campaign ../campaign-state --island 0 --json
 loopwright evolve resume --campaign ../campaign-state --repo . --json
 loopwright evolve export --campaign ../campaign-state --out ../bundle --format oci-layout --json
+loopwright evolve export --campaign ../campaign-state --snapshot --out ../snapshot --receipt-secret-env RECEIPT_HMAC --json
+loopwright evolve check --bundle ../snapshot --receipt-secret-env RECEIPT_HMAC --json
+loopwright evolve import --bundle ../snapshot --state ../fresh-state --receipt-secret-env RECEIPT_HMAC --json
 ```
 
-Keep `--state` strictly outside `--repo` (`EVOLUTION_SCHEMA_INVALID`, exit `2` otherwise). `evolve export` verifies every HMAC verdict receipt fail-closed (`EXPORT_UNVERIFIED_FORBIDDEN`, exit `3`) and refuses `synthetic_fixture` receipts without `--allow-synthetic-probe`.
+Keep `--state` strictly outside `--repo` (`EVOLUTION_SCHEMA_INVALID`, exit `2` otherwise). Bundle and snapshot commands verify signed HMAC receipts fail-closed (`EXPORT_UNVERIFIED_FORBIDDEN`, exit `3`), refusing `synthetic_fixture` without `--allow-synthetic-probe` and `host_attested` without `--allow-host-attested`.
+
+`evolve export --snapshot`, `evolve check --bundle`, and `evolve import` treat `--receipt-secret-env NAME` as optional when no individual carries a signed receipt and fail closed when any receipt exists or `NAME` is unset. See [Campaign Snapshots](/loopwright/main/docs/configuration/campaign-snapshots/index.md).
 
 | Environment variable | Purpose |
 | --- | --- |

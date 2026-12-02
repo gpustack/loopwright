@@ -241,6 +241,11 @@
       
     
   
+    
+    
+      
+    
+  
 
 
 <details class="nav-section" >
@@ -263,6 +268,12 @@
         
         
           
+          <a title="Managed Controller in Isolated Host" href="/loopwright/main/docs/walkthroughs/managed-controller-in-isolated-host/" >Managed Controller in Isolated Host</a>
+        
+      
+        
+        
+          
           <a title="Evolutionary Campaign" href="/loopwright/main/docs/walkthroughs/evolutionary-campaign/" >Evolutionary Campaign</a>
         
       
@@ -279,6 +290,11 @@
 
 
 
+  
+    
+    
+      
+    
   
     
     
@@ -353,6 +369,12 @@
           <a title="Evolution Campaign" href="/loopwright/main/docs/configuration/evolution-campaign/" >Evolution Campaign</a>
         
       
+        
+        
+          
+          <a title="Campaign Snapshots" href="/loopwright/main/docs/configuration/campaign-snapshots/" >Campaign Snapshots</a>
+        
+      
     
   </div>
 </details>
@@ -419,6 +441,7 @@
 </div>
 <ul>
 <li><strong>Local taskpack mode</strong>: <code>--taskpack</code> accepts <code>--mode</code>, <code>--baseline-alignment</code>, <code>--source-revision</code>, and <code>--role-model</code>. PR publication or PR memory fails closed locally (<code>TASKPACK_HOST_BINDING_INVALID</code>).</li>
+<li><strong>Exec role plans</strong>: <code>run</code> and <code>resume</code> admit all-<code>exec</code> plans (refusing mixed <code>exec</code> + <code>pi</code>/<code>delegated</code> plans with <code>CONFIG_SCHEMA</code>); <code>step</code> refuses <code>exec</code> plans (<code>CAPABILITY_UNSUPPORTED</code>).</li>
 <li><strong>Dual-key privileges</strong>: <code>run</code>, <code>resume</code>, <code>step next</code>, and <code>step submit</code> accept <code>--allow-privileged</code> and <code>--allow-workflow-writes</code>; <code>run</code> and <code>step</code> also accept <code>--allow-host-mounts &lt;csv&gt;</code>.</li>
 <li><strong>Diagnostics &amp; decisions</strong>: <code>--output-format</code> (<code>json</code>, <code>github-step-summary</code>, <code>markdown</code>, <code>text</code>) and <code>--step-summary-file</code> emit <code>RunEval</code>. Enabled <code>spec.decisions</code> wires live adapters with fallback.</li>
 </ul>
@@ -433,13 +456,13 @@
 </span></span><span class="line"><span class="cl">loopwright inspect --run-root TRUSTED_ROOT --run-id demo --output INSPECTION_DIR --json
 </span></span><span class="line"><span class="cl">loopwright reconcile --config CONFIG --registry REGISTRY --registry-sha256 DIGEST --repo REPO --run-root TRUSTED_ROOT --run-id demo --receipt RECEIPT --json</span></span></code></pre></div>
 </div>
-<p>Inspect state and <code>run-eval.json</code> offline before recovery. Settle any <code>unknown</code> external outcome with its matching authenticated receipt via <code>reconcile</code>; never silently retry uncertain remote effects.</p>
+<p>Inspect state, <code>verifier-receipts.json</code>, <code>usage.json</code>, and <code>run-eval.json</code> offline before recovery. Settle any <code>unknown</code> external outcome with its matching authenticated receipt via <code>reconcile</code>; never silently retry uncertain remote effects.</p>
 <h2 id="step-4-audit-closure">Step 4: Audit closure</h2>
 <div class="code-block">
   <div class="code-toolbar"><span>sh</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-sh" data-lang="sh"><span class="line"><span class="cl">loopwright closure --verify-failures --json</span></span></code></pre></div>
 </div>
-<p>Closure audits the 23-capability matrix and 14-case failure suite, exiting <code>0</code> when valid, <code>3</code> on unsupported/falsified capability, <code>4</code> on failure-matrix failure, and <code>8</code> on integrity failure.</p>
+<p>Closure audits the 26-capability matrix and 14-case failure suite, exiting <code>0</code> when valid, <code>3</code> on unsupported/falsified capability, <code>4</code> on failure-matrix failure, and <code>8</code> on integrity failure.</p>
 <table>
 	<thead>
 			<tr>
@@ -507,6 +530,9 @@
 </span></span><span class="line"><span class="cl">loopwright runner worker --config worker.yaml --once --json</span></span></code></pre></div>
 </div>
 <p><code>runner relay</code> isolates controller HMAC secrets from worker tokens, enforces <code>leaseEpoch</code> fencing, and streams <code>1 MiB</code> CAS artifacts so private GPU workers open zero inbound ports. Workers compile Stage A without <code>held_out_workloads</code> and execute Stage B read-only with <code>networkMode: none</code>.</p>
+<p><code>loopwright runner inline</code> and <code>deviceOwnership: host</code> are not implemented in this version. The Pod Security Admission <code>restricted</code> feasibility probe recorded <code>namespaces_blocked</code> because <code>RuntimeDefault</code> seccomp denies <code>clone(CLONE_NEWUSER)</code>.</p>
+<p>Single-host isolated Pod runs use Managed Controller <code>command.v1</code> (<code>direct</code>) and <code>adapter: exec</code> instead; see <a href="/loopwright/main/docs/walkthroughs/managed-controller-in-isolated-host/">Managed Controller in Isolated Host</a>
+.</p>
 <h3 id="evolution-campaigns">Evolution campaigns</h3>
 <div class="code-block">
   <div class="code-toolbar"><span>sh</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
@@ -515,9 +541,14 @@
 </span></span><span class="line"><span class="cl">loopwright evolve status --campaign ../campaign-state --json
 </span></span><span class="line"><span class="cl">loopwright evolve inspect --campaign ../campaign-state --island <span class="m">0</span> --json
 </span></span><span class="line"><span class="cl">loopwright evolve resume --campaign ../campaign-state --repo . --json
-</span></span><span class="line"><span class="cl">loopwright evolve <span class="nb">export</span> --campaign ../campaign-state --out ../bundle --format oci-layout --json</span></span></code></pre></div>
+</span></span><span class="line"><span class="cl">loopwright evolve <span class="nb">export</span> --campaign ../campaign-state --out ../bundle --format oci-layout --json
+</span></span><span class="line"><span class="cl">loopwright evolve <span class="nb">export</span> --campaign ../campaign-state --snapshot --out ../snapshot --receipt-secret-env RECEIPT_HMAC --json
+</span></span><span class="line"><span class="cl">loopwright evolve check --bundle ../snapshot --receipt-secret-env RECEIPT_HMAC --json
+</span></span><span class="line"><span class="cl">loopwright evolve import --bundle ../snapshot --state ../fresh-state --receipt-secret-env RECEIPT_HMAC --json</span></span></code></pre></div>
 </div>
-<p>Keep <code>--state</code> strictly outside <code>--repo</code> (<code>EVOLUTION_SCHEMA_INVALID</code>, exit <code>2</code> otherwise). <code>evolve export</code> verifies every HMAC verdict receipt fail-closed (<code>EXPORT_UNVERIFIED_FORBIDDEN</code>, exit <code>3</code>) and refuses <code>synthetic_fixture</code> receipts without <code>--allow-synthetic-probe</code>.</p>
+<p>Keep <code>--state</code> strictly outside <code>--repo</code> (<code>EVOLUTION_SCHEMA_INVALID</code>, exit <code>2</code> otherwise). Bundle and snapshot commands verify signed HMAC receipts fail-closed (<code>EXPORT_UNVERIFIED_FORBIDDEN</code>, exit <code>3</code>), refusing <code>synthetic_fixture</code> without <code>--allow-synthetic-probe</code> and <code>host_attested</code> without <code>--allow-host-attested</code>.</p>
+<p><code>evolve export --snapshot</code>, <code>evolve check --bundle</code>, and <code>evolve import</code> treat <code>--receipt-secret-env NAME</code> as optional when no individual carries a signed receipt and fail closed when any receipt exists or <code>NAME</code> is unset. See <a href="/loopwright/main/docs/configuration/campaign-snapshots/">Campaign Snapshots</a>
+.</p>
 <table>
 	<thead>
 			<tr>
