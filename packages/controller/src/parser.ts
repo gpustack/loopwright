@@ -64,7 +64,7 @@ function json(source: string, collectionLimit = 128, nodeLimit = 8192, stringLim
     return allowPrivateFloats ? normalizeZero(parsed) : parsed;
   } catch { refuse('CONFIG_SYNTAX'); }
 }
-function yaml(source: string): Json {
+function yaml(source: string, collectionLimit = 128): Json {
   let flow = 0, tokens = 0, scalar = false, inlineSequence = 0;
   for (const token of new Lexer().lex(source)) {
     if (scalar) { scalar = false; continue; }
@@ -78,15 +78,16 @@ function yaml(source: string): Json {
   }
   const document = parseDocument(source, { version: '1.2', schema: 'core', uniqueKeys: true, merge: false, strict: true, customTags: [] });
   if (document.errors.length) refuse(document.errors.some(error => error.code === 'DUPLICATE_KEY') ? 'CONFIG_DUPLICATE_KEY' : 'CONFIG_SYNTAX');
+  const nodeLimit = Math.max(8192, collectionLimit * 16);
   let nodes = 0;
   function visit(node: unknown, depth: number): void {
-    if (++nodes > 8192 || depth > 32) refuse('CONFIG_LIMIT');
+    if (++nodes > nodeLimit || depth > 32) refuse('CONFIG_LIMIT');
     if (node === null) return;
     if (isAlias(node) || !node || typeof node !== 'object' || 'tag' in node && node.tag !== undefined || 'anchor' in node && node.anchor !== undefined) refuse('CONFIG_SYNTAX');
     if (isMap(node)) {
-      if (node.items.length > 128) refuse('CONFIG_LIMIT');
+      if (node.items.length > collectionLimit) refuse('CONFIG_LIMIT');
       for (const pair of node.items) { if (!isScalar(pair.key) || typeof pair.key.value !== 'string' || pair.key.value === '<<' || pair.key.value.length > 16384) refuse('CONFIG_SYNTAX'); visit(pair.key, depth + 1); visit(pair.value, depth + 1); }
-    } else if (isSeq(node)) { if (node.items.length > 128) refuse('CONFIG_LIMIT'); for (const child of node.items) visit(child, depth + 1); }
+    } else if (isSeq(node)) { if (node.items.length > collectionLimit) refuse('CONFIG_LIMIT'); for (const child of node.items) visit(child, depth + 1); }
     else {
       if (!isScalar(node) || node.value !== null && !['string', 'boolean', 'number'].includes(typeof node.value)) refuse('CONFIG_SYNTAX');
       if (typeof node.value === 'string' && node.value.length > 16384 || typeof node.value === 'number' && (!Number.isFinite(node.value) || Math.abs(node.value) > Number.MAX_SAFE_INTEGER || Object.is(node.value, -0))) refuse('CONFIG_LIMIT');
@@ -94,10 +95,10 @@ function yaml(source: string): Json {
   }
   visit(document.contents, 1); return document.toJS({ maxAliasCount: 0 }) as Json;
 }
-export function parseDocumentBytes(bytes: Uint8Array, format: 'json' | 'yaml'): Json {
-  if (bytes.byteLength > DOCUMENT_BYTES) refuse('CONFIG_LIMIT');
+export function parseDocumentBytes(bytes: Uint8Array, format: 'json' | 'yaml', collectionLimit = 128): Json {
+  if (bytes.byteLength > DOCUMENT_BYTES || !Number.isSafeInteger(collectionLimit) || collectionLimit < 1 || collectionLimit > 65_536) refuse('CONFIG_LIMIT');
   let source: string; try { source = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { refuse('CONFIG_SYNTAX'); }
-  return format === 'json' ? json(source) : yaml(source);
+  return format === 'json' ? json(source, collectionLimit, Math.max(8192, collectionLimit * 16)) : yaml(source, collectionLimit);
 }
 /** Private immutable records have their own explicit collection bound; authoring config keeps the default 128. */
 export function parsePrivateJson(bytes: Uint8Array, maximum: number, collectionLimit = 256): Json {

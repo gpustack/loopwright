@@ -18,7 +18,7 @@ Core owns contracts, canonical digests, and verified CAS descriptor acceptance; 
 
 The runner owns offline parity, memory owns reviewed compaction, decisions provide bounded advice, `@loopwright/taskpack` owns declarative taskpacks and OS sandboxes, `@loopwright/github-app` owns GitHub intake and PR publication, `@loopwright/hardware-runner` owns the outbound pull-lease benchmark relay and two-stage evaluator, and CLI exposes local operations. Preserve unknown outcomes and do not promote fixture evidence into deployed acceptance.
 
-`@loopwright/evolution` isolates campaign archives (`islands`, `team_configs`, `individuals`, `lineage_edges`, CAS `scratchpad_snapshots`) inside `<campaignRoot>/campaign.sqlite` (`journal_mode = DELETE`, `synchronous = FULL`, single-writer coordinator queue). It keeps `@loopwright/state` DDL (`format_version = 1`) and `controller/progress.ts` (`D <= 256`) unchanged.
+`@loopwright/evolution` isolates campaign archives (`islands`, `team_configs`, `individuals`, `lineage_edges`, `model_bandit_arms`, CAS `scratchpad_snapshots`, `snapshot_provenance`) inside `<campaignRoot>/campaign.sqlite` (`journal_mode = DELETE`, `synchronous = FULL`, single-writer coordinator queue). It keeps `@loopwright/state` DDL (`format_version = 1`) and `controller/progress.ts` (`D <= 256`) unchanged.
 
 Each candidate executes inside an isolated child `LocalRunStore`. Plateau-triggered `team-patch.v1` synthesis stays bounded by host archetype envelopes (`tools <= archetype.tools`, `StepHandoffSelector` relays, `trialGenerations` rollback) and exports verified `evolution-bundle.v1` packages.
 
@@ -32,7 +32,7 @@ This bypasses `.gitattributes` filters and preserves Git blob bytes.
 
 ## Architecture decisions
 
-The public site contains 15 pages; [Development](../development.md) and this guide remain repository-only. Run `npm run lint:docs`, `node scripts/check-docs.mjs --report`, and `npm run site` after documentation changes.
+The public site contains 17 pages; [Development](../development.md) and this guide remain repository-only. Run `npm run lint:docs`, `node scripts/check-docs.mjs --report`, and `npm run site` after documentation changes.
 
 YAML-first configuration uses `yaml` with the strict 1.2 core schema. Repository issue and PR templates live under `.github/`; the six `.agents/skills/loopwright-*` guides cover overview, docs, step driving, code review, issue and PR preparation, and releases.
 

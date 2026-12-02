@@ -90,18 +90,19 @@ CLI limits total `argv` to `64` entries and repeatable `--role-model ROLE=PROVID
 | `resume` | `--config`, `--registry`, `--registry-sha256`, `--repo`, `--run-root`, `--run-id` | `--role-model`, `--allow-privileged`, `--allow-workflow-writes`, `--json`, `--output-format`, `--step-summary-file` | Resume an existing run under identical trusted bindings |
 | `step` | `--run-root`, `--run-id`, action (`next\|submit\|cancel`) | `--action`, `--taskpack` or config flags, `--repo`, `--mode`, `--role-model`, `--reissue-lease`, `--lease`, `--status`, `--submission-file`, `--reason`, privilege flags, `--json` | Pull, submit, or cancel delegated work |
 | `status` | `--run-root`, `--run-id` | `--json` | Read current run stage, lease state, and checkpoint summary |
-| `inspect` | `--run-root`, `--run-id` | `--output`, `--json` | Export redacted receipts, `candidate.files.json`, `run-eval.json`, and diagnostics |
+| `inspect` | `--run-root`, `--run-id` | `--output`, `--json` | Export redacted receipts, `verifier-receipts.json`, `usage.json`, `candidate.files.json`, and `run-eval.json` |
 | `reconcile` | `--config`, `--registry`, `--registry-sha256`, `--repo`, `--run-root`, `--run-id`, `--receipt` | `--allow-workflow-writes`, `--output`, `--json`, `--output-format`, `--step-summary-file` | Settle an unknown external outcome with an authenticated receipt |
-| `closure` | None | `--repo`, `--output`, `--verify-failures`, `--json` | Audit the 23-capability closure matrix and 14-case failure suite |
+| `closure` | None | `--repo`, `--output`, `--verify-failures`, `--json` | Audit the 26-capability closure matrix and 14-case failure suite |
 | `app-serve` | `--config` | `--repo`, `--json` | Start the opt-in GitHub App HTTP webhook and token listener |
 | `runner relay` | `--config` | `--json` | Start the outbound-pull benchmark relay and CAS server |
 | `runner worker` | `--config` | `--once`, `--json` | Poll relay leases and execute two-stage hardware benchmarks |
-| `evolve check` | `--campaign` | `--repo`, `--json` | Validate an `EvolutionCampaign`, taskpack, and target cell |
+| `evolve check` | `--campaign` or `--bundle` | `--repo` (with `--campaign`), `--receipt-secret-env`, `--allow-synthetic-probe`, `--allow-host-attested`, `--json` | Validate an `EvolutionCampaign` manifest or offline `campaign-snapshot.v1` directory |
 | `evolve run` | `--campaign`, `--state` | `--repo`, `--out`, `--format`, `--allow-synthetic-probe`, `--json` | Run an evolutionary campaign over isolated child runs |
 | `evolve resume` | `--campaign` (or `--root`) | `--repo`, `--out`, `--format`, `--allow-synthetic-probe`, `--json` | Resume a paused or preempted campaign from `campaign.sqlite` |
 | `evolve status` | `--campaign` (or `--root`) | `--json` | Read campaign stage, generation, evaluations, and island state |
 | `evolve inspect` | `--campaign` (or `--root`) | `--island`, `--individual`, `--json` | Inspect Pareto frontier, niches, teams, and lineage edges |
-| `evolve export` | `--campaign` (or `--root`), `--out` | `--format`, `--allow-synthetic-probe`, `--overwrite`, `--json` | Export a verified `evolution-bundle.v1` package |
+| `evolve export` | `--campaign` (or `--root`), `--out` | `--snapshot`, `--format`, `--receipt-secret-env`, `--allow-synthetic-probe`, `--allow-host-attested`, `--overwrite`, `--json` | Export a verified `evolution-bundle.v1` package or `campaign-snapshot.v1` directory |
+| `evolve import` | `--bundle`, `--state` | `--receipt-secret-env`, `--allow-synthetic-probe`, `--allow-host-attested`, `--json` | Verify a `campaign-snapshot.v1` directory and initialize a fresh `campaign.sqlite` authority |
 
 ### Runner and evolve environment
 

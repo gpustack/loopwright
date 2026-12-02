@@ -1,19 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, writeFile, lstat, rename } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, lstat, readdir, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { bindSubject } from '@loopwright/core';
-import { reopenLocalRun } from '@loopwright/state';
-import { cycleFixture } from './scheduling-fixtures.js';
-import { createCycle, type CycleContext } from '../src/controller.js';
-import { resumeCycle, runCycle } from '../src/index.js';
+import { reopenLocalRun, type Authority } from '@loopwright/state';
+import { cycleFixture, commandCheckFixture, COMMAND_CHECK_ID } from './scheduling-fixtures.js';
+import { attemptDirectory, cleanupFixture, exists, groupGone, markerPrefix, releaseCycle, waitForMarker } from './local-check-fixtures.js';
+import { createCycle, Cycle, type CycleContext, type RunDescriptor } from '../src/controller.js';
+import { recordedLocalCheck } from '../src/compile.js';
+import { ControllerFailure } from '../src/errors.js';
+import { inspectRun, resumeCycle, runCycle } from '../src/index.js';
+import { prepareLocalCheck } from '../src/local-check.js';
+import { reconcileInterruptedOperations } from '../src/recovery.js';
 import { setFixture } from './progress-fixtures.js';
 import { hash } from '../src/schema.js';
 import { canonical } from '../src/schema.js';
 import { stateValue } from '../src/storage.js';
 import { prepareVerification, Verifier } from '../src/verification.js';
 import type { ControllerProgress } from '../src/types.js';
+const COMMAND_SLOT_ID = 'check.' + COMMAND_CHECK_ID;
 async function setup(valid = true) {
   const f = await cycleFixture(valid), input = { configuration: f.loaded, repository: f.repository, runRoot: f.runRoot, runId: 'resume-cycle' };
   const context = await createCycle(input, {}), original = stateValue(context.store.inspect());
@@ -85,4 +91,125 @@ test('recovery: original work cutoff finalizes expired within its retained drain
 test('recovery: operator cancellation revokes new verifier dispatch then returns accounted cancellation', async () => {
   const f = await cycleFixture(true), abort = new AbortController(); const result = await runCycle({ configuration: f.loaded, repository: f.repository, runRoot: f.runRoot, runId: 'cancel-run', signal: abort.signal, onEvent: async event => { if (event.stage === 'verification') abort.abort(); } });
   assert.ok(result.ok, JSON.stringify(result)); if (!result.ok) return; assert.equal(result.value.kind, 'result', JSON.stringify(result)); if (result.value.kind === 'result') assert.equal(result.value.result.spec.status, 'cancelled');
+});
+
+test('recovery: a command.v1 operation left with a binding marker and no proof marker settles blocked/EVIDENCE_UNAVAILABLE through the controller, kills the group, discards the workspace, and is never re-dispatched', async () => {
+  const SIGNALED_EXIT = 400_000; // above any test wait, below the budget fit (drainReserveMs 120000 + timeoutMs <= wallTimeMs 600000)
+  // Part 1: the controller's recovery wiring (reconcileInterruptedOperations) against a live child, as the module test does it in-process.
+  {
+    const f = await commandCheckFixture({ script: 'scripts/sleep.sh', parameters: { timeoutMs: SIGNALED_EXIT } }), input = { configuration: f.loaded, repository: f.repository, runRoot: f.runRoot, runId: 'resume-command-live' };
+    const context = await createCycle(input, {}), original = stateValue(context.store.inspect());
+    let recovery: Authority | null = null;
+    try {
+      const head = await bootstrap(context), cycle = new Cycle(context, head);
+      const slot = context.plan.verifierSlots.find(item => item.handler.implementation === 'command.v1')!, ordinal = context.plan.verifierSlots.indexOf(slot), nonce = randomBytes(16).toString('hex');
+      const candidate = { manifest: context.source.manifest, ref: head.progress.candidate.manifest, files: context.source.artifacts, baselineProofs: context.source.baselineProofs };
+      const job = prepareLocalCheck(context.plan, context.lock, slot.id, candidate, 0, nonce, recordedLocalCheck(slot));
+      const crashed = await context.progress.publish({ ...head.progress, stage: { ...head.progress.stage, kind: 'verifier_pre' }, verifierReceipts: [{ slot: slot.id, generation: 0, operationId: job.operationId, producerNonce: nonce, output: null, receipt: null }] }, `verify.0.${ordinal}.pre`);
+      const dead = { aborted: false, addEventListener() {}, removeEventListener() {} };
+      const continuation = cycle.localCheck.run(job, dead as unknown as AbortSignal).then(() => assert.fail('a dead controller cannot complete'), () => undefined);
+      const prefix = markerPrefix(context.artifacts.directory, job.operationId, nonce), binding = await waitForMarker(prefix + '.binding.json', 10_000), pgid = Number(binding.pgid);
+      assert.equal(groupGone(pgid), false, 'the sleeping script outlives its controller'); assert.equal(await exists(prefix + '.proof.json'), false);
+      const attemptDir = String(binding.workspaceDir); assert.equal(await exists(attemptDir), true, 'the crash leaves the materialization behind');
+      dead.aborted = true;
+      stateValue(context.store.release(context.authority));
+      const view = stateValue(context.store.inspect()); assert.equal(stateValue(context.store.getOperation(job.operationId)).state, 'dispatch_uncertain');
+      recovery = stateValue(context.store.claim({ ownerId: 'controller.' + context.owner.nonce, expectedGeneration: view.owner.generation, expectedRevision: view.revision, mode: 'recovery' })).authority;
+      await reconcileInterruptedOperations({ ...context, authority: recovery }, crashed, candidate, original.storeId);
+      await continuation;
+      const settled = stateValue(context.store.getOperation(job.operationId));
+      assert.equal(settled.state, 'confirmed'); assert.equal(settled.reconciliation?.outcome, 'failed'); assert.equal(settled.reconciliation?.evidence.producerId, 'loopwright.local-check.v1');
+      assert.equal(groupGone(pgid), true, 'recorded group killed'); assert.equal(await exists(attemptDir), false, 'materialization discarded');
+      assert.equal(await exists(prefix + '.proof.json'), true, 'the settlement wrote its proof');
+      assert.equal(stateValue(context.store.inspect()).counts.operations, 1, 'the dispatched operation is settled, never re-dispatched');
+      const receiptRow = [...(await context.progress.read())!.progress.verifierReceipts].find(row => row.slot === slot.id)!;
+      assert.equal(receiptRow.receipt, null, 'settlement records the store receipt; the progress row is closed when the cycle resumes');
+    } finally {
+      await releaseCycle(new Cycle(context), context, recovery ?? context.authority).catch(() => undefined); await cleanupFixture(f);
+    }
+  }
+  // Part 2: the public resume after the controller died between the markers; the crashed continuation has let go of the owner.
+  {
+    const later = { path: 'scripts/exit-later.sh', content: '#!/bin/sh\nsleep 0.3\nexit 0\n', executable: true } as const;
+    const f = await commandCheckFixture({ script: 'scripts/exit-later.sh', extra: [later] }), input = { configuration: f.loaded, repository: f.repository, runRoot: f.runRoot, runId: 'resume-command-crash' };
+    const context = await createCycle(input, {});
+    let released = false;
+    try {
+      const head = await bootstrap(context), cycle = new Cycle(context, head);
+      const slot = context.plan.verifierSlots.find(item => item.handler.implementation === 'command.v1')!, ordinal = context.plan.verifierSlots.indexOf(slot), nonce = randomBytes(16).toString('hex');
+      const candidate = { manifest: context.source.manifest, ref: head.progress.candidate.manifest, files: context.source.artifacts, baselineProofs: context.source.baselineProofs };
+      const job = prepareLocalCheck(context.plan, context.lock, slot.id, candidate, 0, nonce, recordedLocalCheck(slot));
+      await context.progress.publish({ ...head.progress, stage: { ...head.progress.stage, kind: 'verifier_pre' }, verifierReceipts: [{ slot: slot.id, generation: 0, operationId: job.operationId, producerNonce: nonce, output: null, receipt: null }] }, `verify.0.${ordinal}.pre`);
+      const dead = { aborted: false, addEventListener() {}, removeEventListener() {} };
+      const continuation = cycle.localCheck.run(job, dead as unknown as AbortSignal).then(() => assert.fail('a dead controller cannot complete'), error => { assert.equal(error instanceof ControllerFailure ? error.diagnostic.code : String(error), 'AUTHORITY_REFUSED'); });
+      const prefix = markerPrefix(context.artifacts.directory, job.operationId, nonce); await waitForMarker(prefix + '.binding.json', 10_000);
+      dead.aborted = true;
+      stateValue(context.store.release(context.authority));
+      released = true;
+      await continuation; assert.equal(await exists(prefix + '.proof.json'), false, 'no proof without a live controller');
+      assert.equal(stateValue(context.store.getOperation(job.operationId)).state, 'dispatch_uncertain');
+      await cycle.deadline.dispose(); await cycle.events.close();
+    } finally { if (!released) stateValue(context.store.release(context.authority)); stateValue(context.store.close()); await context.owner.release(); }
+    try {
+      const result = await resumeCycle(input);
+      assert.ok(result.ok, JSON.stringify(result));
+      assert.equal(result.value.kind, 'result', JSON.stringify(result));
+      if (result.value.kind !== 'result') assert.fail(JSON.stringify(result));
+      assert.equal(result.value.result.spec.status, 'blocked');
+      const row = result.value.result.spec.verification.spec.required.find(item => item.checkId === COMMAND_CHECK_ID)!;
+      assert.equal(row.status, 'blocked'); assert.equal(row.detail, 'EVIDENCE_UNAVAILABLE');
+      const observations = JSON.parse(await readFile(join(f.runRoot, input.runId, 'artifacts', result.value.observations!.name), 'utf8')) as { readonly verifierMatrix: readonly { readonly slotId: string; readonly status: string; readonly reason: string | null }[] };
+      assert.deepEqual(observations.verifierMatrix.find(item => item.slotId === COMMAND_SLOT_ID), { slotId: COMMAND_SLOT_ID, checkId: COMMAND_CHECK_ID, status: 'blocked', reason: 'EVIDENCE_UNAVAILABLE', implicit: null });
+      const descriptor = JSON.parse(await readFile(join(f.runRoot, input.runId, 'run.json'), 'utf8')) as RunDescriptor, store = stateValue(reopenLocalRun(descriptor.identity));
+      try {
+        const operations = stateValue(store.listOperations({ limit: 100, cursor: null })).items;
+        const dispatched = operations.filter(operation => operation.intent.targetIdentity.startsWith('command:'));
+        assert.equal(dispatched.length, 1, 'one command.v1 operation ever'); assert.equal(dispatched[0]!.state, 'confirmed');
+        assert.ok(operations.every(operation => operation.state === 'confirmed' && operation.intent.effect === 'read_only'));
+      } finally { stateValue(store.close()); }
+      const inspected = await inspectRun({ runRoot: f.runRoot, runId: input.runId });
+      assert.ok(inspected.ok);
+      assert.deepEqual(await readdir(join(f.runRoot, 'workspaces', input.runId)), [], 'no workspace leftovers');
+    } finally { await cleanupFixture(f); }
+  }
+  // Part 3: crash after authorizeOperationDispatch and workspace materialization, BEFORE .binding.json is written.
+  {
+    const f = await commandCheckFixture({ script: 'scripts/pass.sh' }), input = { configuration: f.loaded, repository: f.repository, runRoot: f.runRoot, runId: 'resume-command-no-binding' };
+    const context = await createCycle(input, {});
+    try {
+      const head = await bootstrap(context);
+      const slot = context.plan.verifierSlots.find(item => item.handler.implementation === 'command.v1')!, ordinal = context.plan.verifierSlots.indexOf(slot), nonce = randomBytes(16).toString('hex');
+      const candidate = { manifest: context.source.manifest, ref: head.progress.candidate.manifest, files: context.source.artifacts, baselineProofs: context.source.baselineProofs };
+      const job = prepareLocalCheck(context.plan, context.lock, slot.id, candidate, 0, nonce, recordedLocalCheck(slot));
+      await context.progress.publish({ ...head.progress, stage: { ...head.progress.stage, kind: 'verifier_pre' }, verifierReceipts: [{ slot: slot.id, generation: 0, operationId: job.operationId, producerNonce: nonce, output: null, receipt: null }] }, `verify.0.${ordinal}.pre`);
+      const attemptId = 'check.' + hash(job.operationId + '\0' + nonce).hex.slice(0, 40);
+      const workspaceDir = attemptDirectory(f.runRoot, input.runId, attemptId);
+      await mkdir(workspaceDir, { recursive: true, mode: 0o700 });
+      await mkdir(join(workspaceDir, 'baseline'), { mode: 0o500 });
+      const target = 'command:' + slot.id + ':0:' + head.checkpoint.subject.candidateDigest.hex;
+      stateValue(context.store.putIntent(context.authority, { operationId: job.operationId, nodeId: context.plan.orderedDAG[0]!.id, attemptId, effect: 'read_only', requestDigest: job.requestDigest, targetIdentity: target }));
+      stateValue(context.store.authorizeOperationDispatch(context.authority, job.operationId));
+      const prefix = markerPrefix(context.artifacts.directory, job.operationId, nonce);
+      assert.equal(await exists(prefix + '.binding.json'), false);
+      assert.equal(await exists(prefix + '.proof.json'), false);
+    } finally {
+      await release(context);
+    }
+    try {
+      const result = await resumeCycle(input);
+      assert.ok(result.ok, JSON.stringify(result));
+      assert.equal(result.value.kind, 'result', JSON.stringify(result));
+      if (result.value.kind !== 'result') assert.fail(JSON.stringify(result));
+      assert.equal(result.value.result.spec.status, 'blocked');
+      const row = result.value.result.spec.verification.spec.required.find(item => item.checkId === COMMAND_CHECK_ID)!;
+      assert.equal(row.status, 'blocked'); assert.equal(row.detail, 'EVIDENCE_UNAVAILABLE');
+      const inspectOut = join(f.root, 'inspect-no-binding');
+      const inspected = await inspectRun({ runRoot: f.runRoot, runId: input.runId, output: inspectOut });
+      assert.ok(inspected.ok);
+      const receipts = JSON.parse(await readFile(join(inspectOut, 'verifier-receipts.json'), 'utf8')) as { readonly entries: readonly { readonly slot: string; readonly receipt: { readonly scriptDigest: unknown } | null }[] };
+      const cmdReceipt = receipts.entries.find(item => item.slot === COMMAND_SLOT_ID);
+      assert.equal(cmdReceipt?.receipt?.scriptDigest, null, 'missing binding settles with scriptDigest: null');
+      assert.deepEqual(await readdir(join(f.runRoot, 'workspaces', input.runId)), [], 'no workspace leftovers');
+    } finally { await cleanupFixture(f); }
+  }
 });

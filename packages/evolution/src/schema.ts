@@ -149,6 +149,13 @@ export interface SanitizeUntrustedOptions {
   readonly path?: string;
 }
 
+export interface ParseNullProtoJsonOptions {
+  readonly maxNodes?: number;
+  readonly maxDepth?: number;
+  readonly maxCollection?: number;
+  readonly maxString?: number;
+}
+
 /**
  * Strictly parse a JSON string into null-prototype objects, rejecting duplicate keys,
  * prototype keys (`__proto__`, `constructor`, `prototype`), lone surrogates, `NaN`, `Infinity`, and `-0`.
@@ -157,7 +164,13 @@ export function parseNullProtoJson(
   source: string,
   maxBytes: number = EVOLUTION_CAMPAIGN_MAX_BYTES,
   diagPath = '/',
+  options: ParseNullProtoJsonOptions = {},
 ): NullProtoJson {
+  const maxNodes = options.maxNodes ?? MAX_JSON_NODES;
+  const maxDepth = options.maxDepth ?? MAX_JSON_DEPTH;
+  const maxCollection = options.maxCollection ?? MAX_JSON_COLLECTION;
+  const maxString = options.maxString ?? MAX_JSON_STRING;
+
   if (typeof source !== 'string') {
     schemaInvalid('expected JSON string', diagPath);
   }
@@ -206,12 +219,12 @@ export function parseNullProtoJson(
     if (typeof parsed !== 'string') {
       schemaInvalid('invalid JSON string literal', path);
     }
-    assertValidStringContent(parsed, MAX_JSON_STRING, path);
+    assertValidStringContent(parsed, maxString, path);
     return parsed;
   };
 
   const readValue = (depth: number, path: string): NullProtoJson => {
-    if (++nodes > MAX_JSON_NODES || depth > MAX_JSON_DEPTH) {
+    if (++nodes > maxNodes || depth > maxDepth) {
       schemaInvalid('JSON document exceeds node or depth limits', path);
     }
     skipSpace();
@@ -237,7 +250,7 @@ export function parseNullProtoJson(
         if (seen.has(key)) {
           schemaInvalid(`duplicate JSON key "${key}"`, `${path}/${key}`);
         }
-        if (seen.size >= MAX_JSON_COLLECTION) {
+        if (seen.size >= maxCollection) {
           schemaInvalid('JSON object exceeds property limits', path);
         }
         seen.add(key);
@@ -261,7 +274,7 @@ export function parseNullProtoJson(
         return arr;
       }
       while (true) {
-        if (arr.length >= MAX_JSON_COLLECTION) {
+        if (arr.length >= maxCollection) {
           schemaInvalid('JSON array exceeds collection limits', path);
         }
         arr.push(readValue(depth + 1, `${path}/${arr.length}`));
@@ -418,8 +431,12 @@ export function sanitizeUntrustedValue(
 }
 
 /** Deterministic canonical JSON serializer sorting object keys lexicographically. */
-export function canonicalizeJson(value: unknown): string {
-  const sanitized = sanitizeUntrustedValue(value, { maxBytes: 1_048_576, maxCollection: 2_048 });
+export function canonicalizeJson(value: unknown, options: SanitizeUntrustedOptions = {}): string {
+  const sanitized = sanitizeUntrustedValue(value, {
+    maxBytes: 1_048_576,
+    maxCollection: 2_048,
+    ...options,
+  });
   const render = (node: NullProtoJson): string => {
     if (node === null || typeof node === 'boolean' || typeof node === 'number' || typeof node === 'string') {
       return JSON.stringify(node);
@@ -1804,7 +1821,7 @@ export function parseDispatchManifestV1(
 // Strict SQLite JSON column validators into null-prototype records
 // ---------------------------------------------------------------------------
 
-export function parseMetricsRecordJson(rawJson: string | Readonly<Record<string, number>>, path = '/metrics'): Readonly<Record<string, number>> {
+export function parseMetricsRecordJson(rawJson: unknown, path = '/metrics'): Readonly<Record<string, number>> {
   const val = typeof rawJson === 'string'
     ? parseNullProtoJson(rawJson, 16_384, path)
     : sanitizeUntrustedValue(rawJson, { maxBytes: 16_384, path });
@@ -1827,7 +1844,7 @@ export function parseMetricsRecordJson(rawJson: string | Readonly<Record<string,
 
 const ARTIFACT_REF_KEYS = new Set(['name', 'digest', 'byteLength', 'uri', 'mediaType']);
 
-export function parseArtifactRefsJson(rawJson: string | readonly ArtifactRef[], path = '/outputArtifacts'): readonly ArtifactRef[] {
+export function parseArtifactRefsJson(rawJson: unknown, path = '/outputArtifacts'): readonly ArtifactRef[] {
   const val = typeof rawJson === 'string'
     ? parseNullProtoJson(rawJson, 65_536, path)
     : sanitizeUntrustedValue(rawJson, { maxBytes: 65_536, path });
@@ -1863,7 +1880,7 @@ export function parseArtifactRefsJson(rawJson: string | readonly ArtifactRef[], 
 }
 
 export function parseBucketMetricsJson(
-  rawJson: string | readonly BucketMetricEntry[],
+  rawJson: unknown,
   scrubber: SecretScrubber = DEFAULT_SECRET_SCRUBBER,
 ): readonly BucketMetricEntry[] {
   const val = typeof rawJson === 'string'
@@ -1877,7 +1894,7 @@ export function parseBucketMetricsJson(
 }
 
 export function parseHardwareDiagnosticsJson(
-  rawJson: string | HardwareDiagnostics,
+  rawJson: unknown,
   scrubber: SecretScrubber = DEFAULT_SECRET_SCRUBBER,
 ): HardwareDiagnostics {
   const val = typeof rawJson === 'string'
@@ -1903,9 +1920,10 @@ const HARDWARE_PROVENANCE_KEYS = new Set([
   'topology',
   'workloadDigest',
   'clockLockMode',
+  'isolation',
 ]);
 
-export function parseHardwareProvenanceJson(rawJson: string | HardwareProvenance, path = '/hardwareProvenance'): HardwareProvenance {
+export function parseHardwareProvenanceJson(rawJson: unknown, path = '/hardwareProvenance'): HardwareProvenance {
   const val = typeof rawJson === 'string'
     ? parseNullProtoJson(rawJson, 16_384, path)
     : sanitizeUntrustedValue(rawJson, { maxBytes: 16_384, path });
@@ -1940,6 +1958,7 @@ export function parseHardwareProvenanceJson(rawJson: string | HardwareProvenance
     topology?: string;
     workloadDigest: Digest;
     clockLockMode: 'locked' | 'unlocked' | 'unknown';
+    isolation?: 'docker' | 'host_attested';
   }>();
   prov.targetCellId = expectIdentifier(obj['targetCellId'], `${path}/targetCellId`);
   prov.probeKind = expectEnum(obj['probeKind'], ['physical', 'synthetic_fixture'] as const, `${path}/probeKind`);
@@ -1955,13 +1974,16 @@ export function parseHardwareProvenanceJson(rawJson: string | HardwareProvenance
   }
   prov.workloadDigest = expectDigest(obj['workloadDigest'], `${path}/workloadDigest`);
   prov.clockLockMode = expectEnum(obj['clockLockMode'], ['locked', 'unlocked', 'unknown'] as const, `${path}/clockLockMode`);
+  if (Object.hasOwn(obj, 'isolation') && obj['isolation'] !== undefined) {
+    prov.isolation = expectEnum(obj['isolation'], ['docker', 'host_attested'] as const, `${path}/isolation`);
+  }
   return prov as HardwareProvenance;
 }
 
 const FINDING_KEYS = new Set(['title', 'severity', 'path', 'line', 'evidence']);
 
 export function parseStructuredFindingsJson(
-  rawJson: string | readonly StructuredFinding[],
+  rawJson: unknown,
   path = '/findings',
 ): readonly StructuredFinding[] {
   const val = typeof rawJson === 'string'

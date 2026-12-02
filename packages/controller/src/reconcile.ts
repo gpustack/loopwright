@@ -39,7 +39,7 @@ import {
   validateStoredBenchmarkProof,
   type BenchmarkVerdict,
 } from './benchmark-gate.js';
-import type { LoadedConfiguration } from './types.js';
+import type { LoadedConfiguration, VerifierSlot } from './types.js';
 export interface ReconcileCycleInput { readonly configuration: LoadedConfiguration; readonly runRoot: string; readonly runId: string; readonly receipt: string; readonly signal?: AbortSignal }
 export type ReconcileExecution =
   | { readonly kind: 'settled'; readonly version: 1; readonly runId: string; readonly status: 'completed' | 'failed' | 'blocked'; readonly outcome: 'succeeded' | 'not_executed'; readonly externalEffects: 'confirmed' | 'none'; readonly receipt: OperationReceipt }
@@ -70,15 +70,18 @@ export function reconcileCycle(input: ReconcileCycleInput, ports: ControllerPort
     if (kind !== 'publication_receipt' && kind !== 'gate_verdict' && kind !== 'benchmark_verdict') refuse('EVIDENCE_UNAVAILABLE', '/receipt', 'recovery');
     let effectiveConfig = input.configuration;
     let state = approvedState(effectiveConfig);
+    let retainedSlots: readonly VerifierSlot[] | undefined;
     try {
       const retained = await readRetained({ runRoot: input.runRoot, runId: input.runId });
+      retainedSlots = retained.plan.verifierSlots;
       if (retained.descriptor.configuration.roleModelOverrides !== undefined && state.input.roleModelOverrides === undefined) {
         const reloaded = await loadConfiguration({ ...state.input, roleModelOverrides: retained.descriptor.configuration.roleModelOverrides }, { environment: state.environment });
         if (reloaded.ok) { effectiveConfig = reloaded.value; state = approvedState(effectiveConfig); }
       }
     } catch { /* admit() below will validate retained run and report the canonical diagnostic */ }
     validateGateUrlOverrides(ports.gateUrlOverrides, 'recovery', effectiveConfig.registry.spec.gateEndpoints);
-    const compiled = await compilePlan(effectiveConfig);
+    // The retained plan's `command.v1` slot records are re-used so the recompiled plan matches it; admit() below still compares both plans in full.
+    const compiled = await compilePlan(effectiveConfig, retainedSlots === undefined ? undefined : { kind: 'retained', slots: retainedSlots });
     if (!compiled.ok) refuse('RECOVERY_REQUIRED', '', 'recovery');
     const plan = compiled.value;
     if (kind === 'gate_verdict') return await reconcileGate({ ...input, configuration: effectiveConfig }, state, plan, receiptBytes, ports);

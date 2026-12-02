@@ -148,6 +148,9 @@ export function loadConfiguration(unowned: LoadConfigurationInput, ports: Config
     const registryBytes = await readBoundedFile(registryPath, DOCUMENT_BYTES, true), registryDigest = hash(registryBytes);
     if (registryDigest.hex !== registrySha256) refuse('REGISTRY_UNTRUSTED', '/registry');
     const registry = validateRegistry(parseDocumentBytes(registryBytes, format(registryPath)));
+    if (registry.spec.handlers.some(handler => handler.implementation === 'command.v1') && registry.spec.host?.localChecks?.backend !== 'direct') {
+      refuse('CONFIG_SCHEMA', '/registry/spec/host/localChecks');
+    }
     const source = await readBoundedFile(configPath, DOCUMENT_BYTES, false), raw = parseDocumentBytes(source, format(configPath));
     const shape = authoring(raw), registryBinding = shape.spec.registry;
     if (!same(registryBinding, { name: registry.metadata.name, digest: registryDigest })) refuse('CONFIG_REFERENCE', '/spec/registry');
@@ -199,6 +202,18 @@ export function loadConfiguration(unowned: LoadConfigurationInput, ports: Config
     checked.spec.task = finalTask;
     const configuration = safe as unknown as ControllerConfiguration;
     if (configuration.spec.controls.drainReserveMs >= finalTask.spec.budgets.wallTimeMs) refuse('CONFIG_SCHEMA', '/spec/controls/drainReserveMs');
+    for (const handler of registry.spec.handlers) {
+      if (handler.implementation !== 'command.v1') continue;
+      if (configuration.spec.controls.drainReserveMs + (handler.parameters.timeoutMs as number) > finalTask.spec.budgets.wallTimeMs) {
+        refuse('CONFIG_SCHEMA', '/registry/spec/handlers');
+      }
+    }
+    for (const profile of registry.spec.roleProfiles) {
+      if (profile.adapter !== 'exec' || profile.exec === undefined) continue;
+      if (configuration.spec.controls.drainReserveMs + profile.exec.timeoutMs > finalTask.spec.budgets.wallTimeMs) {
+        refuse('CONFIG_SCHEMA', '/registry/spec/roleProfiles');
+      }
+    }
     const resources = []; let resourceBytes = 0;
     for (const requested of finalTask.spec.trustedContext.resources) {
       const resource = registry.spec.resources.find(item => item.id === requested.id);

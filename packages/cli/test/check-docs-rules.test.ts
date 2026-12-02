@@ -59,6 +59,7 @@ const PUBLIC_PAGES: readonly PageSpec[] = [
   { relPath: 'operations/coding-agents.md', title: 'Coding Agents' },
   { relPath: 'walkthroughs/declarative-taskpack.md', title: 'Declarative Taskpack' },
   { relPath: 'walkthroughs/managed-controller.md', title: 'Managed Controller' },
+  { relPath: 'walkthroughs/managed-controller-in-isolated-host.md', title: 'Managed Controller in Isolated Host' },
   { relPath: 'walkthroughs/evolutionary-campaign.md', title: 'Evolutionary Campaign' },
   { relPath: 'configuration/taskpack.md', title: 'Taskpack' },
   { relPath: 'configuration/task-contract.md', title: 'Task Contract' },
@@ -66,6 +67,7 @@ const PUBLIC_PAGES: readonly PageSpec[] = [
   { relPath: 'configuration/sandbox-backends.md', title: 'Sandbox Backends' },
   { relPath: 'configuration/decision-routing.md', title: 'Decision Routing' },
   { relPath: 'configuration/evolution-campaign.md', title: 'Evolution Campaign' },
+  { relPath: 'configuration/campaign-snapshots.md', title: 'Campaign Snapshots' },
 ];
 
 const REFERENCE_PAGES: readonly PageSpec[] = [
@@ -90,6 +92,7 @@ const CONTRIBUTE_PAGES: readonly PageSpec[] = [
   { relPath: 'contribute/closure-matrix.md', title: 'Capability Closure Matrix and Failure Semantics' },
   { relPath: 'contribute/adr/0001-local-state-authority.md', title: 'ADR 0001: Local State Authority' },
   { relPath: 'contribute/adr/0002-isolated-pi-sdk.md', title: 'ADR 0002: Isolated Pi SDK' },
+  { relPath: 'contribute/adr/0003-linux-sqlite-profiles.md', title: 'ADR 0003: Linux SQLite Profiles' },
 ];
 
 const CANONICAL_PAGES: readonly PageSpec[] = [
@@ -319,6 +322,7 @@ function buildMinimalRepoFixture(): string {
       '    items:',
       '      - /docs/walkthroughs/declarative-taskpack/',
       '      - /docs/walkthroughs/managed-controller/',
+      '      - /docs/walkthroughs/managed-controller-in-isolated-host/',
       '      - /docs/walkthroughs/evolutionary-campaign/',
       '  - name: Configuration',
       '    items:',
@@ -328,6 +332,7 @@ function buildMinimalRepoFixture(): string {
       '      - /docs/configuration/sandbox-backends/',
       '      - /docs/configuration/decision-routing/',
       '      - /docs/configuration/evolution-campaign/',
+      '      - /docs/configuration/campaign-snapshots/',
       'labels:',
       '  /docs/getting-started/architecture/: Architecture',
       '  /docs/getting-started/installation/: Installation',
@@ -337,6 +342,7 @@ function buildMinimalRepoFixture(): string {
       '  /docs/operations/coding-agents/: Coding Agents',
       '  /docs/walkthroughs/declarative-taskpack/: Declarative Taskpack',
       '  /docs/walkthroughs/managed-controller/: Managed Controller',
+      '  /docs/walkthroughs/managed-controller-in-isolated-host/: Managed Controller in Isolated Host',
       '  /docs/walkthroughs/evolutionary-campaign/: Evolutionary Campaign',
       '  /docs/configuration/taskpack/: Taskpack',
       '  /docs/configuration/task-contract/: Task Contract',
@@ -344,6 +350,7 @@ function buildMinimalRepoFixture(): string {
       '  /docs/configuration/sandbox-backends/: Sandbox Backends',
       '  /docs/configuration/decision-routing/: Decision Routing',
       '  /docs/configuration/evolution-campaign/: Evolution Campaign',
+      '  /docs/configuration/campaign-snapshots/: Campaign Snapshots',
       '',
     ].join('\n')
   );

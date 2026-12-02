@@ -1,15 +1,44 @@
+import { createHash } from 'node:crypto';
+import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LIMITS } from '@loopwright/core';
+import { LIMITS, type Digest } from '@loopwright/core';
 import { describePiAdapterFiles, type AdapterPolicy } from '@loopwright/agent-pi';
 import { resolveBuiltInPiCatalogModel, resolveCatalogModel } from '@loopwright/agent-pi/catalog';
 import { approvedState, selectRoleResources } from './config.js';
 import { validatePiSelectionOrRefuse } from './registry.js';
 import { readBoundedFile } from './files.js';
 import { installedHandlerDigests } from './handlers.js';
-import { freeze, canonical, hash, same } from './schema.js';
+import type { ControllerOwner } from './ownership.js';
+import { freeze, canonical, digestValue, hash, list, same, text, type Json } from './schema.js';
 import { refuse, result } from './errors.js';
 import { compactionTarget, descendants, reworkSubgraph } from './scheduler.js';
-import { CONTROLLER_LIMITS, type CheckpointCapacity, type CompiledPlan, type LoadedConfiguration, type PlannedNode, type PlannedRole, type RuntimeProfile, type StepHandoffSelect, type StepHandoffSelector, type StepHandoffSource, type VerifierSlot } from './types.js';
+import { isScriptDirectoryProtected, localCheckScriptDirectoryDigest, type LocalCheckRecorded, type LocalCheckScriptEntry } from './local-check.js';
+import { matchesScopePattern, type FrozenSource } from './source.js';
+import { CONTROLLER_LIMITS, type CheckpointCapacity, type CompiledPlan, type ExecPlannedRole, type LoadedConfiguration, type PlannedNode, type PlannedRole, type RuntimeProfile, type StepHandoffSelect, type StepHandoffSelector, type StepHandoffSource, type VerifierSlot } from './types.js';
+
+export function isExecRole(role: PlannedRole): role is ExecPlannedRole {
+  return role.adapter === 'exec' && 'exec' in role;
+}
+
+function placeholderRuntime(
+  id: string,
+  dockerPrefix: string,
+  files: { readonly sdkIntegrity: RuntimeProfile['identity']['sdkIntegrity']; readonly restrictionDigest: Digest },
+  graphDigest: Digest,
+): RuntimeProfile {
+  return {
+    id,
+    dockerExecutable: dockerPrefix,
+    dockerSocket: dockerPrefix + '.sock',
+    identity: {
+      sdkIntegrity: files.sdkIntegrity,
+      graphDigest,
+      configDigest: files.restrictionDigest,
+      imageDigest: 'sha256:' + '0'.repeat(64),
+      profile: 'linux/arm64',
+    },
+  };
+}
 function cloneHandoffSelector(item: StepHandoffSelector): StepHandoffSelector {
   const source: StepHandoffSource = item.source.kind === 'artifact'
     ? { kind: 'artifact', path: item.source.path }
@@ -38,7 +67,75 @@ export function checkpointCapacity(A: number, N: number, I: number, C: number, p
   if (D > 256) refuse('CONFIG_LIMIT', '/spec/controls', 'compile');
   return { A, N, I, C, V, J, D, publication, additionalRefs: 4, requiredRefs: 6, checkpointBytes: 40960 };
 }
-export function compilePlan(loaded: LoadedConfiguration) {
+/** What admission adds to every `command.v1` slot: the script directory digest read from the frozen baseline (`run`, `step next`), or the record already retained with the run (`resume`, `reconcile`; `LocalCheck` re-verifies it against the baseline before dispatch). */
+export type SlotAdmission =
+  | { readonly kind: 'baseline'; readonly source: FrozenSource; readonly owner: ControllerOwner }
+  | { readonly kind: 'retained'; readonly slots: readonly VerifierSlot[] };
+/** The slot record `prepareLocalCheck` needs; an admitted plan never lacks it. */
+export function recordedLocalCheck(slot: VerifierSlot): LocalCheckRecorded {
+  const digest = slot.scriptDirectoryDigest;
+  if (!digest) refuse('RECOVERY_REQUIRED', '', 'verification');
+  return { scriptDirectoryDigest: digest };
+}
+interface AdmittedScriptEntry extends LocalCheckScriptEntry { readonly hasShebang: boolean }
+const scriptPrefix = (script: string): string => { const dir = dirname(script); return dir === '.' ? '' : dir + '/'; };
+/** Every baseline entry under the referenced script directories, without materializing: classic sources hold the bytes, tree-overlay sources stream each blob once. */
+async function entriesUnder(source: FrozenSource, owner: ControllerOwner, prefixes: readonly string[]): Promise<Map<string, AdmittedScriptEntry>> {
+  const under = (name: string) => prefixes.some(prefix => prefix === '' || name.startsWith(prefix));
+  const entries = new Map<string, AdmittedScriptEntry>();
+  if (prefixes.length === 0) return entries;
+  if (source.version === 1) {
+    for (const item of source.artifacts) {
+      if (under(item.name)) {
+        entries.set(item.name, {
+          path: item.name,
+          mode: item.mode ?? '100644',
+          byteLength: item.bytes.byteLength,
+          sha256: hash(item.bytes).hex,
+          hasShebang: item.bytes.byteLength >= 2 && item.bytes[0] === 0x23 && item.bytes[1] === 0x21,
+        });
+      }
+    }
+    return entries;
+  }
+  const names = (source.baselineEntries ?? []).filter(item => under(item.name));
+  await owner.streamGitBatch(source.directory, names, async (entry, readChunks) => {
+    const digest = createHash('sha256');
+    let head0 = -1, head1 = -1;
+    await readChunks(async slice => {
+      if (slice.byteLength > 0 && head0 === -1) {
+        head0 = slice[0]!;
+        if (slice.byteLength > 1) head1 = slice[1]!;
+      } else if (slice.byteLength > 0 && head1 === -1) {
+        head1 = slice[0]!;
+      }
+      digest.update(slice);
+    });
+    entries.set(entry.name, {
+      path: entry.name,
+      mode: entry.mode,
+      byteLength: entry.byteLength,
+      sha256: digest.digest('hex'),
+      hasShebang: head0 === 0x23 && head1 === 0x21,
+    });
+  }, { phase: 'compile' });
+  return entries;
+}
+const baselineNames = (source: FrozenSource): readonly string[] => source.version === 1 ? source.artifacts.map(item => item.name) : (source.baselineEntries ?? []).map(item => item.name);
+/** The same rules `LocalCheck.#verifyBaseline` applies to the materialized tree, applied to the frozen baseline so the refusal precedes any run. */
+function admitScriptDirectory(entries: ReadonlyMap<string, AdmittedScriptEntry>, names: readonly string[], scope: CompiledPlan['scope'], parameters: Readonly<Record<string, Json>>, path: string): Digest {
+  const script = text(parameters.script, path + '/script'), prefix = scriptPrefix(script), directory = [...entries.values()].filter(entry => entry.path.startsWith(prefix));
+  const executable = directory.find(entry => entry.path === script);
+  if (!executable || executable.mode !== '100755' || !executable.hasShebang) refuse('CONFIG_REFERENCE', path + '/script', 'compile');
+  if (!isScriptDirectoryProtected(scope.protected, script)) refuse('CONFIG_SCHEMA', path + '/script', 'compile');
+  for (const entry of directory) if (!scope.protected.some(pattern => matchesScopePattern(pattern, entry.path))) refuse('CONFIG_SCHEMA', path + '/script', 'compile');
+  for (const item of list(parameters.toolchainPaths, path + '/toolchainPaths', 32)) {
+    const toolchain = text(item, path + '/toolchainPaths');
+    if (!names.some(name => name.startsWith(toolchain + '/'))) refuse('CONFIG_REFERENCE', path + '/toolchainPaths', 'compile');
+  }
+  return localCheckScriptDirectoryDigest(directory);
+}
+export function compilePlan(loaded: LoadedConfiguration, admission?: SlotAdmission) {
   return result(async (): Promise<CompiledPlan> => {
     const state = approvedState(loaded), config = loaded.configuration, task = config.spec.task, registry = loaded.registry.spec;
     if (
@@ -49,6 +146,8 @@ export function compilePlan(loaded: LoadedConfiguration) {
     }
     if (registry.resourceVersion !== task.spec.trustedContext.revision) refuse('CONFIG_REFERENCE', '/spec/task/spec/trustedContext', 'compile');
     if (config.spec.profiles.roles.length !== task.spec.roles.length || config.spec.profiles.steps.length !== task.spec.steps.length) refuse('CONFIG_REFERENCE', '/spec/profiles', 'compile');
+    const adapters = new Set(task.spec.roles.map(role => role.adapter));
+    if (adapters.has('exec') && adapters.size > 1) refuse('CONFIG_SCHEMA', '/spec/task/spec/roles', 'compile');
     const installed = await installedHandlerDigests();
     for (const handler of registry.handlers) if (!same(handler.digest, installed[handler.implementation])) refuse('CONFIG_REFERENCE', '/registry/spec/handlers', 'compile');
     const pending = [...task.spec.steps], orderedDAG: PlannedNode[] = [], done = new Set<string>();
@@ -105,15 +204,40 @@ export function compilePlan(loaded: LoadedConfiguration) {
           }
         }
       }
+      if (node.kind === 'agent' && node.handler.parameters.purpose === 'review') {
+        const reviewRole = task.spec.roles.find(item => item.id === node.roleId);
+        const reviewSelected = config.spec.profiles.roles.find(item => item.roleId === node.roleId);
+        const reviewProfile = registry.roleProfiles.find(item => item.id === reviewSelected?.profileRef);
+        if (reviewRole?.adapter === 'exec' || reviewProfile?.adapter === 'exec') {
+          refuse('CONFIG_SCHEMA', '/spec/profiles/steps', 'compile');
+        }
+      }
       if (node.handler.implementation === 'pi.compact.v1') {
         const compactRole = task.spec.roles.find(item => item.id === node.roleId);
         const compactSelected = config.spec.profiles.roles.find(item => item.roleId === node.roleId);
         const compactProfile = registry.roleProfiles.find(item => item.id === compactSelected?.profileRef);
-        if (compactRole?.adapter === 'delegated' || compactProfile?.adapter === 'delegated') refuse('CAPABILITY_UNSUPPORTED', '/spec/profiles/steps', 'compile');
+        if (
+          compactRole?.adapter === 'delegated'
+          || compactProfile?.adapter === 'delegated'
+          || compactRole?.adapter === 'exec'
+          || compactProfile?.adapter === 'exec'
+        ) {
+          refuse('CAPABILITY_UNSUPPORTED', '/spec/profiles/steps', 'compile');
+        }
         compactionTarget({ orderedDAG }, node.id);
       }
     }
     const verifierSlots: VerifierSlot[] = [], networkCredentials: { readonly ref: string; readonly consumer: 'gate' | 'publisher' }[] = [];
+    // Script directories are read once for the `command.v1` handlers actually referenced by acceptance checks; a root-level script covers the whole tree.
+    let scriptEntries: Map<string, AdmittedScriptEntry> | null = null;
+    const referencedCommandPrefixes = [...new Set(
+      task.spec.acceptance.checks.flatMap(item => {
+        const matches = registry.handlers.filter(h => h.kind === 'check' && h.parameters.checkId === item.id);
+        return matches.length === 1 && matches[0]!.implementation === 'command.v1'
+          ? [scriptPrefix(String(matches[0]!.parameters.script))]
+          : [];
+      }),
+    )];
     const networkCredential = (ref: string, consumer: 'gate' | 'publisher', path: string): void => {
       const binding = registry.credentialBindings.find(item => item.id === ref);
       if (!binding || binding.consumer !== consumer) refuse('CONFIG_REFERENCE', path, 'compile');
@@ -123,6 +247,7 @@ export function compilePlan(loaded: LoadedConfiguration) {
       const matches = registry.handlers.filter(handler => handler.kind === 'check' && handler.parameters.checkId === check.id);
       if (matches.length !== 1) refuse('CONFIG_REFERENCE', '/spec/task/spec/acceptance', 'compile');
       const handler = matches[0]!;
+      let commandScriptDigest: Digest | null = null;
       const requiresHardware = check.allowedEvidenceLevels.includes('hardware_execution');
       if (requiresHardware) {
         if (check.allowedEvidenceLevels.length !== 1 || !check.targetCellId) {
@@ -149,8 +274,17 @@ export function compilePlan(loaded: LoadedConfiguration) {
         if (!endpoint) refuse('CONFIG_REFERENCE', '/registry/spec/gateEndpoints', 'compile');
         networkCredential(endpoint.signingCredentialRef, 'gate', '/registry/spec/gateEndpoints');
         if (endpoint.authCredentialRef !== null) networkCredential(endpoint.authCredentialRef, 'gate', '/registry/spec/gateEndpoints');
+      } else if (handler.implementation === 'command.v1') {
+        // `check` has no repository: the scope rule and the evidence level are static; files resolve at admission only.
+        const handlerPath = '/registry/spec/handlers/' + registry.handlers.indexOf(handler);
+        if (!check.allowedEvidenceLevels.includes('host_execution')) refuse('CONFIG_SCHEMA', '/spec/task/spec/acceptance', 'compile');
+        if (!isScriptDirectoryProtected(task.spec.scope.protected, text(handler.parameters.script, handlerPath + '/parameters/script'))) refuse('CONFIG_SCHEMA', handlerPath + '/parameters/script', 'compile');
+        if (admission?.kind === 'baseline') {
+          if (!scriptEntries) scriptEntries = await entriesUnder(admission.source, admission.owner, referencedCommandPrefixes);
+          commandScriptDigest = admitScriptDirectory(scriptEntries, baselineNames(admission.source), task.spec.scope, handler.parameters, handlerPath + '/parameters');
+        } else if (admission?.kind === 'retained') commandScriptDigest = digestValue(admission.slots.find(item => item.checkId === check.id && item.handler.implementation === 'command.v1')?.scriptDirectoryDigest, handlerPath + '/parameters/script');
       }
-      verifierSlots.push({ id: 'check.' + check.id, checkId: check.id, implicit: null, handler });
+      verifierSlots.push({ id: 'check.' + check.id, checkId: check.id, implicit: null, handler, ...(commandScriptDigest ? { scriptDirectoryDigest: commandScriptDigest } : {}) });
     }
     for (const [implementation, implicit] of [['scope.v1', 'scope'], ['no-change.v1', 'no_change']] as const) {
       const matches = registry.handlers.filter(handler => handler.implementation === implementation && handler.parameters.checkId === null);
@@ -212,12 +346,12 @@ export function compilePlan(loaded: LoadedConfiguration) {
         refuse('CONFIG_REFERENCE', '/spec/profiles/roles', 'compile');
       }
       const active = orderedDAG.some(node => node.roleId === role.id);
-      if (active && (task.spec.budgets.enforcement.tokens !== 'soft_accounting' || profile.context.mode !== 'estimated_guard' || task.spec.budgets.perCallOutputTokens > profile.context.maxOutputTokens)) {
+      if (adapter !== 'exec' && active && (task.spec.budgets.enforcement.tokens !== 'soft_accounting' || profile.context.mode !== 'estimated_guard' || task.spec.budgets.perCallOutputTokens > profile.context.maxOutputTokens)) {
         refuse('CAPABILITY_UNSUPPORTED', '/registry/spec/roleProfiles', 'compile');
       }
       const mcpEnabled = role.tools.includes('mcp__workspace__read_file');
       let mcp: PlannedRole['policy']['mcp'];
-      if (adapter === 'delegated' && profile.mcp === null) {
+      if ((adapter === 'delegated' || adapter === 'exec') && profile.mcp === null) {
         if (role.tools.some(tool => tool === 'codemode' || tool === 'mcp__workspace__read_file')) {
           refuse('CAPABILITY_UNSUPPORTED', '/spec/profiles/roles', 'compile');
         }
@@ -254,22 +388,50 @@ export function compilePlan(loaded: LoadedConfiguration) {
       const roleResources = selectRoleResources(task.spec.trustedContext.resources, role.resourceIds, 'compile').map(
         item => ({ id: item.id, kind: item.kind, path: item.path, digest: item.digest }),
       );
+      if (adapter === 'exec') {
+        if (profile.providerCredentialRef !== null || profile.runtimeRef !== null || profile.mcp !== null || !profile.exec) {
+          refuse('CONFIG_SCHEMA', '/registry/spec/roleProfiles', 'compile');
+        }
+        for (const ref of profile.exec.credentialRefs ?? []) {
+          const binding = registry.credentialBindings.find(item => item.id === ref);
+          if (!binding || binding.consumer !== 'exec') refuse('CONFIG_REFERENCE', '/registry/spec/roleProfiles', 'compile');
+          neededCredentials.add(binding.id);
+        }
+        const runtime = placeholderRuntime('exec.none', '/nonexistent/exec.none', files, graphDigest);
+        const execRole: ExecPlannedRole = {
+          roleId: role.id,
+          adapter: 'exec',
+          profileRef: profile.id,
+          providerCredentialRef: null,
+          runtime,
+          policy: {
+            version: 2,
+            policyId: 'controller.' + loaded.registryDigest.hex.slice(0, 32),
+            resourceVersion: registry.resourceVersion,
+            adapterId: 'pi',
+            adapterVersion: '0.0.0',
+            runtime: runtime.identity,
+            selection: { provider: role.provider, model: role.model, thinking: role.thinking, api: 'openai-responses' },
+            resources: [files.preamble, ...roleResources],
+            tools: role.tools,
+            mcp,
+            context: profile.context,
+            accounting: 'soft_only',
+            retry: 'sender_only',
+            extensions: [],
+            privateArtifacts: true,
+            limits: roleLimits,
+          },
+          exec: profile.exec,
+        };
+        roles.push(execRole);
+        continue;
+      }
       if (adapter === 'delegated') {
         if (profile.providerCredentialRef !== null) refuse('CONFIG_SCHEMA', '/registry/spec/roleProfiles', 'compile');
         let runtime: RuntimeProfile;
         if (profile.runtimeRef === null) {
-          runtime = {
-            id: 'delegated.none',
-            dockerExecutable: '/nonexistent/delegated',
-            dockerSocket: '/nonexistent/delegated.sock',
-            identity: {
-              sdkIntegrity: files.sdkIntegrity,
-              graphDigest,
-              configDigest: files.restrictionDigest,
-              imageDigest: 'sha256:' + '0'.repeat(64),
-              profile: 'linux/arm64',
-            },
-          };
+          runtime = placeholderRuntime('delegated.none', '/nonexistent/delegated', files, graphDigest);
         } else {
           const found = registry.runtimeProfiles.find(item => item.id === profile.runtimeRef);
           if (!found || found.identity.sdkIntegrity !== files.sdkIntegrity || !same(found.identity.graphDigest, graphDigest) || !same(found.identity.configDigest, files.restrictionDigest)) {

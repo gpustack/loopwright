@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, open, realpath, unlink } from 'node:fs/promises';
+import { chmod, link, lstat, open, readdir, realpath, rm, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { ControllerFailure, refuse, type ControllerDiagnostic } from './errors.js';
 
@@ -436,5 +436,32 @@ export async function copyVerifiedFileReadOnly(
     if (tmpCreated && !tmpUnlinked) {
       await unlink(tmpPath).catch(() => {});
     }
+  }
+}
+
+/** Directories of a read-only tree refuse `rm`; restore owner write on every directory, never following links. A tree that vanishes mid-walk was discarded by someone else. */
+export async function removeTree(root: string, phase: ControllerDiagnostic['phase']): Promise<void> {
+  const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
+  try {
+    const openUp = async (abs: string): Promise<void> => {
+      const info = await lstat(abs).catch(error => {
+        if (missing(error)) return null;
+        throw error;
+      });
+      if (!info || info.isSymbolicLink() || !info.isDirectory()) return;
+      await chmod(abs, 0o700).catch(error => {
+        if (!missing(error)) throw error;
+      });
+      for (const name of await readdir(abs).catch(error => {
+        if (missing(error)) return [] as string[];
+        throw error;
+      })) {
+        await openUp(join(abs, name));
+      }
+    };
+    await openUp(root);
+    await rm(root, { recursive: true, force: true });
+  } catch {
+    refuse('CLEANUP_FAILED', '', phase);
   }
 }

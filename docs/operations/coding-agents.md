@@ -26,6 +26,8 @@ Zero Loopwright provider credentials, GitHub App keys, or workflow secrets are n
 | Declarative Taskpack | `--taskpack .loopwright/taskpack.yaml` | Compiles roles as `adapter: delegated` with `publication.mode: disabled` |
 | Managed Controller | `--config`, `--registry`, `--registry-sha256` | Uses `adapter: delegated` profiles with local `publication.mode: disabled` |
 
+For unattended local command execution without a pull loop (`loopwright run` inside an isolated host), configure `adapter: exec` instead of `adapter: delegated` (see [Managed Controller in Isolated Host](../walkthroughs/managed-controller-in-isolated-host.md)); `loopwright step` refuses `exec` plans.
+
 ## Skill and prompt
 
 ### Portable skill

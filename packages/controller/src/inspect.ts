@@ -1,12 +1,13 @@
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { reopenLocalRun, type LocalRunStore, type RunView } from '@loopwright/state';
-import { aggregateUsage, digestArtifact, validateDocument, type ArtifactManifest, type RequestUsage, type UsageSummary } from '@loopwright/core';
+import { aggregateUsage, digestArtifact, validateDocument, type ArtifactManifest, type ArtifactRef, type RequestUsage, type UsageSummary } from '@loopwright/core';
 import { result, refuse, type ControllerResult } from './errors.js';
 import { readRetained, type RetainedRunInput } from './retained.js';
 import { ProgressStore, journal, type ProgressHead } from './progress.js';
 import { decodeCandidateCapture } from './capture.js';
 import { countDelegatedBudgets } from './budget-observations.js';
+import { collectExecUsage } from './exec-role.js';
 import { parseSourceTree } from './source.js';
 import { resolveCanonicalCasBlobPath, stateValue, checkedRef, streamVerifiedCasBlob } from './storage.js';
 import { parsePrivateJson } from './parser.js';
@@ -266,6 +267,7 @@ export function inspectRun(input: InspectRunInput): Promise<ControllerResult<Ins
       catch { bundle.absent('candidate.files.json'); }
     } else bundle.absent('candidate.files.json');
     const validResult = validateDocument(primary, 'RunResult');
+    const execUsage = await collectExecUsage(saved.records.operations, saved.artifacts);
     let usage: UsageSummary | null = null;
     if (validResult.ok && same(validResult.value.spec.subject.lockHash, saved.lock.spec.lockHash)) {
       bundle.json('result.json', validResult.value); bundle.add('result.md', Buffer.from('Run ' + runId + '\nStatus: ' + validResult.value.spec.status + '\n'));
@@ -286,14 +288,43 @@ export function inspectRun(input: InspectRunInput): Promise<ControllerResult<Ins
           });
         }
       }
+      for (const item of execUsage.requests) {
+        requestUsages.push(item);
+      }
       const aggregated = aggregateUsage(requestUsages);
       if (aggregated.ok) usage = aggregated.value;
     }
     if (observed?.verification) bundle.json('verification.json', observed.verification); else bundle.absent('verification.json');
+    // Every verifier receipt row with its output reference and the receipt record itself: a `command.v1` receipt names its method, script, script directory digest, and registry digest here.
+    const receipts: { readonly slot: string; readonly generation: number; readonly operationId: string; readonly output: ArtifactRef | null; readonly receipt: unknown }[] = [];
+    for (const row of head?.progress.verifierReceipts ?? []) {
+      let receipt: unknown = null;
+      if (row.receipt !== null) { try { receipt = parsePrivateJson(await saved.artifacts.read(row.receipt, 65536), 65536); } catch { receipt = null; } }
+      receipts.push({ slot: row.slot, generation: row.generation, operationId: row.operationId, output: row.output, receipt });
+    }
+    bundle.json('verifier-receipts.json', { version: 1, entries: receipts });
     if (observed?.events) {
       try { bundle.add('events.jsonl', await saved.artifacts.read(checkedRef(observed.events), 4194304)); } catch { bundle.absent('events.jsonl'); }
     } else bundle.absent('events.jsonl');
-    bundle.json('usage.json', { version: 1, ledger: saved.effectiveLedger, requests: saved.records.requests.map(row => ({ requestId: row.admission.requestId, state: row.state, usage: (row.resolution?.kind === 'terminal_usage' ? row.resolution.observation : row.initialObservation)?.usage ?? null })), summary: usage });
+    const storeUsageRows = saved.records.requests.map(row => ({ requestId: row.admission.requestId, state: row.state, usage: (row.resolution?.kind === 'terminal_usage' ? row.resolution.observation : row.initialObservation)?.usage ?? null }));
+    const execUsageRows = execUsage.entries.flatMap(entry =>
+      entry.requests.map(req => ({
+        requestId: req.requestId,
+        state: entry.state,
+        source: 'exec' as const,
+        operationId: entry.operationId,
+        attemptId: entry.attemptId,
+        usageReported: entry.usageReported,
+        usage: req,
+      })),
+    );
+    bundle.json('usage.json', {
+      version: 1,
+      ledger: saved.effectiveLedger,
+      requests: [...storeUsageRows, ...execUsageRows],
+      ...(execUsage.entries.length > 0 ? { exec: execUsage.entries } : {}),
+      summary: usage,
+    });
     bundle.json('checkpoint.manifest.json', { version: 1, runId, lockHash: saved.lock.spec.lockHash, checkpoints: saved.records.checkpoints.map(cp => ({ checkpointId: cp.checkpointId, sequence: cp.sequence, subject: cp.subject, artifacts: cp.additionalArtifacts })) });
     for (const name of ['review.json', 'memory.json']) bundle.absent(name, 'outside_scope', 'not_run');
     let externalUrl: string | null = null;

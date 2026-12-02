@@ -3078,3 +3078,128 @@ test('Fix Pass #3 — exact 0o7777 CAS permission mask (rejects 0o1400) and mixe
     await mixedRelay.close();
   }
 });
+
+test('benchmark-gate.v1 accepts optional isolation: docker in hardwareProvenance and refuses isolation: host_attested fail-closed', async () => {
+  // 1. Schema-level checkedHardwareProvenance checks
+  const omitted = checkedHardwareProvenance(makeProvenance());
+  assert.equal(omitted.isolation, undefined);
+
+  const dockerProv = checkedHardwareProvenance(makeProvenance({ isolation: 'docker' }));
+  assert.equal(dockerProv.isolation, 'docker');
+
+  const hostProv = checkedHardwareProvenance(makeProvenance({ isolation: 'host_attested' }));
+  assert.equal(hostProv.isolation, 'host_attested');
+
+  for (const badIsolation of ['podman', '', null, 123, {}]) {
+    assert.throws(
+      () => checkedHardwareProvenance({ ...makeProvenance(), isolation: badIsolation }),
+      /ARTIFACT_INVALID/,
+      `expected ARTIFACT_INVALID for isolation=${JSON.stringify(badIsolation)}`,
+    );
+  }
+
+  // 2. Disposition and blob-pull gating: docker passes; host_attested blocks with HARDWARE_PROVENANCE_MISMATCH
+  const targetHardware = { accelerator: 'sm_90a', isolationMode: 'whole_device' as const, deviceCount: 1 };
+  const dockerDisp = computeBenchmarkDisposition({
+    verdict: {
+      status: 'approved',
+      reason: null,
+      expiresAtMs: String(Date.now() + 600_000),
+      preemptionCount: 0,
+      hardwareProvenance: dockerProv,
+      metrics: { latency_us: 42 },
+    },
+    timedOut: false,
+    sawPreemption: false,
+    wallClockValid: true,
+    targetHardware,
+    targetCellId: 'cuda-sm90',
+    allowSyntheticHardwareProbe: false,
+    metricThresholds: [{ kind: 'bounds', metric: 'latency_us', max: 100 }],
+    casOutcome: 'ok',
+  });
+  assert.equal(dockerDisp.status, 'passed');
+  assert.equal(dockerDisp.reason, null);
+
+  const hostDisp = computeBenchmarkDisposition({
+    verdict: {
+      status: 'approved',
+      reason: null,
+      expiresAtMs: String(Date.now() + 600_000),
+      preemptionCount: 0,
+      hardwareProvenance: hostProv,
+      metrics: { latency_us: 42 },
+    },
+    timedOut: false,
+    sawPreemption: false,
+    wallClockValid: true,
+    targetHardware,
+    targetCellId: 'cuda-sm90',
+    allowSyntheticHardwareProbe: false,
+    metricThresholds: [{ kind: 'bounds', metric: 'latency_us', max: 100 }],
+    casOutcome: 'ok',
+  });
+  assert.equal(hostDisp.status, 'blocked');
+  assert.equal(hostDisp.reason, 'HARDWARE_PROVENANCE_MISMATCH');
+
+  // 3. Full relay round-trip: isolation: 'docker' passes end-to-end; isolation: 'host_attested' blocks without pulling blobs
+  const outBytes = Buffer.from('profile-trace\n', 'utf8');
+  const outSha = sha256Hex(outBytes);
+  const dockerRelay = await startMockRelay({
+    outputBlobs: new Map([[outSha, { bytes: outBytes }]]),
+    onPoll: () => ({
+      status: 'approved',
+      metrics: { latency_us: 42 },
+      hardwareProvenance: makeProvenance({ isolation: 'docker' }),
+      outputArtifacts: [{ name: 'trace.txt', digest: { algorithm: 'sha256', hex: outSha }, byteLength: outBytes.byteLength }],
+    }),
+  });
+  const fDocker = await createBenchmarkFixture({ relayUrl: dockerRelay.url });
+  try {
+    const res = assertOk(
+      await runCycleWithPorts({
+        configuration: fDocker.loaded,
+        repository: fDocker.repository,
+        runRoot: fDocker.runRoot,
+        runId: 'run-bench-docker-isolation',
+      }),
+    );
+    assert.equal(res.kind, 'result');
+    if (res.kind === 'result') {
+      assert.equal(res.result.spec.status, 'completed');
+    }
+    assert.equal(dockerRelay.getRequests.length, 1);
+  } finally {
+    await fDocker.cleanup();
+    await dockerRelay.close();
+  }
+
+  const hostRelay = await startMockRelay({
+    outputBlobs: new Map([[outSha, { bytes: outBytes }]]),
+    onPoll: () => ({
+      status: 'approved',
+      metrics: { latency_us: 42 },
+      hardwareProvenance: makeProvenance({ isolation: 'host_attested' }),
+      outputArtifacts: [{ name: 'trace.txt', digest: { algorithm: 'sha256', hex: outSha }, byteLength: outBytes.byteLength }],
+    }),
+  });
+  const fHost = await createBenchmarkFixture({ relayUrl: hostRelay.url });
+  try {
+    const res = assertOk(
+      await runCycleWithPorts({
+        configuration: fHost.loaded,
+        repository: fHost.repository,
+        runRoot: fHost.runRoot,
+        runId: 'run-bench-host-attested-refused',
+      }),
+    );
+    assert.equal(res.kind, 'result');
+    if (res.kind === 'result') {
+      assert.equal(res.result.spec.status, 'blocked');
+    }
+    assert.equal(hostRelay.getRequests.length, 0, 'untrusted host_attested output blobs must never be pulled');
+  } finally {
+    await fHost.cleanup();
+    await hostRelay.close();
+  }
+});

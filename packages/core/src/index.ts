@@ -1,6 +1,6 @@
 export { API_VERSION } from './boundary.js';
 export {
-  LIMITS, OVERLAY_LIMITS, HANDOFF_LIMITS, VERIFIER_ARTIFACT_LIMITS,
+  LIMITS, OVERLAY_LIMITS, HANDOFF_LIMITS, VERIFIER_ARTIFACT_LIMITS, EXEC_LIMITS, LOCAL_CHECK_LIMITS,
   type OverlayLimits, type OverlayLimitsInput, type OverlayLimitOptions,
 } from './limits.js';
 export {
@@ -12,8 +12,8 @@ export {
   isVerifierNamespacePath, parseVerifierArtifactPath, type VerifierArtifactPath,
 } from './scope.js';
 export {
-  isWritablePath, resolveOverlayLimits, matchesDriverConstraint,
-  type TaskContract, type ReworkPolicy, type Digest, type ArtifactRef, type EvidenceLevel, type CheckStatus,
+  isWritablePath, resolveOverlayLimits, matchesDriverConstraint, handlerCapability,
+  type HandlerCapability, type TaskContract, type ReworkPolicy, type Digest, type ArtifactRef, type EvidenceLevel, type CheckStatus,
   type MetricValue, type MetricsMap, type FindingSeverity, type StructuredFinding,
   type StepHandoffSource, type StepHandoffSelect, type StepHandoffSelector,
   type ResourceActivationPhase, type ResourceActivationRule,
@@ -38,6 +38,10 @@ export {
 } from './evidence.js';
 export { aggregateUsage, type RequestUsage, type Quantity, type Aggregate, type UsageSummary } from './usage.js';
 export { SecretScrubber } from './scrubber.js';
+export {
+  LOCAL_CHECK_ENV_NAMES, LOCAL_CHECK_ENV_FIXED, LOCAL_CHECK_PATH_BASE, isLocalCheckEnvName, parseLocalCheckOut,
+  type LocalCheckSpec, type LocalCheckOutput,
+} from './local-check-contract.js';
 export { constructRunResult, type RunResult, type RunStatus, type MemoryObservation, type NoChangeVerification } from './results.js';
 import { contractSchema, resolveOverlayOptions, type TaskContract } from './contracts.js';
 import { lockSchema, type TaskLock } from './identity.js';

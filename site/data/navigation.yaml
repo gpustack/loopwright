@@ -13,6 +13,7 @@ groups:
     items:
       - /docs/walkthroughs/declarative-taskpack/
       - /docs/walkthroughs/managed-controller/
+      - /docs/walkthroughs/managed-controller-in-isolated-host/
       - /docs/walkthroughs/evolutionary-campaign/
   - name: Configuration
     items:
@@ -22,6 +23,7 @@ groups:
       - /docs/configuration/sandbox-backends/
       - /docs/configuration/decision-routing/
       - /docs/configuration/evolution-campaign/
+      - /docs/configuration/campaign-snapshots/
 
 labels:
   /docs/getting-started/architecture/: Architecture
@@ -32,6 +34,7 @@ labels:
   /docs/operations/coding-agents/: Coding Agents
   /docs/walkthroughs/declarative-taskpack/: Declarative Taskpack
   /docs/walkthroughs/managed-controller/: Managed Controller
+  /docs/walkthroughs/managed-controller-in-isolated-host/: Managed Controller in Isolated Host
   /docs/walkthroughs/evolutionary-campaign/: Evolutionary Campaign
   /docs/configuration/taskpack/: Taskpack
   /docs/configuration/task-contract/: Task Contract
@@ -39,3 +42,4 @@ labels:
   /docs/configuration/sandbox-backends/: Sandbox Backends
   /docs/configuration/decision-routing/: Decision Routing
   /docs/configuration/evolution-campaign/: Evolution Campaign
+  /docs/configuration/campaign-snapshots/: Campaign Snapshots

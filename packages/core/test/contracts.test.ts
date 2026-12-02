@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { admitTask, resolveOverlayLimits, validateDocument, LIMITS, OVERLAY_LIMITS } from '../src/index.js';
+import { handlerCapability } from '../src/contracts.js';
+import { EXEC_LIMITS, LOCAL_CHECK_LIMITS } from '../src/limits.js';
 import { contract, code, value } from './fixtures.js';
 
 test('contract accepts exact builtin/MCP tools without weakening identifiers', () => {
@@ -169,6 +171,44 @@ test('contract supports at least 16 roles and 16 steps', () => {
     dependsOn: i === 0 ? [] : [`step-${i - 1}`],
   }));
   assert.equal(validateDocument(input, 'TaskContract').ok, true);
+});
+
+test('host_execution is an accepted evidence level for acceptance checks', () => {
+  const alone = contract();
+  alone.spec.acceptance.checks[0]!.allowedEvidenceLevels = ['host_execution'];
+  assert.deepEqual(value(validateDocument(alone, 'TaskContract')).spec.acceptance.checks[0]!.allowedEvidenceLevels, ['host_execution']);
+
+  const mixed = contract();
+  mixed.spec.acceptance.checks[0]!.allowedEvidenceLevels = ['host_execution', 'local_execution'];
+  assert.deepEqual(value(validateDocument(mixed, 'TaskContract')).spec.acceptance.checks[0]!.allowedEvidenceLevels, ['host_execution', 'local_execution']);
+
+  const unknown = contract();
+  unknown.spec.acceptance.checks[0]!.allowedEvidenceLevels = ['host_executions'];
+  assert.equal(code(validateDocument(unknown, 'TaskContract')), 'VALUE_ENUM');
+});
+
+test('handlerCapability accepts host_execution beside the existing handler capability vocabulary', () => {
+  for (const capability of ['pi', 'compaction', 'inert_bytes', 'read_only', 'external_service', 'hardware_execution', 'host_execution']) {
+    assert.equal(handlerCapability(capability, '/capabilities'), capability);
+  }
+  for (const capability of ['network', 'host_execution_', '', 'HOST_EXECUTION']) {
+    assert.throws(
+      () => handlerCapability(capability, '/capabilities'),
+      (err: unknown) => err instanceof Error && err.message === 'VALUE_ENUM',
+      capability,
+    );
+  }
+});
+
+test('limits carry the command.v1 and exec bounds named by the spec', () => {
+  assert.equal(LOCAL_CHECK_LIMITS.timeoutMsMin, 1000);
+  assert.equal(LOCAL_CHECK_LIMITS.timeoutMsMax, 3600000);
+  assert.equal(LOCAL_CHECK_LIMITS.checkOutBytes, 65536);
+  assert.equal(EXEC_LIMITS.captureBytesMin, 1024);
+  assert.equal(EXEC_LIMITS.captureBytesMax, 1048576);
+  assert.equal(EXEC_LIMITS.captureBytesDefault, 65536);
+  assert.equal(EXEC_LIMITS.commandEntriesMin, 1);
+  assert.equal(EXEC_LIMITS.commandEntriesMax, 64);
 });
 
 test('OVERLAY_LIMITS and resolveOverlayLimits validate configurable overlay ceilings', () => {

@@ -1,13 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { lstat, mkdir, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { stringify } from 'yaml';
 import { admitTask } from '@loopwright/core';
 import { compilePlan } from '../src/compile.js';
 import { loadConfiguration, approvedState } from '../src/config.js';
+import { runCycleWithPorts } from '../src/controller.js';
 import { validateRegistry } from '../src/registry.js';
+import { stepNext } from '../src/step.js';
 import { parseDocumentBytes } from '../src/parser.js';
+import { canonical } from '../src/schema.js';
 import type { ControllerResult } from '../src/errors.js';
 import type {
   RoleAdapterKind,
@@ -15,6 +19,7 @@ import type {
   RoleSelectionOverride,
   RoleModelOverride,
   StepYield,
+  ExecPlannedRole,
 } from '../src/types.js';
 import { configurationFixture, TOKEN } from './config-fixtures.js';
 import { installedHandlerDigests } from '../src/handlers.js';
@@ -776,4 +781,365 @@ test('non-null profile.mcp on a delegated role validates scriptDigest and popula
     await f.cleanup();
   }
 });
+
+test('compilePlan compiles adapter: exec role without runtimeProfile, provider credential, or context guard, enforces credentialRefs parity, and refuses compaction and review steps', async () => {
+  const f = await configurationFixture();
+  try {
+    const execSecret = 'EXEC_COMPILE_SECRET_Aa11Bb22Cc33';
+    f.environment['LLM_TOKEN'] = execSecret;
+    set(f.registry, ['spec', 'runtimeProfiles'], []);
+    set(f.registry, ['spec', 'credentialBindings'], [{
+      id: 'llm-token',
+      consumer: 'exec',
+      destinationRef: 'openai',
+      environmentNames: ['LLM_TOKEN'],
+      template: '${LLM_TOKEN}',
+    }]);
+    set(f.registry, ['spec', 'environmentBindings'], [{
+      name: 'LLM_TOKEN',
+      classification: 'credential',
+      paths: ['/spec/credentials/0/template'],
+    }]);
+    set(f.registry, ['spec', 'roleProfiles'], [{
+      id: 'author',
+      adapter: 'exec',
+      runtimeRef: null,
+      providerCredentialRef: null,
+      selection: { provider: 'openai', model: 'gpt-5', thinking: 'medium' },
+      tools: ['read', 'write', 'edit'],
+      context: {
+        mode: 'estimated_guard',
+        estimator: 'lw-pi-final-json-bytes-v1',
+        proofId: null,
+        version: 1,
+        evidence: 'estimated',
+        workingWindowCeiling: 98304,
+        maxRequestBytes: 65536,
+        serviceMargin: 32768,
+        toolReserve: 16384,
+        maxOutputTokens: 1,
+      },
+      mcp: null,
+      limits: { requests: 16 },
+      exec: {
+        command: ['/usr/local/bin/forgevo-author'],
+        args: ['--strict'],
+        env: { FORGEVO_LLM_BASE_URL: 'https://api.example.com/v1' },
+        credentialRefs: ['llm-token'],
+        timeoutMs: 60000,
+        captureBytes: 32768,
+      },
+    }]);
+    set(f.config, ['spec', 'credentials'], [{ ref: 'llm-token', template: '${LLM_TOKEN}' }]);
+    set(f.config, ['spec', 'profiles', 'roles'], [{ roleId: 'author', profileRef: 'author' }]);
+    set(f.config, ['spec', 'task', 'spec', 'budgets', 'perCallOutputTokens'], 1024);
+    set(f.config, ['spec', 'task', 'spec', 'roles'], [{
+      id: 'author',
+      adapter: 'exec',
+      provider: 'openai',
+      model: 'gpt-5',
+      thinking: 'medium',
+      tools: ['read', 'write'],
+    }]);
+    set(f.config, ['spec', 'task', 'spec', 'steps'], [
+      { id: 'build', kind: 'agent', uses: 'package.patch', roleId: 'author', dependsOn: [] },
+    ]);
+    await f.save();
+
+    const loaded = good(await f.load());
+    const plan = good(await compilePlan(loaded));
+    assert.equal(plan.roles.length, 1);
+    const planned = plan.roles[0]! as ExecPlannedRole;
+    assert.equal(planned.roleId, 'author');
+    assert.equal(planned.adapter, 'exec');
+    assert.equal(planned.providerCredentialRef, null);
+    assert.equal(planned.runtime.id, 'exec.none');
+    assert.equal(planned.runtime.dockerExecutable, '/nonexistent/exec.none');
+    assert.equal(planned.runtime.dockerSocket, '/nonexistent/exec.none.sock');
+    assert.deepEqual(planned.policy.tools, ['read', 'write']);
+    assert.deepEqual(planned.policy.mcp.names, []);
+    assert.deepEqual(planned.policy.mcp.effects, []);
+    assert.equal(planned.policy.limits.requests, 16);
+    assert.equal(planned.exec.timeoutMs, 60000);
+    assert.equal(planned.exec.captureBytes, 32768);
+    assert.deepEqual(planned.exec.args, ['--strict']);
+    assert.deepEqual(plan.credentialReferences, [
+      { ref: 'llm-token', consumer: 'exec', destinationRef: 'openai' },
+    ]);
+    assert.equal(canonical(plan).includes(execSecret), false);
+
+    // Unreferenced vault credential fails credential set equality at compile
+    f.environment['UNUSED_TOKEN'] = execSecret;
+    set(f.registry, ['spec', 'credentialBindings'], [
+      f.registry.spec.credentialBindings[0]!,
+      {
+        id: 'unused-token',
+        consumer: 'exec',
+        destinationRef: 'openai',
+        environmentNames: ['UNUSED_TOKEN'],
+        template: '${UNUSED_TOKEN}',
+      },
+    ]);
+    set(f.registry, ['spec', 'environmentBindings'], [
+      {
+        name: 'LLM_TOKEN',
+        classification: 'credential',
+        paths: ['/spec/credentials/0/template'],
+      },
+      {
+        name: 'UNUSED_TOKEN',
+        classification: 'credential',
+        paths: ['/spec/credentials/1/template'],
+      },
+    ]);
+    set(f.config, ['spec', 'credentials'], [
+      { ref: 'llm-token', template: '${LLM_TOKEN}' },
+      { ref: 'unused-token', template: '${UNUSED_TOKEN}' },
+    ]);
+    await f.save();
+    const extraVaultLoaded = good(await f.load());
+    const extraVaultPlan = await compilePlan(extraVaultLoaded);
+    assert.equal(extraVaultPlan.ok, false);
+    if (!extraVaultPlan.ok) {
+      assert.equal(extraVaultPlan.error.code, 'CONFIG_REFERENCE');
+      assert.equal(extraVaultPlan.error.path, '/spec/credentials');
+    }
+
+    // Restore single credential, test purpose: 'review' refusal (CONFIG_SCHEMA)
+    set(f.registry, ['spec', 'credentialBindings'], [f.registry.spec.credentialBindings[0]!]);
+    set(f.registry, ['spec', 'environmentBindings'], [{
+      name: 'LLM_TOKEN',
+      classification: 'credential',
+      paths: ['/spec/credentials/0/template'],
+    }]);
+    set(f.config, ['spec', 'credentials'], [{ ref: 'llm-token', template: '${LLM_TOKEN}' }]);
+    const installed = await installedHandlerDigests();
+    set(f.registry, ['spec', 'handlers'], [
+      ...f.registry.spec.handlers,
+      {
+        id: 'package.review',
+        kind: 'agent',
+        implementation: 'pi.agent.v1',
+        version: 1,
+        digest: installed['pi.agent.v1'],
+        parameters: { prompt: 'Review the candidate.', purpose: 'review' },
+        capabilities: ['pi'],
+      },
+    ]);
+    set(f.config, ['spec', 'task', 'spec', 'steps'], [
+      { id: 'build', kind: 'agent', uses: 'package.patch', roleId: 'author', dependsOn: [] },
+      { id: 'review', kind: 'agent', uses: 'package.review', roleId: 'author', dependsOn: ['build'] },
+    ]);
+    set(f.config, ['spec', 'profiles', 'steps'], [
+      { stepId: 'build', handlerRef: 'package.patch' },
+      { stepId: 'review', handlerRef: 'package.review' },
+    ]);
+    await f.save();
+    const reviewLoaded = good(await f.load());
+    const reviewPlan = await compilePlan(reviewLoaded);
+    assert.equal(reviewPlan.ok, false);
+    if (!reviewPlan.ok) {
+      assert.equal(reviewPlan.error.code, 'CONFIG_SCHEMA');
+      assert.equal(reviewPlan.error.phase, 'compile');
+    }
+
+    // Test pi.compact.v1 targeting exec role refuses CAPABILITY_UNSUPPORTED
+    set(f.registry, ['spec', 'handlers'], [
+      ...f.registry.spec.handlers.filter(h => h.id !== 'package.review'),
+      {
+        id: 'compact.step',
+        kind: 'agent',
+        implementation: 'pi.compact.v1',
+        version: 1,
+        digest: installed['pi.compact.v1'],
+        parameters: {},
+        capabilities: ['pi', 'compaction'],
+      },
+    ]);
+    set(f.config, ['spec', 'task', 'spec', 'steps'], [
+      { id: 'build', kind: 'agent', uses: 'package.patch', roleId: 'author', dependsOn: [] },
+      { id: 'compact', kind: 'agent', uses: 'compact.step', roleId: 'author', dependsOn: ['build'] },
+    ]);
+    set(f.config, ['spec', 'profiles', 'steps'], [
+      { stepId: 'build', handlerRef: 'package.patch' },
+      { stepId: 'compact', handlerRef: 'compact.step' },
+    ]);
+    await f.save();
+    const compactLoaded = good(await f.load());
+    const compactPlan = await compilePlan(compactLoaded);
+    assert.equal(compactPlan.ok, false);
+    if (!compactPlan.ok) {
+      assert.equal(compactPlan.error.code, 'CAPABILITY_UNSUPPORTED');
+      assert.equal(compactPlan.error.path, '/spec/profiles/steps');
+      assert.equal(compactPlan.error.phase, 'compile');
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('compilePlan and runCycleWithPorts refuse mixed exec + pi and exec + delegated plans with CONFIG_SCHEMA before creating runRoot', async () => {
+  for (const otherAdapter of ['pi', 'delegated'] as const) {
+    const f = await configurationFixture();
+    try {
+      const otherProfile =
+        otherAdapter === 'pi'
+          ? f.registry.spec.roleProfiles[0]!
+          : {
+              id: 'builder',
+              adapter: 'delegated' as const,
+              runtimeRef: null,
+              providerCredentialRef: null,
+              selection: { provider: 'antigravity', model: 'gemini-4-argon', thinking: 'low' },
+              tools: ['read'],
+              mcp: null,
+            };
+      const otherRole =
+        otherAdapter === 'pi'
+          ? f.config.spec.task.spec.roles[0]!
+          : {
+              id: 'builder',
+              adapter: 'delegated' as const,
+              provider: 'antigravity',
+              model: 'gemini-4-argon',
+              thinking: 'low',
+              tools: ['read'],
+            };
+      if (otherAdapter === 'delegated') {
+        set(f.registry, ['spec', 'runtimeProfiles'], []);
+        set(f.registry, ['spec', 'credentialBindings'], []);
+        set(f.registry, ['spec', 'environmentBindings'], []);
+        set(f.config, ['spec', 'credentials'], []);
+      }
+      set(f.registry, ['spec', 'roleProfiles'], [
+        otherProfile,
+        {
+          id: 'author',
+          adapter: 'exec',
+          runtimeRef: null,
+          providerCredentialRef: null,
+          selection: { provider: 'openai', model: 'gpt-5', thinking: 'medium' },
+          tools: ['read', 'write'],
+          mcp: null,
+          exec: { command: ['/usr/local/bin/forgevo-author'], timeoutMs: 60000 },
+        },
+      ]);
+      set(f.config, ['spec', 'task', 'spec', 'roles'], [
+        otherRole,
+        {
+          id: 'author',
+          adapter: 'exec',
+          provider: 'openai',
+          model: 'gpt-5',
+          thinking: 'medium',
+          tools: ['read', 'write'],
+        },
+      ]);
+      set(f.config, ['spec', 'profiles', 'roles'], [
+        { roleId: 'builder', profileRef: 'builder' },
+        { roleId: 'author', profileRef: 'author' },
+      ]);
+      await f.save();
+
+      const loaded = good(await f.load());
+      const compiled = await compilePlan(loaded);
+      assert.equal(compiled.ok, false, `exec + ${otherAdapter} compile`);
+      if (!compiled.ok) {
+        assert.equal(compiled.error.code, 'CONFIG_SCHEMA');
+        assert.equal(compiled.error.path, '/spec/task/spec/roles');
+        assert.equal(compiled.error.phase, 'compile');
+      }
+
+      const runRoot = join(f.root, 'runs-never-created');
+      const repository = join(f.root, 'repo');
+      await mkdir(repository, { mode: 0o700 });
+      const ran = await runCycleWithPorts({
+        configuration: loaded,
+        repository,
+        runRoot,
+        runId: 'mixed-plan-run',
+      });
+      assert.equal(ran.ok, false, `exec + ${otherAdapter} run`);
+      if (!ran.ok) {
+        assert.equal(ran.error.code, 'CONFIG_SCHEMA');
+        assert.equal(ran.error.path, '/spec/task/spec/roles');
+      }
+      assert.equal(await lstat(runRoot).then(() => true, () => false), false, 'runRoot not created');
+    } finally {
+      await f.cleanup();
+    }
+  }
+});
+
+test('stepNext refuses an all-exec plan with CAPABILITY_UNSUPPORTED at admission without creating the run directory', async () => {
+  const f = await configurationFixture();
+  try {
+    const repository = join(f.root, 'repository');
+    const runRoot = join(f.root, 'runs');
+    await mkdir(repository, { mode: 0o700 });
+    const gitEnv = {
+      PATH: '/usr/bin:/bin',
+      LANG: 'C',
+      LC_ALL: 'C',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      HOME: '/nonexistent',
+      GIT_TERMINAL_PROMPT: '0',
+    };
+    const git = (args: string[]) => execFileSync('/usr/bin/git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: repository, env: gitEnv, encoding: 'utf8' });
+    git(['init', '-q']);
+    await writeFile(join(repository, 'result.json'), JSON.stringify({ ok: true }), { mode: 0o600 });
+    git(['add', 'result.json']);
+    git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost.invalid', 'commit', '-qm', 'init']);
+    const revision = git(['rev-parse', 'HEAD']).trim();
+
+    set(f.registry, ['spec', 'runtimeProfiles'], []);
+    set(f.registry, ['spec', 'credentialBindings'], []);
+    set(f.registry, ['spec', 'environmentBindings'], []);
+    set(f.registry, ['spec', 'roleProfiles'], [{
+      id: 'author',
+      adapter: 'exec',
+      runtimeRef: null,
+      providerCredentialRef: null,
+      selection: { provider: 'openai', model: 'gpt-5', thinking: 'medium' },
+      tools: ['read', 'write'],
+      mcp: null,
+      exec: { command: ['/usr/local/bin/forgevo-author'], timeoutMs: 60000 },
+    }]);
+    set(f.config, ['spec', 'credentials'], []);
+    set(f.config, ['spec', 'profiles', 'roles'], [{ roleId: 'author', profileRef: 'author' }]);
+    set(f.config, ['spec', 'task', 'spec', 'target', 'baseRevision'], revision);
+    set(f.config, ['spec', 'task', 'spec', 'target', 'sourceRevision'], revision);
+    set(f.config, ['spec', 'task', 'spec', 'roles'], [{
+      id: 'author',
+      adapter: 'exec',
+      provider: 'openai',
+      model: 'gpt-5',
+      thinking: 'medium',
+      tools: ['read', 'write'],
+    }]);
+    set(f.config, ['spec', 'task', 'spec', 'steps'], [
+      { id: 'build', kind: 'agent', uses: 'package.patch', roleId: 'author', dependsOn: [] },
+    ]);
+    await f.save();
+
+    const loaded = good(await f.load());
+    const res = await stepNext({
+      configuration: loaded,
+      repository,
+      runRoot,
+      runId: 'exec-step-next-refused',
+    });
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.error.code, 'CAPABILITY_UNSUPPORTED');
+      assert.equal(res.error.path, '/spec/profiles/roles');
+      assert.equal(res.error.phase, 'admission');
+    }
+    assert.equal(await lstat(join(runRoot, 'exec-step-next-refused')).then(() => true, () => false), false, 'run directory not created');
+  } finally {
+    await f.cleanup();
+  }
+});
+
 

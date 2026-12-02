@@ -1,20 +1,24 @@
 import { mkdir, open, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { openPiAdapterV2, type PiAdapterV2, type PiCandidateArtifactInput, type PiHostV2, type PiOpenInputV2, type PiOutcomeV2 } from '@loopwright/agent-pi';
 import { LIMITS, admitTask, bindSubject, identifyManifest, validateRelativePath, type ArtifactManifest, type ArtifactRef, type Digest, type StepHandoffSelector, type StructuredFinding, type TaskLock } from '@loopwright/core';
-import { createLocalRun, type Authority, type LocalRunIdentity, type LocalRunStore } from '@loopwright/state';
+import { createLocalRun, type Authority, type LocalRunIdentity, type LocalRunStore, type OperationReceipt } from '@loopwright/state';
+import { materializeAttemptWorkspace } from './candidate-workspace.js';
 import { approvedState, selectRoleResources } from './config.js';
-import { compilePlan } from './compile.js';
+import { compilePlan, isExecRole, recordedLocalCheck } from './compile.js';
 import { ControllerFailure, refuse, result, safeDiagnostic, type ControllerDiagnostic } from './errors.js';
+import { EXEC_OUTCOME_MAX_BYTES, EXEC_ROLE_METHOD, EXEC_ROLE_PRODUCER_ID, collectExecUsage, runExecRole } from './exec-role.js';
+export { EXEC_ROLE_METHOD, EXEC_ROLE_PRODUCER_ID };
+import { readBoundedFile, removeTree } from './files.js';
 import { privateDirectory, ArtifactStore, checkedRef, stateValue, streamVerifiedCasBlob } from './storage.js';
 import { ControllerOwner, bootIdentity } from './ownership.js';
 import { effectiveRunHostPolicy, hostProtectionFromPolicy, resolveStoreLeaseMs, validatePortPolicyFields } from './retained.js';
 export { resolveStoreLeaseMs };
 import { compareUtf16, freezeSource, gitObjectOid, materializeBaseline, overlayManifestBounds, verifySource, type FrozenSource, type HostPathProtectionOptions } from './source.js';
 import { ProgressStore, stableId, journal, type ProgressHead } from './progress.js';
-import { captureRole, adoptRoleCapture, decodeCandidateCapture, nativeSessionId, type CapturedRole } from './capture.js';
+import { captureExecRole, captureRole, adoptRoleCapture, decodeCandidateCapture, nativeSessionId, type CapturedRole } from './capture.js';
 import {
   appendHandoffPromptBlock,
   evaluateStepHandoffSelectors,
@@ -39,6 +43,7 @@ import {
 } from './submission.js';
 import { prepareVerification, preflightVerification, Verifier, authenticatedCheck, verifierProofPaths, type PreflightRefusal, type VerifiedCheck, type ByteInventory, type PreparedVerification } from './verification.js';
 import { prepareGate, Gate, GATE_OUTPUT_BYTES, authenticatedGate, validateGateUrlOverrides, type PreparedGate } from './gate.js';
+import { LocalCheck, authenticatedLocalCheck, prepareLocalCheck, type PreparedLocalCheck } from './local-check.js';
 import {
   prepareBenchmarkGate,
   BenchmarkGate,
@@ -78,9 +83,11 @@ import {
   type ControllerProgress,
   type CycleAlignmentRoute,
   type CycleExecution,
+  type ExecPlannedRole,
   type LoadedConfiguration,
   type NodeCandidateSnapshot,
   type PersistedHostPolicy,
+  type PlannedNode,
   type PlannedRole,
   type RoleModelOverride,
   type StepMcpServerMetadata,
@@ -98,6 +105,44 @@ const VALID_ADVISORY_SOURCES: ReadonlySet<string> = new Set<AdvisoryDecisionSour
 const VALID_ALIGNMENT_ROUTES: ReadonlySet<string> = new Set<CycleAlignmentRoute>(['continue', 'revise', 'needs_review', 'blocked']);
 const VALID_CAPABILITY_TIERS: ReadonlySet<string> = new Set<AdvisoryCapabilityTier>(['fast', 'balanced', 'strongest']);
 const VALID_SOFT_COMPACTION_DECISIONS: ReadonlySet<string> = new Set(['compact', 'defer']);
+export const EXEC_MARKER_BYTES = 1_048_576;
+
+export function execOperationId(runId: string, attemptId: string): string {
+  return 'exec.' + hash('loopwright.dev/controller/exec/v1\0' + canonical({ runId, attemptId })).hex.slice(0, 40);
+}
+
+export function execMarkerPath(artifactsDirectory: string, operationId: string, kind: 'binding' | 'proof'): string {
+  return join(artifactsDirectory, 'exec-role-producer-' + hash(operationId).hex + '.' + kind + '.json');
+}
+
+export async function writeExecMarker(
+  artifacts: ArtifactStore,
+  operationId: string,
+  kind: 'binding' | 'proof',
+  value: unknown,
+  phase: ControllerDiagnostic['phase'] = 'execution',
+): Promise<void> {
+  await artifacts.owner.assertCurrent();
+  const path = execMarkerPath(artifacts.directory, operationId, kind);
+  const bytes = Buffer.from(canonical(value));
+  if (bytes.byteLength > EXEC_MARKER_BYTES) refuse('OUTPUT_LIMIT', '', phase);
+  artifacts.vault.assertClean(bytes);
+  let file: Awaited<ReturnType<typeof open>>;
+  try {
+    file = await open(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !Buffer.from(await readBoundedFile(path, EXEC_MARKER_BYTES, true)).equals(bytes)) {
+      refuse('RECOVERY_REQUIRED', '', phase);
+    }
+    return;
+  }
+  try {
+    await file.writeFile(bytes);
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+}
 
 export function isHaltedByVerdict(progress: ControllerProgress | null | undefined): 'blocked' | 'failed' | null {
   const verdicts = progress?.stepVerdicts;
@@ -192,7 +237,7 @@ async function exclusiveJson(path: string, value: unknown): Promise<void> {
   const parent = await open(resolve(path, '..'), constants.O_RDONLY | constants.O_NOFOLLOW); try { await parent.sync(); } finally { await parent.close(); }
 }
 export async function createCycle(input: RunCycleInput, ports: ControllerPorts): Promise<CycleContext> {
-  const state = approvedState(input.configuration), compiled = await compilePlan(input.configuration); if (!compiled.ok) throw new ControllerFailure(compiled.error); const plan = compiled.value;
+  const state = approvedState(input.configuration), compiled = await compilePlan(input.configuration); if (!compiled.ok) throw new ControllerFailure(compiled.error); let plan = compiled.value;
   validatePortPolicyFields(ports, 'admission');
   const normalizedWatchedPaths = normalizeWatchedPaths(ports.watchedPaths, 'admission');
   validateGateUrlOverrides(ports.gateUrlOverrides, 'admission', input.configuration.registry.spec.gateEndpoints);
@@ -213,16 +258,24 @@ export async function createCycle(input: RunCycleInput, ports: ControllerPorts):
   let owner: ControllerOwner | null = null, store: LocalRunStore | null = null;
   try {
     owner = await ControllerOwner.acquire(directory, runId, plan.planDigest); const artifactDirectory = join(directory, 'artifacts'); await privateDirectory(artifactDirectory);
-    const artifacts = new ArtifactStore(artifactDirectory, owner, state.vault);
+    let artifacts = new ArtifactStore(artifactDirectory, owner, state.vault);
     const jsonPaths = verifierProofPaths(plan.verifierSlots);
     const source = await freezeSource(repository, plan.task, owner, artifacts, jsonPaths);
+    if (plan.verifierSlots.some(slot => slot.handler.implementation === 'command.v1')) {
+      // The script directory digest enters planDigest and the owner is bound to planDigest: admit under a provisional owner, then re-bind to the final plan.
+      const admitted = await compilePlan(input.configuration, { kind: 'baseline', source, owner });
+      if (!admitted.ok) throw new ControllerFailure(admitted.error);
+      plan = admitted.value;
+      await owner.release(); owner = await ControllerOwner.acquire(directory, runId, plan.planDigest);
+      artifacts = new ArtifactStore(artifactDirectory, owner, state.vault);
+    }
     const overlayBounds = overlayManifestBounds(plan.budgets.overlay);
     const admitted = admitTask(plan.task, { admissionId: 'admission.' + hash('loopwright.dev/controller/admission/v1\0' + runId + '\0' + plan.planDigest.hex).hex.slice(0, 40), runId });
     if (!admitted.ok) refuse('CONFIG_SCHEMA', '/spec/task', 'admission'); const lock = admitted.value, manifest = await artifacts.json('manifest', source.manifest, overlayBounds.manifestMaxBytes);
     const initial: ByteInventory = { manifest: source.manifest, ref: manifest, files: source.artifacts, baselineProofs: source.baselineProofs };
     // Core identity is pure; complete byte preflight still precedes S02 create/claim and every initial dispatch.
     for (const slot of plan.verifierSlots) {
-      if (slot.handler.implementation === 'gate.v1') continue;
+      if (slot.handler.implementation === 'gate.v1' || slot.handler.implementation === 'command.v1') continue;
       if (slot.handler.implementation === 'benchmark-gate.v1') {
         prepareBenchmarkGate(plan, lock, slot.id, initial, 0, randomBytes(16).toString('hex'), input.configuration.registry.spec.gateEndpoints);
         continue;
@@ -291,9 +344,45 @@ function extractGateVerdictExcerpt(checked: VerifiedCheck, isBenchmark: boolean)
   }
 }
 
+function sanitizeVerdictText(value: string | undefined, allowMultiline = true): string | undefined {
+  if (value === undefined) return undefined;
+  let result = '';
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (allowMultiline && (code === 9 || code === 10 || code === 13)) {
+      result += value.charAt(index);
+    } else if (code <= 31 || (code >= 127 && code <= 159)) {
+      result += ' ';
+    } else {
+      result += value.charAt(index);
+    }
+  }
+  return result.trim().length > 0 ? result : undefined;
+}
+
+/** The same bounded view of an authenticated `command.v1` verdict: its check-out `detail` and `findings`, already validated by the contract parser. */
+function extractLocalCheckExcerpt(checked: VerifiedCheck): GateVerdictExcerpt {
+  const spec = authenticatedLocalCheck(checked).evidence.spec, findings: RepairFinding[] = [];
+  for (const item of spec.findings ?? []) {
+    if (findings.length >= MAX_REPAIR_FINDINGS) break;
+    findings.push({
+      title: item.title,
+      severity: item.severity,
+      ...(item.path !== undefined ? { path: item.path } : {}),
+      ...(item.line !== undefined ? { line: item.line } : {}),
+      ...(typeof item.evidence === 'string' ? { evidence: Array.from(item.evidence).slice(0, MAX_REPAIR_FINDING_EVIDENCE_CODEPOINTS).join('') } : {}),
+    });
+  }
+  return {
+    ...(typeof spec.detail === 'string' ? { detail: Array.from(spec.detail).slice(0, MAX_REPAIR_DETAIL_CODEPOINTS).join('') } : {}),
+    ...(findings.length > 0 ? { findings } : {}),
+  };
+}
+
 export class Cycle {
   head: ProgressHead | null; candidate: ByteInventory; submission: RetainedSubmission | null = null; readonly checks = new Map<string, VerifiedCheck>(); readonly refusals = new Map<string, PreflightRefusal>();
   readonly deadline: WorkDeadline; readonly events: ControllerEvents; readonly verifier: Verifier; readonly gate: Gate; readonly benchmarkGate: BenchmarkGate; readonly publisher: Publication;
+  readonly localCheck: LocalCheck;
   readonly advisoryObservations: Record<string, unknown>[] = [];
   #activeAdapter: PiAdapterV2 | null = null; #candidateKnown = true; #cleanup: ControllerIncident['cleanup'] = 'complete';
   readonly #baseTreeBundles = new Map<string, BenchmarkBaseTreeBundle | null>();
@@ -308,6 +397,9 @@ export class Cycle {
     this.gate = new Gate(context.store, context.authority, context.artifacts, context.plan, context.lock, ref => approvedState(context.loaded).vault.resolveNetworkCredential(ref),
       () => { const bound = bindSubject(context.lock, this.candidate.manifest, overlayOpts); if (!bound.ok) refuse('ARTIFACT_INVALID', '', 'verification'); return bound.value; },
       detail => this.events.push('gate_waiting', null, null, null, [], detail), context.ports.gateUrlOverrides);
+    this.localCheck = new LocalCheck(context.store, context.authority, context.artifacts, context.plan, context.lock,
+      () => { const bound = bindSubject(context.lock, this.candidate.manifest, overlayOpts); if (!bound.ok) refuse('ARTIFACT_INVALID', '', 'verification'); return bound.value; },
+      { runRoot: dirname(context.directory), cycle: this });
     this.benchmarkGate = new BenchmarkGate(
       context.store,
       context.authority,
@@ -352,6 +444,20 @@ export class Cycle {
   }
   haltedVerdictStatus(): 'blocked' | 'failed' | null {
     return isHaltedByVerdict(this.head?.progress);
+  }
+  haltedExecStatus(): 'blocked' | 'failed' | null {
+    const progress = this.head?.progress;
+    if (!progress) return null;
+    let hasFailed = false;
+    for (const item of progress.nodes) {
+      if (item.state !== 'blocked' && item.state !== 'failed') continue;
+      const dagNode = this.context.plan.orderedDAG.find(node => node.id === item.id);
+      const role = dagNode?.roleId ? this.context.plan.roles.find(r => r.roleId === dagNode.roleId) : undefined;
+      if (dagNode?.kind !== 'agent' || role?.adapter !== 'exec') continue;
+      if (item.state === 'blocked') return 'blocked';
+      hasFailed = true;
+    }
+    return hasFailed ? 'failed' : null;
   }
   async activeReworkForNode(nodeId: string): Promise<StepReworkContext | null> {
     const epoch = this.reworkEpoch;
@@ -616,6 +722,7 @@ export class Cycle {
     const impl = slot.handler.implementation;
     const gateSlot = impl === 'gate.v1';
     const benchmarkSlot = impl === 'benchmark-gate.v1';
+    const commandSlot = impl === 'command.v1';
     const isPreemptedBenchmark =
       benchmarkSlot && (checked.reason === 'BENCHMARK_PREEMPTED' || authenticatedBenchmarkGate(checked).retryablePreemption);
     let draft: Draft = {
@@ -630,7 +737,9 @@ export class Cycle {
         ? authenticatedGate(checked)
         : benchmarkSlot
           ? authenticatedBenchmarkGate(checked)
-          : authenticatedCheck(checked);
+          : commandSlot
+            ? authenticatedLocalCheck(checked)
+            : authenticatedCheck(checked);
       const stable = hash(
         canonical({
           slot: slot.id,
@@ -662,10 +771,13 @@ export class Cycle {
           })
         : undefined;
     if (reworkCheckNode?.onRework) {
-      const detail = (gateSlot || benchmarkSlot)
+      const rawDetail = (gateSlot || benchmarkSlot)
         ? extractGateVerdictExcerpt(checked, benchmarkSlot).detail
-        : undefined;
-      const reasonText = checked.reason ?? 'check_failed';
+        : commandSlot
+          ? extractLocalCheckExcerpt(checked).detail
+          : undefined;
+      const detail = sanitizeVerdictText(rawDetail, true);
+      const reasonText = sanitizeVerdictText(checked.reason ?? 'check_failed', false) ?? 'check_failed';
       const summary = detail
         ? `Check ${reworkCheckNode.id} (${checked.checkId}) failed: ${reasonText} — ${detail}`
         : `Check ${reworkCheckNode.id} (${checked.checkId}) failed: ${reasonText}`;
@@ -771,12 +883,15 @@ export class Cycle {
       const impl = plan.verifierSlots.find(item => item.id === slotId)!.handler.implementation;
       const gateSlot = impl === 'gate.v1';
       const benchmarkSlot = impl === 'benchmark-gate.v1';
+      const commandSlot = impl === 'command.v1';
       const baseTreeBundle = benchmarkSlot ? await this.#ensureBenchmarkBaseTreeBundle() : undefined;
-      const job: PreparedVerification | PreparedGate | PreparedBenchmarkGate = gateSlot
+      const job: PreparedVerification | PreparedGate | PreparedBenchmarkGate | PreparedLocalCheck = gateSlot
         ? prepareGate(plan, lock, slotId, this.candidate, this.generation, existing.producerNonce, this.context.loaded.registry.spec.gateEndpoints)
         : benchmarkSlot
           ? prepareBenchmarkGate(plan, lock, slotId, this.candidate, this.generation, existing.producerNonce, this.context.loaded.registry.spec.gateEndpoints, baseTreeBundle)
-          : prepareVerification(plan, lock, slotId, { manifest: this.context.source.manifest, ref: await artifacts.json('manifest', this.context.source.manifest, bounds.manifestMaxBytes), files: this.context.source.artifacts, baselineProofs: this.context.source.baselineProofs }, this.candidate, this.generation, existing.producerNonce);
+          : commandSlot
+            ? prepareLocalCheck(plan, lock, slotId, this.candidate, this.generation, existing.producerNonce, recordedLocalCheck(plan.verifierSlots.find(item => item.id === slotId)!))
+            : prepareVerification(plan, lock, slotId, { manifest: this.context.source.manifest, ref: await artifacts.json('manifest', this.context.source.manifest, bounds.manifestMaxBytes), files: this.context.source.artifacts, baselineProofs: this.context.source.baselineProofs }, this.candidate, this.generation, existing.producerNonce);
       const operation = this.context.store.getOperation(job.operationId);
       const isFresh = !operation.ok && operation.error.code === 'RECORD_NOT_FOUND' && existing.receipt === null;
       const restored = isFresh
@@ -784,12 +899,16 @@ export class Cycle {
             ? this.gate.run(job as PreparedGate, this.deadline.abort.signal)
             : benchmarkSlot
               ? this.benchmarkGate.run(job as PreparedBenchmarkGate, this.deadline.abort.signal)
-              : this.verifier.run(job as PreparedVerification, this.deadline.abort.signal))
+              : commandSlot
+                ? this.localCheck.run(job as PreparedLocalCheck, this.deadline.abort.signal)
+                : this.verifier.run(job as PreparedVerification, this.deadline.abort.signal))
         : await (gateSlot
             ? this.gate.restore(job as PreparedGate)
             : benchmarkSlot
               ? this.benchmarkGate.restore(job as PreparedBenchmarkGate, this.deadline.abort.signal)
-              : this.verifier.restore(job as PreparedVerification));
+              : commandSlot
+                ? this.localCheck.restore(job as PreparedLocalCheck)
+                : this.verifier.restore(job as PreparedVerification));
       if (existing.receipt !== null && (!same(existing.receipt, restored.receipt) || !same(existing.output, restored.output))) refuse('RECOVERY_REQUIRED', '', 'recovery');
       this.checks.set(key, restored);
       const ordinal = plan.verifierSlots.findIndex(slot => slot.id === slotId), phase = 'verify.' + this.generation + '.' + ordinal;
@@ -805,7 +924,8 @@ export class Cycle {
     const impl = plan.verifierSlots[ordinal]!.handler.implementation;
     const gateSlot = impl === 'gate.v1';
     const benchmarkSlot = impl === 'benchmark-gate.v1';
-    const sized = gateSlot || benchmarkSlot ? null : preflightVerification(plan, lock, slotId, source, this.candidate, this.generation, nonce), phase = 'verify.' + this.generation + '.' + ordinal;
+    const commandSlot = impl === 'command.v1';
+    const sized = gateSlot || benchmarkSlot || commandSlot ? null : preflightVerification(plan, lock, slotId, source, this.candidate, this.generation, nonce), phase = 'verify.' + this.generation + '.' + ordinal;
     if (sized && sized.kind === 'refused') {
       const row = await this.verifier.storeRefusal(sized.prepared); await this.events.push('verification', 'OUTPUT_LIMIT');
       await this.publish({ ...this.draft, stage: { ...this.draft.stage, kind: 'verifier_pre' }, verifierRefusals: [...this.draft.verifierRefusals, row] }, phase + '.pre');
@@ -813,11 +933,13 @@ export class Cycle {
       const checked = await this.verifier.restoreRefusal(sized.prepared, row); this.refusals.set(slotId + ':' + this.generation, checked); return checked;
     }
     const baseTreeBundle = benchmarkSlot ? await this.#ensureBenchmarkBaseTreeBundle() : undefined;
-    const job: PreparedVerification | PreparedGate | PreparedBenchmarkGate = gateSlot
+    const job: PreparedVerification | PreparedGate | PreparedBenchmarkGate | PreparedLocalCheck = gateSlot
       ? prepareGate(plan, lock, slotId, this.candidate, this.generation, nonce, this.context.loaded.registry.spec.gateEndpoints)
       : benchmarkSlot
         ? prepareBenchmarkGate(plan, lock, slotId, this.candidate, this.generation, nonce, this.context.loaded.registry.spec.gateEndpoints, baseTreeBundle)
-        : sized!.job;
+        : commandSlot
+          ? prepareLocalCheck(plan, lock, slotId, this.candidate, this.generation, nonce, recordedLocalCheck(plan.verifierSlots[ordinal]!))
+          : sized!.job;
     await this.events.push('verification', null);
     const epochTag = this.reworkEpoch > 0 ? { reworkEpoch: this.reworkEpoch } : {};
     await this.publish({ ...this.draft, stage: { ...this.draft.stage, kind: 'verifier_pre' }, verifierReceipts: [...this.draft.verifierReceipts, { slot: slotId, generation: this.generation, operationId: job.operationId, producerNonce: nonce, output: null, receipt: null, ...epochTag }] }, phase + '.pre');
@@ -826,7 +948,9 @@ export class Cycle {
       ? this.gate.run(job as PreparedGate, this.deadline.abort.signal)
       : benchmarkSlot
         ? this.benchmarkGate.run(job as PreparedBenchmarkGate, this.deadline.abort.signal)
-        : this.verifier.run(job as PreparedVerification, this.deadline.abort.signal));
+        : commandSlot
+          ? this.localCheck.run(job as PreparedLocalCheck, this.deadline.abort.signal)
+          : this.verifier.run(job as PreparedVerification, this.deadline.abort.signal));
     this.checks.set(slotId + ':' + this.generation, checked);
     await this.#finalizeVerifierPost(slotId, checked, ordinal, phase);
     return checked;
@@ -987,6 +1111,7 @@ export class Cycle {
         );
       }
     } else {
+      const execStatus = role.adapter === 'exec' && stepOutput?.kind === 'submission' ? stepOutput.retained.value.status : null;
       if (stepOutput?.kind === 'submission') {
         const retained = stepOutput.retained;
         const priorNodeSub = this.draft.nodeSubmissions?.[nodeId];
@@ -998,12 +1123,17 @@ export class Cycle {
           this.submission.value.checks.length > 0 &&
           retained.value.status === 'completed' &&
           retained.value.checks.length === 0;
-        if (!keepPriorRicherAuthorClaims) {
+        const keepPriorExecFailure =
+          role.adapter === 'exec' &&
+          this.submission !== null &&
+          (this.submission.value.status === 'blocked' || this.submission.value.status === 'failed') &&
+          retained.value.status === 'completed';
+        if (!keepPriorRicherAuthorClaims && !keepPriorExecFailure) {
           this.submission = retained;
         }
         nextSubmissionRef = this.submission!.raw;
       }
-      if (purpose !== 'compaction' && isArtifactHandoffSourceStep(plan, nodeId)) {
+      if (purpose !== 'compaction' && execStatus !== 'blocked' && execStatus !== 'failed' && isArtifactHandoffSourceStep(plan, nodeId)) {
         nextNodeCandidates = freeze({
           ...(this.draft.nodeCandidates ?? {}),
           [nodeId]: freeze({
@@ -1015,7 +1145,24 @@ export class Cycle {
           }),
         });
       }
-      nextNodes = nextNodes.map(item => (item.id === nodeId ? { ...item, state: 'completed' as const } : item));
+      if (execStatus === 'blocked') {
+        verdictHalted = true;
+        nextNodes = nextNodes.map(item =>
+          item.id === nodeId ? { ...item, state: 'blocked' as const } : item.state === 'pending' ? { ...item, state: 'not_run' as const } : item,
+        );
+      } else if (execStatus === 'failed') {
+        verdictHalted = true;
+        const downstream = new Set(descendants(plan, nodeId));
+        nextNodes = nextNodes.map(item =>
+          item.id === nodeId
+            ? { ...item, state: 'failed' as const }
+            : downstream.has(item.id) && item.state === 'pending'
+              ? { ...item, state: 'not_run' as const }
+              : item,
+        );
+      } else {
+        nextNodes = nextNodes.map(item => (item.id === nodeId ? { ...item, state: 'completed' as const } : item));
+      }
     }
 
     const generation = this.generation + (changed || reworked ? 1 : 0);
@@ -1133,7 +1280,7 @@ export class Cycle {
           }
         }
         if (!isRecord(parsed)) continue;
-        const payload = slot.handler.implementation === 'gate.v1' ? parsed.disposition : parsed.response;
+        const payload = slot.handler.implementation === 'gate.v1' || slot.handler.implementation === 'command.v1' ? parsed.disposition : parsed.response;
         if (isRecord(payload) && typeof payload.status === 'string' && payload.status !== 'passed') {
           failedChecks.add(slot.checkId);
           if (typeof payload.reason === 'string' && payload.reason.length > 0) {
@@ -1562,36 +1709,38 @@ export class Cycle {
     const originalSubmission = this.draft.failures.at(-1)?.evidence ?? this.draft.submission, before = journal(store).view.counts, oldDigest = this.draft.candidate.digest;
     const originalState = await schedulingSnapshot(store, authority, lock, artifacts, this.candidate, this.draft.candidate);
     observeParentExhaustion(this.deadline.assert(), lock, delegatedCounts.modelCalls);
-    // Native Pi adapter materializes files using baseline-derived modes in tree_overlay (v2) and 0o444 (100644)
-    // for every file in classic (v1); fail closed with zero effect before launching a native role whenever a
-    // candidate overlay/mutation carries an effective mode that Pi cannot faithfully materialize.
-    const baselineByPath = new Map(
-      this.context.source.version === 2
-        ? (this.context.source.baselineEntries ?? []).map(entry => [
-            entry.name,
-            { mode: entry.mode, bytes: null as Uint8Array | null, sha256: null as string | null },
-          ])
-        : this.context.source.artifacts.map(entry => [
-            entry.name,
-            { mode: entry.mode ?? ('100644' as const), bytes: entry.bytes, sha256: hash(entry.bytes).hex },
-          ]),
-    );
-    for (const file of this.candidate.files) {
-      const base = baselineByPath.get(file.name);
-      const baselineMode = base?.mode ?? '100644';
-      const effectiveMode = file.mode ?? baselineMode;
-      const piMaterializedMode = this.context.source.version === 2 ? baselineMode : '100644';
-      if (this.context.source.version === 1 && base !== undefined) {
-        const bytesUnchanged =
-          'bytes' in file
-            ? Buffer.from(file.bytes).equals(Buffer.from(base.bytes!))
-            : file.byteLength === base.bytes!.byteLength && file.digest.hex === base.sha256;
-        if (bytesUnchanged && effectiveMode === baselineMode) {
-          continue;
+    if (originalRole.adapter !== 'exec') {
+      // Native Pi adapter materializes files using baseline-derived modes in tree_overlay (v2) and 0o444 (100644)
+      // for every file in classic (v1); fail closed with zero effect before launching a native role whenever a
+      // candidate overlay/mutation carries an effective mode that Pi cannot faithfully materialize.
+      const baselineByPath = new Map(
+        this.context.source.version === 2
+          ? (this.context.source.baselineEntries ?? []).map(entry => [
+              entry.name,
+              { mode: entry.mode, bytes: null as Uint8Array | null, sha256: null as string | null },
+            ])
+          : this.context.source.artifacts.map(entry => [
+              entry.name,
+              { mode: entry.mode ?? ('100644' as const), bytes: entry.bytes, sha256: hash(entry.bytes).hex },
+            ]),
+      );
+      for (const file of this.candidate.files) {
+        const base = baselineByPath.get(file.name);
+        const baselineMode = base?.mode ?? '100644';
+        const effectiveMode = file.mode ?? baselineMode;
+        const piMaterializedMode = this.context.source.version === 2 ? baselineMode : '100644';
+        if (this.context.source.version === 1 && base !== undefined) {
+          const bytesUnchanged =
+            'bytes' in file
+              ? Buffer.from(file.bytes).equals(Buffer.from(base.bytes!))
+              : file.byteLength === base.bytes!.byteLength && file.digest.hex === base.sha256;
+          if (bytesUnchanged && effectiveMode === baselineMode) {
+            continue;
+          }
         }
-      }
-      if (effectiveMode !== piMaterializedMode) {
-        refuse('CAPABILITY_UNSUPPORTED', '', 'execution', { effect: 'none' });
+        if (effectiveMode !== piMaterializedMode) {
+          refuse('CAPABILITY_UNSUPPORTED', '', 'execution', { effect: 'none' });
+        }
       }
     }
     const attempt: ControllerAttempt = retained ?? {
@@ -1607,6 +1756,11 @@ export class Cycle {
       if (repair === 'format') await artifacts.json('format-intent', { version: 1, attemptId: commandId, original: originalSubmission, schema: isVerdictStep(node) ? 'step-verdict.v1' : 'submission.v1', candidate: oldDigest, output: 'new_assistant_representation' }, 65536);
       await this.events.push(repair === 'none' ? 'role' : 'repair', null, nodeId, commandId);
       await this.publish({ ...this.draft, stage: { ...this.draft.stage, kind: 'role_pre' }, attempts: [...this.draft.attempts, attempt], nodes: this.draft.nodes.map(item => item.id === nodeId ? { ...item, state: 'running' } : item) }, 'role.' + ordinal + '.pre');
+    }
+    if (isExecRole(originalRole)) {
+      const execRole: ExecPlannedRole = repair === 'format' ? { ...originalRole, policy: formatPolicy(originalRole.policy) } : originalRole;
+      await this.#execDispatch(execRole, node, attempt, commandText, activeResources, attempt.handoffExtracts ?? []);
+      return;
     }
     let restore: PiOpenInputV2['restore'] = null, nativeManifest = this.candidate.manifest;
     if (purpose === 'compaction' || repair === 'implementation') {
@@ -1716,11 +1870,7 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
           });
         }
       }
-      if (this.head?.progress.attempts.at(-1)?.id === commandId && this.head.progress.attempts.at(-1)!.finished === null) {
-        const diagnostic = safeDiagnostic(failure, 'execution'), after = stateValue(store.inspect()).counts;
-        const outcome = await artifacts.json('role-refusal', { version: 1, attemptId: commandId, command, diagnostic, nativeOutcome, currentCandidate: this.#candidateKnown ? this.draft.candidate.manifest : null, unavailable: this.#candidateKnown ? [] : ['current_candidate', 'submission'], localCleanup: cleanupKnown ? 'complete' : 'pending' }, 65536);
-        await this.publish({ ...this.draft, stage: { ...this.draft.stage, kind: 'role_post' }, attempts: this.draft.attempts.map(item => item.id === commandId ? { ...item, finished: { after: { requests: after.requests, operations: after.operations }, outcome, nativeCheckpointId: null } } : item), nodes: this.draft.nodes.map(item => item.id === nodeId ? { ...item, state: 'failed' } : descendants(plan, nodeId).includes(item.id) && item.state === 'pending' ? { ...item, state: 'not_run' } : item) }, 'role.' + ordinal + '.post');
-      }
+      await this.#publishRoleRefusal(attempt, nodeId, failure, nativeOutcome, cleanupKnown);
       throw failure;
     } finally {
       await closeLocal();
@@ -1729,10 +1879,447 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
     if (structureFailure === 'SUBMISSION_AMBIGUOUS') refuse(structureFailure, '', 'verification');
     if (structureFailure === 'SUBMISSION_INVALID') await this.repairFormat(nodeId);
   }
+  #stopCode(): 'DEADLINE' | 'CANCELLED' {
+    return this.deadline.reason === 'DEADLINE' ? 'DEADLINE' : 'CANCELLED';
+  }
+  #mapDeadlineError(error: unknown): unknown {
+    if (error instanceof ControllerFailure && error.diagnostic.code === 'CANCELLED' && this.deadline.reason === 'DEADLINE') {
+      return new ControllerFailure({ ...error.diagnostic, code: 'DEADLINE' });
+    }
+    return error;
+  }
+  #hasActiveStoreAuthority(): boolean {
+    const inspected = this.context.store.inspect();
+    return (
+      inspected.ok
+      && inspected.value.clockStatus === 'trusted'
+      && inspected.value.owner.mode === 'active'
+      && inspected.value.owner.ownerId === this.context.authority.ownerId
+      && inspected.value.owner.generation === this.context.authority.generation
+    );
+  }
+  async #publishRoleRefusal(
+    attempt: ControllerAttempt,
+    nodeId: string,
+    failure: unknown,
+    nativeOutcome: ArtifactRef | null,
+    cleanupKnown: boolean,
+  ): Promise<void> {
+    const { plan, store, artifacts } = this.context;
+    if (this.head?.progress.attempts.at(-1)?.id === attempt.id && this.head.progress.attempts.at(-1)!.finished === null) {
+      const diagnostic = safeDiagnostic(failure, 'execution');
+      const after = stateValue(store.inspect()).counts;
+      const outcome = await artifacts.json(
+        'role-refusal',
+        {
+          version: 1,
+          attemptId: attempt.id,
+          command: attempt.command,
+          diagnostic,
+          nativeOutcome,
+          currentCandidate: this.#candidateKnown ? this.draft.candidate.manifest : null,
+          unavailable: this.#candidateKnown ? [] : ['current_candidate', 'submission'],
+          localCleanup: cleanupKnown ? 'complete' : 'pending',
+        },
+        65_536,
+      );
+      await this.publish(
+        {
+          ...this.draft,
+          stage: { ...this.draft.stage, kind: 'role_post' },
+          attempts: this.draft.attempts.map(item =>
+            item.id === attempt.id
+              ? { ...item, finished: { after: { requests: after.requests, operations: after.operations }, outcome, nativeCheckpointId: null } }
+              : item,
+          ),
+          nodes: this.draft.nodes.map(item =>
+            item.id === nodeId
+              ? { ...item, state: 'failed' }
+              : descendants(plan, nodeId).includes(item.id) && item.state === 'pending'
+                ? { ...item, state: 'not_run' }
+                : item,
+          ),
+        },
+        'role.' + attempt.ordinal + '.post',
+      );
+    }
+  }
+  async #execDispatch(
+    role: ExecPlannedRole,
+    node: PlannedNode,
+    attempt: ControllerAttempt,
+    promptText: string,
+    activeResources: ReturnType<typeof roleResourcesFor>,
+    handoffExtracts: readonly AttemptHandoffExtract[],
+  ): Promise<void> {
+    const { plan, lock, store, artifacts, authority, loaded, directory, owner } = this.context;
+    const runRoot = dirname(directory);
+    const hostProtection = cycleHostProtection(this.context);
+    const attemptDir = join(runRoot, 'workspaces', lock.spec.runId, attempt.id);
+    const scratchDir = join(attemptDir, 'scratch');
+    const promptFile = join(scratchDir, 'prompt.md');
+    const usageOut = join(scratchDir, 'usage.json');
+    const done = await owner.holdLocalActivity();
+    let groupClean = true;
+    let workspacePresent = false;
+    let dispatchedOperation = false;
+    let operationSettled = false;
+    let bindingWritten = false;
+    let proofWritten = false;
+    let spawnedPgid: number | null = null;
+    let recordedOutcomeRef: ArtifactRef | null = null;
+    const savedCandidate = this.candidate;
+
+    try {
+      const bindings = (role.exec.credentialRefs ?? []).map(ref => {
+        const binding = loaded.registry.spec.credentialBindings.find(item => item.id === ref);
+        if (!binding || binding.consumer !== 'exec') refuse('CONFIG_REFERENCE', '/registry/spec/roleProfiles', 'execution');
+        return binding;
+      });
+      if (this.deadline.abort.signal.aborted) refuse(this.#stopCode(), '', 'execution');
+      workspacePresent = true;
+      let candidateDir: string;
+      let contextFiles: readonly string[];
+      try {
+        const materialized = await materializeAttemptWorkspace(
+          this,
+          runRoot,
+          attempt.id,
+          role,
+          attempt.repair,
+          hostProtection,
+          activeResources,
+          handoffExtracts,
+          'execution',
+        );
+        candidateDir = materialized.candidateDir;
+        contextFiles = materialized.contextFiles;
+        await mkdir(scratchDir, { mode: 0o700 });
+        const promptBytes = Buffer.from(promptText, 'utf8');
+        const promptHandle = await open(
+          promptFile,
+          constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+          0o400,
+        );
+        try {
+          await promptHandle.writeFile(promptBytes);
+          await promptHandle.chmod(0o400);
+          await promptHandle.sync();
+        } finally {
+          await promptHandle.close();
+        }
+      } catch (error) {
+        await removeTree(attemptDir, 'execution');
+        workspacePresent = false;
+        throw this.#mapDeadlineError(error);
+      }
+
+      this.deadline.assert();
+      const operationId = execOperationId(lock.spec.runId, attempt.id);
+      const candidateDigest = this.draft.candidate.digest;
+      const target = 'exec:' + node.id + ':' + attempt.ordinal + ':' + candidateDigest.hex;
+      const requestDigest = hash(
+        'loopwright.dev/controller/exec-request/v1\0'
+          + canonical({
+            planDigest: plan.planDigest,
+            attemptId: attempt.id,
+            nodeId: node.id,
+            roleId: role.roleId,
+            promptDigest: attempt.command.digest,
+            candidateDigest,
+          }),
+      );
+      stateValue(
+        store.putIntent(authority, {
+          operationId,
+          nodeId: node.id,
+          attemptId: attempt.id,
+          effect: 'local_write',
+          requestDigest,
+          targetIdentity: target,
+        }),
+      );
+      const dispatched = stateValue(store.authorizeOperationDispatch(authority, operationId));
+      if (dispatched.kind !== 'new_dispatch') refuse('RECOVERY_REQUIRED', '', 'execution');
+      dispatchedOperation = true;
+      const permit = dispatched.permit;
+      const intentDigest = stateValue(store.getOperation(operationId)).intentDigest;
+      const dispatchReceipt = {
+        generation: permit.generation,
+        dispatchId: permit.dispatchId,
+        revision: permit.authorizedRevision,
+        clockEpoch: permit.clockEpoch,
+      };
+
+      const settleRefused = async (failure: unknown): Promise<void> => {
+        if (operationSettled) return;
+        if (!this.#hasActiveStoreAuthority()) refuse('AUTHORITY_REFUSED', '', 'execution');
+        await artifacts.owner.assertCurrent();
+        stateValue(store.renew(authority));
+        const view = stateValue(store.inspect());
+        const op = stateValue(store.getOperation(operationId));
+        if (op.dispatch?.dispatchId !== permit.dispatchId || op.intent.targetIdentity !== target) {
+          refuse('AUTHORITY_REFUSED', '', 'execution');
+        }
+        if (!recordedOutcomeRef) {
+          const diagnostic = safeDiagnostic(failure, 'execution');
+          recordedOutcomeRef = await artifacts.json(
+            'exec-outcome',
+            {
+              version: 1,
+              attemptId: attempt.id,
+              operationId,
+              status: null,
+              reason: null,
+              diagnostic,
+              pgid: spawnedPgid,
+              timedOut: null,
+              exitCode: null,
+              exitSignal: null,
+              stdout: '',
+              stderr: '',
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              usage: [],
+              usageReported: false,
+            },
+            EXEC_OUTCOME_MAX_BYTES,
+          );
+        }
+        if (!proofWritten) {
+          await writeExecMarker(artifacts, operationId, 'proof', {
+            version: 1,
+            operationId,
+            attemptId: attempt.id,
+            pgid: spawnedPgid,
+            outcome: recordedOutcomeRef,
+            capture: null,
+            settled: 'refused',
+          });
+          proofWritten = true;
+        }
+        const suffix = hash(operationId).hex.slice(0, 40);
+        const receipt: OperationReceipt = {
+          receiptId: 'receipt.' + suffix,
+          outcome: bindingWritten || spawnedPgid !== null ? 'failed' : 'not_executed',
+          evidence: {
+            evidenceId: 'receipt-evidence.' + suffix,
+            producerId: EXEC_ROLE_PRODUCER_ID,
+            method: EXEC_ROLE_METHOD,
+            subject: {
+              storeId: view.storeId,
+              runId: view.runId,
+              lockHash: view.lockHash,
+              operationId,
+              requestId: null,
+              intentDigest,
+              dispatchGeneration: dispatchReceipt.generation,
+              dispatchId: dispatchReceipt.dispatchId,
+            },
+            artifact: recordedOutcomeRef,
+          },
+        };
+        stateValue(store.recordOperationReceipt(authority, operationId, receipt));
+        operationSettled = true;
+      };
+
+      try {
+        this.#candidateKnown = false;
+        let outcome: Awaited<ReturnType<typeof runExecRole>>;
+        try {
+          outcome = await runExecRole(
+            { exec: role.exec, tools: role.policy.tools, credentials: bindings },
+            {
+              runId: lock.spec.runId,
+              stepId: node.id,
+              roleId: role.roleId,
+              attemptId: attempt.id,
+              scopeWritable: plan.scope.writable,
+              contextFiles,
+              scratchDir,
+              promptFile,
+              candidateDir,
+              usageOut,
+              secrets: approvedState(loaded).vault,
+              signal: this.deadline.abort.signal,
+              onSpawned: async pgid => {
+                spawnedPgid = pgid;
+                groupClean = false;
+                await writeExecMarker(artifacts, operationId, 'binding', {
+                  version: 1,
+                  planDigest: plan.planDigest,
+                  operationId,
+                  attemptId: attempt.id,
+                  nodeId: node.id,
+                  roleId: role.roleId,
+                  promptDigest: attempt.command.digest,
+                  intentDigest,
+                  dispatchReceipt,
+                  pgid,
+                  workspaceDir: attemptDir,
+                });
+                bindingWritten = true;
+              },
+            },
+          );
+        } catch (runError) {
+          if (!(runError instanceof ControllerFailure && runError.diagnostic.code === 'CLEANUP_FAILED')) {
+            groupClean = true;
+          }
+          throw this.#mapDeadlineError(runError);
+        }
+
+        // `runExecRole` already confirmed the process group gone before returning.
+        groupClean = true;
+
+        if (!this.#hasActiveStoreAuthority()) refuse('AUTHORITY_REFUSED', '', 'execution');
+        await artifacts.owner.assertCurrent();
+        stateValue(store.renew(authority));
+        if (this.deadline.abort.signal.aborted) refuse(this.#stopCode(), '', 'execution');
+
+        const view = stateValue(store.inspect());
+        const op = stateValue(store.getOperation(operationId));
+        if (
+          view.storeId !== permit.storeId
+          || view.runId !== permit.runId
+          || !same(view.lockHash, permit.lockHash)
+          || permit.generation !== authority.generation
+          || permit.clockEpoch !== view.clock.basis.clockEpoch
+          || op.state !== 'dispatch_uncertain'
+          || op.dispatch?.dispatchId !== permit.dispatchId
+          || op.intent.targetIdentity !== target
+        ) {
+          refuse('AUTHORITY_REFUSED', '', 'execution');
+        }
+
+        recordedOutcomeRef = await artifacts.json(
+          'exec-outcome',
+          {
+            version: 1,
+            attemptId: attempt.id,
+            operationId,
+            status: outcome.status,
+            reason: outcome.reason,
+            exitCode: outcome.exitCode,
+            exitSignal: outcome.exitSignal,
+            timedOut: outcome.timedOut,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+            stdoutTruncated: outcome.stdoutTruncated,
+            stderrTruncated: outcome.stderrTruncated,
+            usage: outcome.usage,
+            usageReported: outcome.usageReported,
+            pgid: outcome.pgid,
+          },
+          EXEC_OUTCOME_MAX_BYTES,
+        );
+        await writeExecMarker(artifacts, operationId, 'proof', {
+          version: 1,
+          operationId,
+          attemptId: attempt.id,
+          pgid: outcome.pgid,
+          outcome: recordedOutcomeRef,
+          capture: null,
+          settled: 'observed',
+        });
+        proofWritten = true;
+
+        const suffix = hash(operationId).hex.slice(0, 40);
+        const receipt: OperationReceipt = {
+          receiptId: 'receipt.' + suffix,
+          outcome: outcome.status === 'completed' ? 'succeeded' : 'failed',
+          evidence: {
+            evidenceId: 'receipt-evidence.' + suffix,
+            producerId: EXEC_ROLE_PRODUCER_ID,
+            method: EXEC_ROLE_METHOD,
+            subject: {
+              storeId: view.storeId,
+              runId: view.runId,
+              lockHash: view.lockHash,
+              operationId,
+              requestId: null,
+              intentDigest,
+              dispatchGeneration: dispatchReceipt.generation,
+              dispatchId: dispatchReceipt.dispatchId,
+            },
+            artifact: recordedOutcomeRef,
+          },
+        };
+        stateValue(store.recordOperationReceipt(authority, operationId, receipt));
+        operationSettled = true;
+        this.#candidateKnown = true;
+
+        if (BigInt(view.clock.sampledNow.monotonicMs) >= BigInt(view.clock.basis.taskDeadlineMonotonicMs) || this.deadline.reason === 'DEADLINE') {
+          refuse('DEADLINE', '', 'execution');
+        }
+        if (BigInt(view.clock.sampledNow.monotonicMs) >= BigInt(permit.notAfterMonotonicMs)) {
+          refuse('AUTHORITY_REFUSED', '', 'execution');
+        }
+
+        const { captured, ignoreArtifactPath } = await captureExecRole(
+          this.context,
+          this.head!,
+          role,
+          attempt,
+          this.candidate,
+          candidateDir,
+          isVerdictStep(node),
+          { status: outcome.status, reason: outcome.reason, operationId },
+          hostProtection,
+        );
+        await this.completeCapture(attempt, captured, { ignoreArtifactPath });
+      } catch (dispatchError) {
+        this.candidate = savedCandidate;
+        const failure = this.#mapDeadlineError(dispatchError);
+        if (failure instanceof ControllerFailure && failure.diagnostic.code === 'CLEANUP_FAILED') {
+          this.#cleanup = 'pending';
+          this.#candidateKnown = false;
+          if (this.#hasActiveStoreAuthority()) {
+            await this.#publishRoleRefusal(attempt, node.id, failure, null, false);
+          }
+          throw failure;
+        }
+        if (groupClean && dispatchedOperation && !operationSettled) {
+          try {
+            await settleRefused(failure);
+            this.#candidateKnown = true;
+          } catch (settleError) {
+            this.#candidateKnown = false;
+            throw settleError;
+          }
+        }
+        if (this.#hasActiveStoreAuthority()) {
+          await this.#publishRoleRefusal(attempt, node.id, failure, recordedOutcomeRef, groupClean);
+        }
+        throw failure;
+      }
+    } catch (outerError) {
+      if (outerError instanceof ControllerFailure && outerError.diagnostic.code === 'CLEANUP_FAILED') {
+        this.#cleanup = 'pending';
+        this.#candidateKnown = false;
+      }
+      if (!dispatchedOperation && this.#hasActiveStoreAuthority()) {
+        await this.#publishRoleRefusal(attempt, node.id, outerError, null, groupClean && !workspacePresent);
+      }
+      throw outerError;
+    } finally {
+      if (groupClean && workspacePresent) {
+        await removeTree(attemptDir, 'execution');
+        workspacePresent = false;
+      }
+      if (groupClean && !workspacePresent) {
+        done();
+      } else if (this.#cleanup === 'complete') {
+        this.#cleanup = 'pending';
+      }
+    }
+  }
   async resumeAttempt(adopt: boolean): Promise<void> {
     const attempt = this.draft.attempts.at(-1); if (!attempt || attempt.finished !== null) return;
-    if (!adopt) { await this.role(attempt.nodeId, attempt.repair, undefined, attempt); return; }
     const original = this.context.plan.roles.find(role => role.roleId === this.context.plan.orderedDAG.find(node => node.id === attempt.nodeId)!.roleId)!;
+    // shortcut: an interrupted exec attempt (including the narrow checkpoint-to-role_post window) never re-runs or re-adopts; fail closed.
+    if (original.adapter === 'exec') refuse('RECOVERY_REQUIRED', '', 'recovery');
+    if (!adopt) { await this.role(attempt.nodeId, attempt.repair, undefined, attempt); return; }
     const role = attempt.repair === 'format' ? { ...original, policy: formatPolicy(original.policy) } : original;
     const captured = await adoptRoleCapture(this.context.store, this.context.artifacts, this.context.lock, role, attempt, undefined, this.context.source, cycleHostProtection(this.context));
     const failure = await this.completeCapture(attempt, captured);
@@ -1761,13 +2348,18 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
     return formatPrompt(bytes, allowedCheckIds, maxPromptBytes);
   }
   async repairFormat(nodeId: string): Promise<void> {
+    const node = this.context.plan.orderedDAG.find(item => item.id === nodeId);
+    const role = this.context.plan.roles.find(item => item.roleId === node?.roleId);
+    if (role?.adapter === 'exec') refuse('CAPABILITY_UNSUPPORTED', '', 'execution');
     const prompt = await this.formatRepairPrompt(nodeId);
     await this.role(nodeId, 'format', prompt);
   }
   currentChecks(): readonly VerifiedCheck[] { return [...this.checks.values()].filter(check => check.generation === this.generation); }
   currentRefusals(): readonly PreflightRefusal[] { return [...this.refusals.values()].filter(item => item.generation === this.generation); }
   async verifyEligible(): Promise<void> {
+    const execBlocked = this.haltedExecStatus() === 'blocked';
     for (const slot of this.context.plan.verifierSlots) {
+      if (execBlocked && slot.implicit === null) continue;
       const nodes = this.context.plan.orderedDAG.filter(node => node.kind === 'check' && node.handler.id === slot.handler.id);
       if (nodes.some(node => this.draft.nodes.find(item => item.id === node.id)?.state !== 'completed')) continue;
       await this.runVerifier(slot.id);
@@ -1795,7 +2387,7 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
     await this.verifyEligible();
   }
   async prepareImplementationRepair(): Promise<{ readonly targetNodeId: string; readonly role: PlannedRole; readonly prompt: string } | null> {
-    const { plan } = this.context; if (plan.budgets.maxImplementationRepairs === 0) return null;
+    const { plan } = this.context; if (plan.budgets.maxImplementationRepairs === 0 || this.haltedExecStatus() !== null) return null;
     const checks = this.currentChecks(), required = plan.verifierSlots.filter(slot => slot.implicit === null && plan.task.spec.acceptance.required.includes(slot.checkId));
     const failed = checks.filter(check => {
       if (check.status !== 'failed') return false;
@@ -1834,7 +2426,9 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
       const slot = plan.verifierSlots.find(slot => slot.id === check.slotId)!;
       const excerpt = (slot.handler.implementation === 'gate.v1' || slot.handler.implementation === 'benchmark-gate.v1')
         ? extractGateVerdictExcerpt(check, slot.handler.implementation === 'benchmark-gate.v1')
-        : {};
+        : slot.handler.implementation === 'command.v1'
+          ? extractLocalCheckExcerpt(check)
+          : {};
       return {
         checkId: check.checkId,
         handler: slot.handler.implementation,
@@ -1895,7 +2489,16 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
       if (attempt?.finished?.nativeCheckpointId === null) {
         await refuseFromRoleOutcome(this.context.artifacts, attempt.finished.outcome, this.draft.candidate.manifest, () => { this.#candidateKnown = false; });
       }
-      if (attempt?.finished?.nativeCheckpointId && attempt.purpose !== 'compaction' && !this.haltedVerdictStatus() && this.draft.nodes.find(node => node.id === attempt.nodeId)?.state === 'failed') {
+      const attemptRole = attempt
+        ? this.context.plan.roles.find(r => r.roleId === this.context.plan.orderedDAG.find(n => n.id === attempt.nodeId)?.roleId)
+        : undefined;
+      if (
+        attempt?.finished?.nativeCheckpointId
+        && attempt.purpose !== 'compaction'
+        && attemptRole?.adapter !== 'exec'
+        && !this.haltedVerdictStatus()
+        && this.draft.nodes.find(node => node.id === attempt.nodeId)?.state === 'failed'
+      ) {
         await this.repairFormat(attempt.nodeId);
       }
     }
@@ -1911,6 +2514,12 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
         },
       });
       const verdictHalt = this.haltedVerdictStatus();
+      const execHalt = this.haltedExecStatus();
+      const scopeFailed = checks.some(
+        check => this.context.plan.verifierSlots.find(slot => slot.id === check.slotId)?.implicit === 'scope' && check.status === 'failed',
+      );
+      const forcedHalt = verdictHalt ?? (execHalt === 'blocked' && scopeFailed ? 'failed' : execHalt);
+      const execUsage = (await collectExecUsage(journal(this.context.store).operations, this.context.artifacts)).requests;
       const acceptance = evaluateControllerAcceptance(
         this.context.plan,
         this.context.lock,
@@ -1920,13 +2529,14 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
         checks,
         this.submission!.value,
         this.context.store,
-        verdictHalt,
+        forcedHalt,
         this.draft.nodes.every(node => node.state === 'completed'),
         this.currentRefusals(),
         null,
         preverified,
+        execUsage,
       );
-      if (verdictHalt === null && acceptance.result.spec.status === 'failed' && await this.implementationRepair()) {
+      if (forcedHalt === null && acceptance.result.spec.status === 'failed' && await this.implementationRepair()) {
         await this.graph();
         continue;
       }
@@ -1974,7 +2584,8 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
         await this.context.owner.assertCurrent();
       },
     });
-    return evaluateControllerAcceptance(plan, lock, this.candidate.manifest, this.candidate.files, this.generation, checks, this.submission!.value, store, null, this.draft.nodes.every(node => node.state === 'completed'), this.currentRefusals(), null, preverified);
+    const execUsage = (await collectExecUsage(journal(store).operations, this.context.artifacts)).requests;
+    return evaluateControllerAcceptance(plan, lock, this.candidate.manifest, this.candidate.files, this.generation, checks, this.submission!.value, store, null, this.draft.nodes.every(node => node.state === 'completed'), this.currentRefusals(), null, preverified, execUsage);
   }
   async terminal(primary: AcceptanceObservation | ControllerIncident, drainWindowMs = 0): Promise<CycleExecution> {
     const { store, artifacts, lock } = this.context, secondary: ControllerDiagnostic['code'][] = [];
@@ -2056,7 +2667,8 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
           const preverified = await verifyControllerVerifierCasDescriptors(this.context.plan, checks, {
             checkAuthority: () => this.context.owner.assertCurrent(),
           });
-          primary = evaluateControllerAcceptance(this.context.plan, this.context.lock, this.candidate.manifest, this.candidate.files, this.generation, checks, this.submission?.value ?? null, this.context.store, forced, this.draft.nodes.every(node => node.state === 'completed'), this.currentRefusals(), forcedDiagnostic, preverified);
+          const execUsage = (await collectExecUsage(journal(this.context.store).operations, this.context.artifacts)).requests;
+          primary = evaluateControllerAcceptance(this.context.plan, this.context.lock, this.candidate.manifest, this.candidate.files, this.generation, checks, this.submission?.value ?? null, this.context.store, forced, this.draft.nodes.every(node => node.state === 'completed'), this.currentRefusals(), forcedDiagnostic, preverified, execUsage);
         }
         catch { primary = incident(diagnostic, this.context.lock.spec.runId, this.context.lock.spec.lockHash, [this.context.descriptor.plan, this.context.source.inventory], ['authoritative_result'], this.#cleanup); }
       } else primary = incident(diagnostic, this.context.lock.spec.runId, this.context.lock.spec.lockHash, [this.context.descriptor.plan, this.context.source.inventory], this.#candidateKnown ? ['authoritative_result'] : ['current_candidate', 'submission', 'authoritative_result'], this.#cleanup);

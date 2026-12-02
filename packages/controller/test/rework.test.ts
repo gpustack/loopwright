@@ -5,7 +5,6 @@ import { execFileSync } from 'node:child_process';
 import { chmod, lstat, mkdir, readFile, symlink, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { SecretScrubber } from '@loopwright/core';
-import type { PiAdapterV2, PiErrorV2, PiHostV2, PiOpenInputV2, PiOutcomeV2 } from '@loopwright/agent-pi';
 import {
   formatRunReport,
   inspectRun,
@@ -24,12 +23,16 @@ import {
 } from '../src/index.js';
 import { reworkSubgraph, resetSubgraphNodes } from '../src/scheduler.js';
 import { matchesScopePattern } from '../src/source.js';
-import { canonical, hash } from '../src/schema.js';
+import { canonical, hash, same } from '../src/schema.js';
 import { stateValue } from '../src/storage.js';
 import { phaseCheckpointId, stableId, validateProgress } from '../src/progress.js';
 import { packetFixture } from './verification-fixtures.js';
 import { retainedFixture, setFixture } from './progress-fixtures.js';
 import { configurationFixture } from './config-fixtures.js';
+import { COMMAND_CHECK_ID, commandCheckFixture, createPiMockPort } from './scheduling-fixtures.js';
+import { cleanupFixture, type FixtureExtra } from './local-check-fixtures.js';
+import { createCycle, Cycle } from '../src/controller.js';
+import { ControllerFailure } from '../src/errors.js';
 
 function assertOk<T>(res: { readonly ok: boolean; readonly value?: T; readonly error?: unknown }, msg = ''): T {
   assert.equal(res.ok, true, `${msg}: ${JSON.stringify(res.error)}`);
@@ -137,284 +140,6 @@ test('reworkSubgraph and resetSubgraphNodes reset only [rejectTo, ...descendants
     await f.close();
   }
 });
-
-function createPiMockPort(
-  planStep: (ctx: {
-    readonly stepId: string;
-    readonly roleId: string;
-    readonly prompt: string;
-    readonly resourceIds: readonly string[];
-    readonly candidateFiles: ReadonlyMap<string, Uint8Array>;
-  }) => {
-    readonly files?: Readonly<Record<string, string>>;
-    readonly responseJson: unknown;
-  },
-) {
-  let reqSeq = 0;
-  const cancelledErr: PiErrorV2 = {
-    code: 'CANCELLED',
-    phase: 'session',
-    path: '',
-    retryable: false,
-    effect: 'none',
-    requestId: null,
-    operationId: null,
-    stateErrorCode: null,
-  };
-  const cancelledOut: PiOutcomeV2 = {
-    status: 'cancelled',
-    requestIds: [],
-    operationIds: [],
-    providerTermination: 'none',
-    usage: 'none',
-    localCleanup: 'complete',
-    error: cancelledErr,
-    cleanupError: null,
-  };
-
-  return async (host: PiHostV2, input: PiOpenInputV2) => {
-    let lastCommandText = '';
-    let lastRequestId = '';
-    let lastOpId = '';
-    let currentFiles = new Map<string, Uint8Array>(
-      await Promise.all(
-        input.candidate.artifacts.map(async a => [
-          a.name,
-          'bytes' in a ? new Uint8Array(a.bytes) : new Uint8Array(await readFile(a.blobPath)),
-        ] as const),
-      ),
-    );
-    let responseText = '';
-
-    const adapter: PiAdapterV2 = {
-      capabilities: () => {
-        throw new Error('unused');
-      },
-      events: () => ({
-        async *[Symbol.asyncIterator]() {
-          yield* [];
-        },
-      }),
-      cancel: async () => ({ ok: true, value: cancelledOut }),
-      close: async () => ({ ok: true, value: { closed: true } }),
-      compact: async () => ({
-        ok: true,
-        value: {
-          status: 'execution_settled',
-          requestIds: [],
-          operationIds: [],
-          providerTermination: 'confirmed',
-          usage: 'complete',
-          localCleanup: 'complete',
-          error: null,
-          cleanupError: null,
-        },
-      }),
-      execute: async cmd => {
-        reqSeq++;
-        lastCommandText = cmd.text;
-        lastRequestId = `pi-req-${reqSeq}`;
-        lastOpId = `pi-op-${reqSeq}`;
-        const stepDecision = planStep({
-          stepId: input.stepId,
-          roleId: input.roleId,
-          prompt: cmd.text,
-          resourceIds: input.resources.map(r => r.id),
-          candidateFiles: currentFiles,
-        });
-        if (stepDecision.files) {
-          currentFiles = new Map(currentFiles);
-          for (const [name, content] of Object.entries(stepDecision.files)) {
-            currentFiles.set(name, new Uint8Array(Buffer.from(content, 'utf8')));
-          }
-        }
-        responseText = JSON.stringify(stepDecision.responseJson);
-
-        const mappedPurpose: 'task' | 'reviewer' | 'compaction' =
-          cmd.purpose === 'reviewer' || cmd.purpose === 'compaction' ? cmd.purpose : 'task';
-        stateValue(
-          host.store.reserveRequest(host.authority, {
-            requestId: lastRequestId,
-            roleId: input.roleId,
-            nodeId: input.stepId,
-            attemptId: cmd.commandId,
-            purpose: mappedPurpose,
-            repair: cmd.repair,
-            transportRetryOf: null,
-            requestDigest: hash(`req-${reqSeq}`),
-            inputUpperBound: 100,
-            outputUpperBound: 50,
-            totalUpperBound: 150,
-            capability: {
-              adapterId: 'pi',
-              adapterVersion: '0.0.0',
-              provider: input.policy.selection.provider,
-              model: input.policy.selection.model,
-              kind: 'soft_only',
-              coversAllBillableTokens: false,
-              enforcesOutputBound: false,
-            },
-            operationId: lastOpId,
-            targetIdentity: 'fixture:pi-rework',
-          }),
-        );
-        stateValue(host.store.authorizeRequestDispatch(host.authority, lastRequestId));
-        const op = stateValue(host.store.getOperation(lastOpId));
-        const view = stateValue(host.store.inspect());
-        const usageBytes = Buffer.from(canonical({ seq: reqSeq }));
-        const usageName = `usage-${hash(usageBytes).hex}.bin`;
-        await writeFile(join(host.artifactsDirectory, usageName), usageBytes, { mode: 0o600 });
-        const usageArtifact = { name: usageName, byteLength: usageBytes.byteLength, digest: hash(usageBytes) };
-        stateValue(
-          host.store.observeRequest(host.authority, lastRequestId, {
-            receiptId: `rec-${reqSeq}`,
-            termination: 'confirmed',
-            outcome: 'succeeded',
-            evidence: {
-              evidenceId: `ev-${reqSeq}`,
-              producerId: 'mock-pi',
-              method: 'synthetic',
-              artifact: usageArtifact,
-              subject: {
-                storeId: view.storeId,
-                runId: view.runId,
-                lockHash: view.lockHash,
-                operationId: lastOpId,
-                requestId: lastRequestId,
-                intentDigest: op.intentDigest,
-                dispatchGeneration: op.dispatch!.generation,
-                dispatchId: op.dispatch!.dispatchId,
-              },
-            },
-            usage: {
-              requestId: lastRequestId,
-              inputTokens: { provenance: 'reported', value: 20 },
-              outputTokens: { provenance: 'reported', value: 10 },
-              costMicrousd: { provenance: 'reported', value: 500 },
-            },
-          }),
-        );
-        return {
-          ok: true,
-          value: {
-            status: 'execution_settled',
-            requestIds: [lastRequestId],
-            operationIds: [lastOpId],
-            providerTermination: 'confirmed',
-            usage: 'complete',
-            localCleanup: 'complete',
-            error: null,
-            cleanupError: null,
-          },
-        };
-      },
-      capture: async ({ checkpointId }) => {
-        const sortedEntries = [...currentFiles.entries()]
-          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-          .map(([name, bytes]) => ({
-            name,
-            bytes,
-            ref: { name, byteLength: bytes.byteLength, digest: hash(bytes) },
-          }));
-        const manifest = {
-          apiVersion: 'loopwright.dev/v1alpha1' as const,
-          kind: 'ArtifactManifest' as const,
-          metadata: { id: 'candidate' },
-          spec: input.candidate.manifest.spec.baseTree
-            ? {
-                baseTree: input.candidate.manifest.spec.baseTree,
-                entries: sortedEntries.map(e => e.ref),
-                deleted: input.candidate.manifest.spec.deleted ?? [],
-              }
-            : { entries: sortedEntries.map(e => e.ref) },
-        };
-        const current = stateValue(host.store.inspect());
-        const sourceDigest = hash('loopwright.dev/pi-policy/v2\0' + canonical(input.policy));
-        const nativePolicy = {
-          ...input.policy,
-          version: 1,
-          policyId: 'v2.' + BigInt('0x' + sourceDigest.hex).toString(36),
-        };
-        const candidateDigest = hash('loopwright.dev/artifact-manifest/v1alpha1\0' + canonical(manifest));
-        const binding = {
-          version: 1,
-          checkpointId,
-          storeId: current.storeId,
-          runId: current.runId,
-          lockHash: current.lockHash,
-          sessionId: input.sessionId,
-          roleId: input.roleId,
-          stepId: input.stepId,
-          runtime: input.policy.runtime,
-          policyDigest: hash(canonical(nativePolicy)),
-          resourcesDigest: hash(canonical(input.policy.resources)),
-          candidateDigest,
-          clockBasis: current.clock.basis,
-          accountingDigest: hash(
-            canonical({
-              ledger: current.ledger,
-              requests: current.counts.requests,
-              operations: current.counts.operations,
-            }),
-          ),
-          sequence: 1,
-        };
-        const line = (v: unknown) => JSON.stringify(v) + '\n';
-        let wsBody = line({ type: 'workspace_snapshot', version: 1, binding, manifest });
-        for (const item of sortedEntries) {
-          wsBody += line({ type: 'file', ref: item.ref });
-          if (item.bytes.byteLength > 0) {
-            wsBody += line({ type: 'chunk', index: 0, data: Buffer.from(item.bytes).toString('base64') });
-          }
-          wsBody += line({ type: 'file_end', byteLength: item.bytes.byteLength, digest: item.ref.digest.hex });
-        }
-        wsBody += line({ type: 'end', files: sortedEntries.length });
-        const wsBytes = Buffer.from(wsBody, 'utf8');
-        const wsName = `ws-${hash(wsBytes).hex}.bin`;
-        await writeFile(join(host.artifactsDirectory, wsName), wsBytes, { mode: 0o600 });
-        const workspaceRef = { name: wsName, byteLength: wsBytes.byteLength, digest: hash(wsBytes) };
-
-        const ts = '2026-11-19T00:00:00.000Z';
-        const sessBody =
-          line({ type: 'session_snapshot', version: 1, binding }) +
-          line({ type: 'session', version: 3, id: 'sess_1', cwd: '/workspace/candidate', timestamp: ts }) +
-          line({ type: 'message', id: 'u1', parentId: null, timestamp: ts, message: { role: 'user', content: lastCommandText } }) +
-          line({
-            type: 'message',
-            id: 'a1',
-            parentId: 'u1',
-            timestamp: ts,
-            message: {
-              role: 'assistant',
-              ...input.policy.selection,
-              content: [{ type: 'text', text: responseText }],
-              stopReason: 'stop',
-            },
-          });
-        const sessBytes = Buffer.from(sessBody, 'utf8');
-        const sessName = `sess-${hash(sessBytes).hex}.bin`;
-        await writeFile(join(host.artifactsDirectory, sessName), sessBytes, { mode: 0o600 });
-        const sessionRef = { name: sessName, byteLength: sessBytes.byteLength, digest: hash(sessBytes) };
-
-        stateValue(
-          host.store.writeCheckpoint(host.authority, {
-            checkpointId,
-            expectedRevision: stateValue(host.store.inspect()).revision,
-            candidateManifest: manifest,
-            workspace: workspaceRef,
-            privateSession: sessionRef,
-            additionalArtifacts: [],
-          }),
-        );
-        return {
-          ok: true,
-          value: { checkpointId, candidate: manifest, workspace: workspaceRef, session: sessionRef },
-        };
-      },
-    };
-    return { ok: true as const, value: adapter };
-  };
-}
 
 async function setupFiveStepPiFixture(maxReworks = 2) {
   const f = await configurationFixture();
@@ -2196,5 +1921,102 @@ test('controller.ts: rework with modified candidate resets non-subgraph complete
     }
   } finally {
     await f.cleanup();
+  }
+});
+
+/** Fails until the candidate carries `packages/ok`; its stderr line differs on every run while the reason stays `check_failed`. */
+const DECIDE_SCRIPT = '#!/bin/sh\nif [ -f "$LOOPWRIGHT_CANDIDATE_DIR/packages/ok" ]; then\n  printf \'{"metrics":{"fixed":1}}\' > "$LOOPWRIGHT_CHECK_OUT"\n  exit 0\nfi\nprintf \'run %s: case 7 failed\\n\' "$$" >&2\nprintf \'{"detail":"case 7: expected 42, got 41"}\' > "$LOOPWRIGHT_CHECK_OUT"\nexit 1\n';
+const DECIDE: FixtureExtra = { path: 'scripts/decide.sh', content: DECIDE_SCRIPT, executable: true };
+const AUTHOR_SUBMISSION = { version: 1, status: 'completed', checks: [], reason: 'Implemented.' } as const;
+function failureCode(error: unknown): string { return error instanceof ControllerFailure ? error.diagnostic.code : 'not-a-controller-failure: ' + String(error); }
+
+test('controller.ts: a command.v1 check step with onRework hands the script detail to the author through the rework summary, and the author fixes the candidate', async () => {
+  const f = await commandCheckFixture({ script: 'scripts/decide.sh', extra: [DECIDE], author: true, onRework: 1 });
+  try {
+    const prompts: string[] = [];
+    const res = assertOk(await runCycleWithPorts({ configuration: f.loaded, repository: f.repository, runRoot: f.runRoot, runId: 'run-command-rework' },
+      { openAdapter: createPiMockPort(({ prompt }) => { prompts.push(prompt); return { files: { 'packages/draft.txt': 'v1\n', ...(prompts.length === 2 ? { 'packages/ok': '' } : {}) }, responseJson: AUTHOR_SUBMISSION }; }) }), 'command.v1 onRework run');
+    assert.equal(res.kind, 'result', JSON.stringify(res)); if (res.kind !== 'result') return;
+    assert.equal(res.result.spec.status, 'completed'); assert.equal(prompts.length, 2, 'initial attempt and one rework');
+    assert.equal(prompts[0]!.includes('case 7'), false, 'the first prompt carries no verdict');
+    assert.match(prompts[1]!, /from step "verify"/); assert.match(prompts[1]!, /check_failed/); assert.match(prompts[1]!, /case 7: expected 42, got 41/);
+    assert.equal(res.findings?.length, 1); assert.equal(res.findings?.[0]?.title, 'Check forge-evaluate failed (check_failed)'); assert.equal(res.findings?.[0]?.evidence, 'check_failed: case 7: expected 42, got 41');
+    assert.equal(res.stepVerdicts?.length, 1); assert.equal(res.stepVerdicts?.[0]?.stepId, 'verify'); assert.equal(res.stepVerdicts?.[0]?.attemptId, null);
+    assert.equal(res.stepVerdicts?.[0]?.verdict.verdict, 'rework'); assert.match(res.stepVerdicts?.[0]?.verdict.summary, /^Check verify \(forge-evaluate\) failed: check_failed — case 7: expected 42, got 41$/);
+    const row = res.result.spec.verification.spec.required.find(item => item.checkId === COMMAND_CHECK_ID)!;
+    assert.equal(row.status, 'passed'); assert.deepEqual(JSON.parse(JSON.stringify(row.metrics)), { fixed: 1 }, 'the reworked generation is the one verified');
+  } finally { await cleanupFixture(f); }
+});
+
+test('controller.ts: a command.v1 check that fails twice with the same reason on an unchanged candidate halts with REPEAT_FAILURE whatever the stderr says; the author saw detail on the first repair only', async () => {
+  const author = (prompts: string[]) => createPiMockPort(({ prompt }) => { prompts.push(prompt); return { files: { 'packages/draft.txt': 'v1\n' }, responseJson: AUTHOR_SUBMISSION }; });
+  // A. Public run: the refusal is accounted as `exhausted` after exactly one repair prompt.
+  const f = await commandCheckFixture({ script: 'scripts/decide.sh', extra: [DECIDE], author: true });
+  try {
+    const prompts: string[] = [];
+    const res = assertOk(await runCycleWithPorts({ configuration: f.loaded, repository: f.repository, runRoot: f.runRoot, runId: 'run-command-repeat' }, { openAdapter: author(prompts) }), 'command.v1 repeat-failure run');
+    assert.equal(res.kind, 'result', JSON.stringify(res)); if (res.kind !== 'result') return;
+    assert.equal(res.result.spec.status, 'exhausted'); assert.equal(prompts.length, 2, 'no second repair prompt');
+    assert.match(prompts[1]!, /Repair only writable candidate files/); assert.match(prompts[1]!, /case 7: expected 42, got 41/);
+    assert.equal(res.result.spec.verification.spec.required.find(item => item.checkId === COMMAND_CHECK_ID)!.status, 'failed');
+  } finally { await cleanupFixture(f); }
+  // B. The refusal code itself, read at the cycle boundary.
+  const g = await commandCheckFixture({ script: 'scripts/decide.sh', extra: [DECIDE], author: true });
+  try {
+    const prompts: string[] = [];
+    const ctx = await createCycle({ configuration: g.loaded, repository: g.repository, runRoot: g.runRoot, runId: 'run-command-repeat-code' }, { openAdapter: author(prompts) });
+    const cycle = new Cycle(ctx);
+    try {
+      await assert.rejects(cycle.execute(), error => failureCode(error) === 'REPEAT_FAILURE');
+      assert.equal(prompts.length, 2);
+      const command = cycle.draft.verifierReceipts.find(row => row.slot === 'check.' + COMMAND_CHECK_ID)!;
+      assert.equal(cycle.draft.failures.find(item => same(item.evidence, command.output))?.count, 2, 'the same command.v1 signature counted twice');
+      assert.equal(cycle.draft.failures.length, 2, 'the no-change check failed once beside it; its count stays 1');
+    } finally { await cycle.deadline.dispose(); await cycle.events.close(); stateValue(ctx.store.release(ctx.authority)); stateValue(ctx.store.close()); await ctx.owner.release(); }
+  } finally { await cleanupFixture(g); }
+});
+
+test('controller.ts: ANSI escapes and C0/DEL/C1 control characters in command.v1 check-out detail are sanitized before StepVerdict serialization so onRework never fails with RECOVERY_REQUIRED', async () => {
+  const ansiScript: FixtureExtra = {
+    path: 'scripts/ansi-decide.sh',
+    content: [
+      '#!/bin/sh',
+      'if [ -f "$LOOPWRIGHT_CANDIDATE_DIR/packages/ok" ]; then',
+      '  printf \'{"metrics":{"fixed":1}}\' > "$LOOPWRIGHT_CHECK_OUT"',
+      '  exit 0',
+      'fi',
+      'printf \'{"detail":"\\u001b[31mANSI failure\\u001b[0m\\u0007\\u007f\\u009b line 2"}\' > "$LOOPWRIGHT_CHECK_OUT"',
+      'exit 1',
+      '',
+    ].join('\n'),
+    executable: true,
+  };
+  const f = await commandCheckFixture({ script: 'scripts/ansi-decide.sh', extra: [ansiScript], author: true, onRework: 1 });
+  try {
+    const prompts: string[] = [];
+    const res = assertOk(
+      await runCycleWithPorts(
+        { configuration: f.loaded, repository: f.repository, runRoot: f.runRoot, runId: 'run-command-ansi-rework' },
+        {
+          openAdapter: createPiMockPort(({ prompt }) => {
+            prompts.push(prompt);
+            return {
+              files: { 'packages/draft.txt': 'v1\n', ...(prompts.length === 2 ? { 'packages/ok': '' } : {}) },
+              responseJson: AUTHOR_SUBMISSION,
+            };
+          }),
+        },
+      ),
+      'command.v1 ANSI detail rework run',
+    );
+    assert.equal(res.kind, 'result', JSON.stringify(res));
+    if (res.kind !== 'result') return;
+    assert.equal(res.result.spec.status, 'completed');
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1]!, /ANSI failure/);
+    assert.equal(res.stepVerdicts?.length, 1);
+    assert.equal(res.findings?.length, 1);
+  } finally {
+    await cleanupFixture(f);
   }
 });

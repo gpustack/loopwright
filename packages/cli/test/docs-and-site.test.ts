@@ -433,7 +433,7 @@ test('documentation verification: check-docs.mjs passes with zero errors', () =>
   assert.match(run.stdout, /0 error\(s\)/, 'check-docs.mjs must report 0 error(s)');
 });
 
-test('hugo site: site.mjs build builds 15-page site, exports three-zone llms.txt + 6 flat references, and verifies zero excluded-zone leaks in sitemap.xml and index.json', () => {
+test('hugo site: site.mjs build builds 17-page site, exports three-zone llms.txt + 6 flat references, and verifies zero excluded-zone leaks in sitemap.xml and index.json', () => {
   const siteScript = join(REPO_ROOT, 'scripts', 'site.mjs');
   assert.ok(existsSync(siteScript), 'scripts/site.mjs must exist');
 
@@ -462,7 +462,7 @@ test('hugo site: site.mjs build builds 15-page site, exports three-zone llms.txt
   });
 
   assert.equal(build.status, 0, `site.mjs build failed:\nstdout: ${build.stdout}\nstderr: ${build.stderr}`);
-  assert.match(build.stdout, /Verified \d+ HTML pages and 15 Markdown exports; 0 broken link\(s\)/);
+  assert.match(build.stdout, /Verified \d+ HTML pages and 17 Markdown exports; 0 broken link\(s\)/);
 
   const publicDir = join(REPO_ROOT, 'site', 'public');
   assert.ok(existsSync(join(publicDir, 'llms.txt')), 'llms.txt must exist');
@@ -470,10 +470,10 @@ test('hugo site: site.mjs build builds 15-page site, exports three-zone llms.txt
   assert.ok(existsSync(join(publicDir, 'index.json')), 'index.json must exist');
   assert.ok(existsSync(join(publicDir, 'sitemap.xml')), 'sitemap.xml must exist');
 
-  // Verify llms.txt content across all 3 zones (Public 15 + Reference 6 + Optional 13 [README + 12 Contribute])
+  // Verify llms.txt content across all 3 zones (Public 17 + Reference 6 + Optional 14 [README + 13 Contribute])
   const llms = readFileSync(join(publicDir, 'llms.txt'), 'utf8');
   const llmsPublicMatches = llms.match(/^-\s+\[[^\]]+\]\((?:https?:\/\/[^/]+)?\/docs\/[^)]+\):/gm);
-  assert.equal(llmsPublicMatches?.length, 15, 'llms.txt must list exactly 15 public docs pages');
+  assert.equal(llmsPublicMatches?.length, 17, 'llms.txt must list exactly 17 public docs pages');
   assert.match(llms, /\/docs\/walkthroughs\/evolutionary-campaign\/index\.md\)/, 'llms.txt must link to singular evolutionary-campaign');
 
   const expectedRefFiles = [
@@ -500,8 +500,8 @@ test('hugo site: site.mjs build builds 15-page site, exports three-zone llms.txt
   const optionalGithubMatches = llms.match(/^-\s+\[[^\]]+\]\(https:\/\/github\.com\/gpustack\/loopwright\/blob\/[^/]+\/docs\/[^)]+\):/gm);
   assert.equal(
     optionalGithubMatches?.length,
-    13,
-    'llms.txt ## Optional must list Repository navigation (docs/README.md) plus all 12 Contribute pages'
+    14,
+    'llms.txt ## Optional must list Repository navigation (docs/README.md) plus all 13 Contribute pages'
   );
 
   for (const nonGithubLine of llms.split('\n').filter(l => l.startsWith('- ') && !l.includes('https://github.com/'))) {
@@ -521,7 +521,7 @@ test('hugo site: site.mjs build builds 15-page site, exports three-zone llms.txt
 
   // Verify index.json content and 0 excluded-zone leaks
   const index = JSON.parse(readFileSync(join(publicDir, 'index.json'), 'utf8')) as Array<{ url?: string }>;
-  assert.ok(Array.isArray(index) && index.length >= 15, 'index.json must contain at least 15 pages');
+  assert.ok(Array.isArray(index) && index.length >= 17, 'index.json must contain at least 17 pages');
   for (const entry of index) {
     const u = String(entry.url ?? '');
     assert.ok(
@@ -540,7 +540,7 @@ test('hugo site: site.mjs build builds 15-page site, exports three-zone llms.txt
     );
   }
 
-  // Verify 15 markdown and html exports exist under docs/<group>/<slug>/
+  // Verify 17 markdown and html exports exist under docs/<group>/<slug>/
   const canonicalPages = [
     'getting-started/architecture',
     'getting-started/installation',
@@ -550,13 +550,15 @@ test('hugo site: site.mjs build builds 15-page site, exports three-zone llms.txt
     'operations/coding-agents',
     'walkthroughs/declarative-taskpack',
     'walkthroughs/managed-controller',
+    'walkthroughs/managed-controller-in-isolated-host',
     'walkthroughs/evolutionary-campaign',
     'configuration/taskpack',
     'configuration/task-contract',
     'configuration/controller-and-registry',
     'configuration/sandbox-backends',
     'configuration/decision-routing',
-    'configuration/evolution-campaign'
+    'configuration/evolution-campaign',
+    'configuration/campaign-snapshots'
   ];
 
   for (const p of canonicalPages) {
@@ -586,7 +588,7 @@ test('hugo site: site.mjs build builds 15-page site, exports three-zone llms.txt
     env: { ...process.env, SITE_BASE_URL: 'https://docs.gpustack.ai/loopwright/latest/' }
   });
   assert.equal(subpathBuild.status, 0, `subpath site.mjs build failed:\nstdout: ${subpathBuild.stdout}\nstderr: ${subpathBuild.stderr}`);
-  assert.match(subpathBuild.stdout, /Verified \d+ HTML pages and 15 Markdown exports; 0 broken link\(s\)/);
+  assert.match(subpathBuild.stdout, /Verified \d+ HTML pages and 17 Markdown exports; 0 broken link\(s\)/);
   const subpathLlms = readFileSync(join(publicDir, 'llms.txt'), 'utf8');
   assert.match(
     subpathLlms,

@@ -132,7 +132,7 @@ spec:
 
 ## Roles and steps
 
-- **Roles (`1..64`)**: Bind `adapter` (`pi` or `delegated`), `provider`, `model`, `thinking`, `tools`, and optional `resourceIds` (see [Model configuration](taskpack.md#model-configuration)).
+- **Roles (`1..64`)**: Bind `adapter` (`pi`, `delegated`, or `exec`), `provider`, `model`, `thinking`, `tools`, and optional `resourceIds` (see [Controller and Registry](controller-and-registry.md#role-and-runtime-profiles) and [Model configuration](taskpack.md#model-configuration)). Plans cannot mix `exec` with `pi` or `delegated` roles.
 - **Steps (`1..256` acyclic nodes)**: `agent` steps bind a `roleId`; `check` steps set `roleId: null`. Optional `onRework: { rejectTo, maxReworks }` resets an ancestor (`1..8` times).
 
 ### Handoff selectors
@@ -163,7 +163,8 @@ Every retry and repair draws from one parent `budgets` envelope (`wallTimeMs` mu
 | --- | --- | --- |
 | `static_inspection` | Deterministic byte or AST parser | Inert file inspection only; executes no target code |
 | `synthetic_fixture` | Controlled local test fixture | Proves harness logic only; never qualifies live systems |
-| `local_execution` | Isolated host verifier worker | Scoped to current host (`json-artifact.v1`, `scope.v1`, `command.v1`) |
+| `local_execution` | Isolated host verifier worker | Scoped to current host (`json-artifact.v1`, `scope.v1`, Taskpack `command.v1`) |
+| `host_execution` | Managed Controller `command.v1` (`direct`) | Host isolation attested by `TrustedRegistry`; runs under controller UID |
 | `external_service` | Signed `gate.v1` remote receipt | Requires trusted `gateEndpoints[]` URL and HMAC secret |
 | `hardware_execution` | Dedicated physical target runner | Must appear alone as `['hardware_execution']` with `benchmark-gate.v1` |
 
@@ -173,6 +174,8 @@ Each `spec.target.matrix[]` cell accepts an optional `hardware` block (`accelera
 
 - **Metric thresholds**: `metricThresholds[]` (`0..32`) enforces `bounds` or `comparative` (`min_ratio`/`max_ratio`/`max_delta`) rules across optional `bucketScope`.
 - **Physical provenance**: `hardware_execution` requires `hardwareProvenance` with `probeKind: 'physical'` unless `allowSyntheticHardwareProbe: true`, failing closed on mismatch (`hardware_provenance_mismatch`, `metric_threshold_failed`).
+- **Provenance isolation**: Optional `hardwareProvenance.isolation` (`docker` | `host_attested`) marks receipt isolation; absent marks pre-field Docker receipts. `benchmark-gate.v1` accepts `docker` and refuses `host_attested` fail-closed.
+- **Host-attested gate**: Evolution export, check, and import refuse `host_attested` without `--allow-host-attested`. No worker emits `host_attested` in this version because `deviceOwnership: host` and `runner inline` remain unimplemented after `namespaces_blocked`.
 
 ---
 

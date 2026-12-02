@@ -1,5 +1,6 @@
 import type { PiHost, PiHostV2, AdapterPolicyV2 } from '@loopwright/agent-pi';
 import { resolveProviderDestination } from '@loopwright/agent-pi/catalog';
+import { SecretScrubber } from '@loopwright/core';
 import { refuse } from './errors.js';
 import { STREAM_CHUNK_BYTES } from './files.js';
 import { canonical, id, list, record, text } from './schema.js';
@@ -14,10 +15,13 @@ export interface CredentialStreamChecker {
 
 export interface CredentialVault {
   readonly references: readonly string[];
+  readonly scrub: (text: string) => string;
   readonly assertClean: (value: Uint8Array | string | object) => void;
   readonly createStreamChecker: () => CredentialStreamChecker;
   /** Gate and publisher signing/auth secrets only; provider and mcp consumers stay behind their bound resolvers. */
   readonly resolveNetworkCredential: (ref: string) => string;
+  /** Expanded template value of the `consumer: exec` binding `ref`; refuses when `ref` names no such binding. */
+  readonly resolveExecCredential: (ref: string) => string;
   readonly bind: (scope: {
     readonly runId: string;
     readonly roleId: string;
@@ -155,8 +159,11 @@ export function createVault(expanded: unknown, registry: TrustedRegistry): Crede
     tokens.set(ref, token);
   }
   const formBuffers = deriveSecretFormBuffers(tokens.values());
+  const scrubber = new SecretScrubber();
+  for (const token of tokens.values()) scrubber.register(token);
   return Object.freeze({
     references: Object.freeze([...tokens.keys()].sort()),
+    scrub: (value: string): string => scrubber.scrub(value),
     assertClean: (value: Uint8Array | string | object): void => {
       const serialized = value instanceof Uint8Array
         ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
@@ -170,6 +177,11 @@ export function createVault(expanded: unknown, registry: TrustedRegistry): Crede
       const binding = registry.spec.credentialBindings.find(item => item.id === ref);
       if (!binding || binding.consumer !== 'gate' && binding.consumer !== 'publisher') refuse('CONFIG_CREDENTIAL_INVALID', '/spec/credentials');
       const token = tokens.get(ref); if (!token) refuse('CONFIG_CREDENTIAL_INVALID', '/spec/credentials'); return token;
+    },
+    resolveExecCredential: (ref: string): string => {
+      const binding = registry.spec.credentialBindings.find(item => item.id === ref);
+      if (!binding || binding.consumer !== 'exec') refuse('CONFIG_CREDENTIAL_INVALID', '/spec/credentials', 'execution');
+      const token = tokens.get(ref); if (!token) refuse('CONFIG_CREDENTIAL_INVALID', '/spec/credentials', 'execution'); return token;
     },
     bind: (scope: Parameters<CredentialVault['bind']>[0]) => {
       const provider: PiHost['resolveCredential'] = async binding => {

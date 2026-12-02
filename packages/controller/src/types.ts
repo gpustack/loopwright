@@ -48,8 +48,9 @@ export type Implementation =
   | 'evolve-block-guard.v1'
   | 'no-change.v1'
   | 'gate.v1'
-  | 'benchmark-gate.v1';
-export type RoleAdapterKind = 'pi' | 'delegated';
+  | 'benchmark-gate.v1'
+  | 'command.v1';
+export type RoleAdapterKind = 'pi' | 'delegated' | 'exec';
 export type ControllerPolicyProfile = 'local' | 'github';
 export interface PersistedHostPolicy {
   readonly policyProfile: ControllerPolicyProfile;
@@ -218,10 +219,30 @@ export interface RoleProfile {
   readonly id: string; readonly adapter?: RoleAdapterKind; readonly selection: AdapterPolicy['selection'] | DelegatedSelection; readonly tools: readonly string[]; readonly context: AdapterPolicy['context'];
   readonly runtimeRef: string | null; readonly providerCredentialRef: string | null; readonly mcp: AdapterPolicyV2['mcp'] | null;
   readonly limits?: Partial<AdapterPolicy['limits']> | undefined;
+  /** Present iff `adapter: 'exec'`: the local command the controller spawns for each agent step. */
+  readonly exec?: ExecProfileCommand | undefined;
+}
+/** The `exec` block of a role profile: the local command the controller spawns for each agent step. */
+export interface ExecProfileCommand {
+  readonly command: readonly string[];
+  readonly args?: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
+  readonly credentialRefs?: readonly string[];
+  readonly timeoutMs: number;
+  readonly captureBytes?: number;
+}
+/** Role profile with `adapter: 'exec'`: a local command, no runtime profile, no provider credential, no MCP server. `context` is shape parity only; exec roles never read it. */
+export interface ExecRoleProfile extends RoleProfile {
+  readonly adapter: 'exec';
+  readonly selection: DelegatedSelection;
+  readonly runtimeRef: null;
+  readonly providerCredentialRef: null;
+  readonly mcp: null;
+  readonly exec: ExecProfileCommand;
 }
 export interface RegistryResource { readonly id: string; readonly kind: 'instruction' | 'skill' | 'document'; readonly path: string; readonly digest: Digest }
 export interface RuntimeProfile { readonly id: string; readonly identity: RuntimeIdentity; readonly dockerExecutable: string; readonly dockerSocket: string }
-export interface CredentialBinding { readonly id: string; readonly consumer: 'provider' | 'mcp' | 'gate' | 'publisher'; readonly destinationRef: string; readonly environmentNames: readonly string[]; readonly template: string }
+export interface CredentialBinding { readonly id: string; readonly consumer: 'provider' | 'mcp' | 'gate' | 'publisher' | 'exec'; readonly destinationRef: string; readonly environmentNames: readonly string[]; readonly template: string }
 export interface EnvironmentBinding { readonly name: string; readonly classification: 'nonsecret' | 'credential'; readonly paths: readonly string[] }
 export interface GateEndpoint {
   readonly id: string; readonly url: string; readonly signingCredentialRef: string; readonly authCredentialRef: string | null;
@@ -237,6 +258,8 @@ export interface TrustedRegistry {
   readonly spec: { readonly version: 1; readonly resourceVersion: string; readonly handlers: readonly Handler[]; readonly roleProfiles: readonly RoleProfile[];
     readonly resources: readonly RegistryResource[]; readonly runtimeProfiles: readonly RuntimeProfile[];
     readonly credentialBindings: readonly CredentialBinding[]; readonly environmentBindings: readonly EnvironmentBinding[];
+    /** Attests that `command.v1` handlers run in the controller's own environment; required whenever the registry holds one. */
+    readonly host?: { readonly localChecks: { readonly backend: 'direct' } };
     readonly gateEndpoints: readonly GateEndpoint[]; readonly publicationEndpoints: readonly PublicationEndpoint[] };
 }
 export interface Controls {
@@ -263,8 +286,16 @@ export interface LoadedConfiguration {
 }
 export interface CheckpointCapacity { readonly A: number; readonly N: number; readonly I: number; readonly C: number; readonly V: number; readonly J: number; readonly D: number;
   readonly publication: boolean; readonly additionalRefs: 4; readonly requiredRefs: 6; readonly checkpointBytes: 40960 }
-export interface VerifierSlot { readonly id: string; readonly checkId: string; readonly implicit: 'scope' | 'no_change' | null; readonly handler: Handler }
+export interface VerifierSlot { readonly id: string; readonly checkId: string; readonly implicit: 'scope' | 'no_change' | null; readonly handler: Handler;
+  /** Admission's record of the `command.v1` script directory digest at `target.sourceRevision`; `planDigest` covers it. Absent until admission. */
+  readonly scriptDirectoryDigest?: Digest }
 export interface PlannedRole { readonly roleId: string; readonly adapter: RoleAdapterKind; readonly profileRef: string; readonly providerCredentialRef: string | null; readonly runtime: RuntimeProfile; readonly policy: AdapterPolicyV2 }
+/** Planned role for `adapter: 'exec'`: carries the validated command that the exec runner spawns. */
+export interface ExecPlannedRole extends PlannedRole {
+  readonly adapter: 'exec';
+  readonly providerCredentialRef: null;
+  readonly exec: ExecProfileCommand;
+}
 export interface PlannedNode {
   readonly id: string;
   readonly kind: 'agent' | 'check';

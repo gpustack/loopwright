@@ -1,9 +1,9 @@
 const GENERIC_SECRET_PATTERNS: readonly RegExp[] = Object.freeze([
-  /ghs_[A-Za-z0-9]{20,}/g,
-  /ghu_[A-Za-z0-9]{20,}/g,
-  /ghp_[A-Za-z0-9]{20,}/g,
+  /gh[pousr]_[A-Za-z0-9]{20,}/g,
   /github_pat_[A-Za-z0-9_]{20,}/g,
-  /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g,
+  /-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g,
+  /sk-(?:ant-|proj-)[A-Za-z0-9_-]{20,}/g,
+  /(?<![0-9A-Za-z])AKIA[0-9A-Z]{16}(?![0-9A-Za-z])/g,
   /TYPESAFE_API_KEY/g,
   /OPENAI_API_KEY/g,
   /ANTHROPIC_API_KEY/g,
@@ -16,6 +16,9 @@ const GENERIC_SECRET_PATTERNS: readonly RegExp[] = Object.freeze([
   /AWS_SECRET_ACCESS_KEY/g,
 ]);
 const MIN_FORM_LENGTH = 8;
+/** Trailing-boundary matcher for generic token formats cut mid-token at a capture limit. */
+const TRAILING_GENERIC_SECRET_PATTERN =
+  /(?:gh[pousr]_[A-Za-z0-9]*|github_pat_[A-Za-z0-9_]*|sk-(?:ant-|proj-)[A-Za-z0-9_-]*|(?<![0-9A-Za-z])AKIA[0-9A-Z]{4,}|-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY(?:-{0,5})?)?)$/;
 
 /**
  * Decision-neutral credential tracker: registers secret material in raw, JSON-escaped, URL-encoded, and
@@ -27,12 +30,18 @@ export class SecretScrubber {
 
   register(secret: string): void {
     if (typeof secret !== 'string' || secret.length === 0) return;
+    const jsonEscaped = JSON.stringify(secret).slice(1, -1);
     const forms = [
       secret,
-      JSON.stringify(secret).slice(1, -1),
-      encodeURIComponent(secret),
+      jsonEscaped,
+      jsonEscaped.replaceAll('/', '\\/'),
       Buffer.from(secret, 'utf8').toString('base64'),
     ];
+    try {
+      forms.push(encodeURIComponent(secret));
+    } catch {
+      // Ignore lone-surrogate URIError on untrusted standalone inputs.
+    }
     for (const form of forms) {
       if (form.length >= MIN_FORM_LENGTH) this.#forms.add(form);
     }
@@ -48,6 +57,31 @@ export class SecretScrubber {
       output = output.replace(new RegExp(pattern.source, 'g'), '[scrubbed]');
     }
     return output;
+  }
+
+  /**
+   * Like `scrub`, plus replaces the longest trailing prefix (length `>= 8`, strictly shorter than
+   * the full form) of any registered credential form and any trailing partial generic token format
+   * cut mid-token at a truncation boundary.
+   */
+  scrubTruncated(value: string): string {
+    let output = this.scrub(value);
+    if (this.#forms.size > 0 && output.length >= MIN_FORM_LENGTH) {
+      let longestPrefix = 0;
+      for (const form of this.#forms) {
+        const maxLen = Math.min(form.length - 1, output.length);
+        for (let len = maxLen; len >= MIN_FORM_LENGTH && len > longestPrefix; len--) {
+          if (output.endsWith(form.slice(0, len))) {
+            longestPrefix = len;
+            break;
+          }
+        }
+      }
+      if (longestPrefix > 0) {
+        output = output.slice(0, output.length - longestPrefix) + '[scrubbed]';
+      }
+    }
+    return output.replace(TRAILING_GENERIC_SECRET_PATTERN, '[scrubbed]');
   }
 
   /** Return true when any tracked credential form or generic token pattern appears in the value. */
