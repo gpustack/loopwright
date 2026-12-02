@@ -149,7 +149,29 @@ function fixtureAnswer(question: DecisionQuestion, fixture: DecisionBenchmarkFix
   return { noul: fixture.noul ?? 0.95 };
 }
 
-function parseFixtureQuestions(payload: Record<string, unknown>, dialect: 'systemone' | 'openai-decisions'): readonly DecisionQuestion[] {
+function parseFixtureQuestions(payload: Record<string, unknown>, dialect: 'systemone' | 'openai-decisions' | 'openai-chat-completions'): readonly DecisionQuestion[] {
+  if (dialect === 'openai-chat-completions') {
+    const messages = Array.isArray(payload['messages']) ? payload['messages'] as Array<Record<string, unknown>> : [];
+    const userMessage = messages.find(entry => entry['role'] === 'user');
+    const content = typeof userMessage?.['content'] === 'string' ? JSON.parse(userMessage['content']) as Record<string, unknown> : {};
+    const list = Array.isArray(content['questions']) ? content['questions'] as Array<Record<string, unknown>> : [];
+    return list.map(entry => {
+      const id = String(entry['id'] ?? '');
+      const prompt = String(entry['prompt'] ?? '');
+      if (entry['type'] === 'choice') {
+        const rawOpts = entry['options'];
+        const options = rawOpts !== null && typeof rawOpts === 'object' && !Array.isArray(rawOpts)
+          ? rawOpts as Record<string, string>
+          : {};
+        return { type: 'choice' as const, id, prompt, options };
+      }
+      if (entry['type'] === 'score') {
+        const criteria = Array.isArray(entry['criteria']) ? entry['criteria'] as string[] : ['absent', 'partial', 'present'];
+        return { type: 'score' as const, id, prompt, criteria };
+      }
+      return { type: 'noul' as const, id, prompt };
+    });
+  }
   if (dialect === 'openai-decisions') {
     const raw = Array.isArray(payload['questions']) ? payload['questions'] as Array<Record<string, unknown>> : [];
     return raw.map(entry => {
@@ -213,9 +235,17 @@ function fixtureTransport(arm: DecisionBenchmarkArm, testCase: DecisionBenchmark
         answers[question.id] = answer;
         listAnswers.push({ name: question.id, ...answer });
       }
-      const body = dialect === 'openai-decisions'
-        ? { answers: listAnswers, usage: FIXTURE_USAGE }
-        : { answers, usage: FIXTURE_USAGE };
+      const body = dialect === 'openai-chat-completions'
+        ? {
+          id: 'chatcmpl-fixture',
+          object: 'chat.completion',
+          model: typeof payload['model'] === 'string' ? payload['model'] : 'gpt-4o-mini',
+          choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify({ answers }) }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: FIXTURE_USAGE.input_tokens, completion_tokens: FIXTURE_USAGE.output_tokens },
+        }
+        : dialect === 'openai-decisions'
+          ? { answers: listAnswers, usage: FIXTURE_USAGE }
+          : { answers, usage: FIXTURE_USAGE };
       return { status: 200, body: JSON.stringify(body) };
     },
   };

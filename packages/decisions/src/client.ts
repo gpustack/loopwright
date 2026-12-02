@@ -1,11 +1,13 @@
 import { DecisionError, DECISION_INPUT_COST_PER_MTOK_USD, DECISION_OUTPUT_COST_PER_MTOK_USD, DECISION_PROVIDER_API_KEY_ENV,
   getProviderDialect } from './types.js';
+import { evaluatePolicyCalibrationGate } from './openai-compatible-fast-wire.js';
 import { validateDecisionPolicy, validateDecisionQuestions } from './schema.js';
 import { formatProviderRequest, parseAndValidateProviderResponse, providerRequestHeaders } from './primitives.js';
 import type {
-  DecisionBudgetOptions, DecisionBudgetSnapshot, DecisionClientOptions, DecisionImageAsset, DecisionPolicyConfig,
-  DecisionProviderKind, DecisionProviderUsage, DecisionQuestion, DecisionQuestionOutput, DecisionSdkAdapter,
-  DecisionSdkRequest, DecisionTransport, DecisionTransportRequest, DecisionTransportResponse,
+  DecisionBudgetOptions, DecisionBudgetSnapshot, DecisionClientOptions, DecisionFetch, DecisionImageAsset,
+  DecisionPolicyConfig, DecisionProviderKind, DecisionProviderUsage, DecisionQuestion, DecisionQuestionOutput,
+  DecisionSdkAdapter, DecisionSdkRequest, DecisionTransport, DecisionTransportRequest, DecisionTransportResponse,
+  HttpDecisionTransportOptions,
 } from './types.js';
 
 /** Minimum wall-clock that must remain inside the deadline window for a single retry (AC-3.2). */
@@ -115,12 +117,23 @@ export class DecisionBudgetTracker {
   }
 }
 
-/** Built-in HTTP `fetch` transport honoring the deadline abort signal and provider danger-zone headers. */
+/** Built-in HTTP `fetch` transport honoring the deadline abort signal, provider headers, and injectable `fetch`. */
 export class HttpDecisionTransport implements DecisionTransport {
+  readonly #fetch: DecisionFetch;
+
+  constructor(options: HttpDecisionTransportOptions = {}) {
+    this.#fetch = options.fetch ?? globalThis.fetch;
+  }
+
   async send(request: DecisionTransportRequest): Promise<DecisionTransportResponse> {
-    const response = await fetch(request.endpoint, {
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      ...(request.apiKey.length > 0 ? { authorization: `Bearer ${request.apiKey}` } : {}),
+      ...(request.headers ?? {}),
+    };
+    const response = await this.#fetch(request.endpoint, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${request.apiKey}`, ...(request.headers ?? {}) },
+      headers,
       body: request.body,
       signal: request.signal,
     });
@@ -223,6 +236,11 @@ export class DecisionClient {
 
   #resolveApiKey(): string | null {
     if (this.#apiKeyOverride !== undefined && this.#apiKeyOverride.length > 0) return this.#apiKeyOverride;
+    const configuredEnv = this.#policy.openAiCompatibleFastOptions?.apiKeyEnv;
+    if (configuredEnv !== undefined) {
+      const value = process.env[configuredEnv];
+      if (typeof value === 'string' && value.length > 0) return value;
+    }
     for (const envName of DECISION_PROVIDER_API_KEY_ENV[this.#policy.provider]) {
       const value = process.env[envName];
       if (typeof value === 'string' && value.length > 0) return value;
@@ -235,11 +253,17 @@ export class DecisionClient {
   }
 
   async execute(input: DecisionExecuteInput): Promise<DecisionClientResult> {
+    if (this.#policy.provider === 'openai-compatible-fast') {
+      const calibration = evaluatePolicyCalibrationGate(this.#policy);
+      if (!calibration.calibrated) {
+        throw new DecisionError('DECISION_UNCALIBRATED', calibration.reason ?? 'openai-compatible-fast requires valid offline ECE calibration evidence');
+      }
+    }
     const questions = validateDecisionQuestions(input.questions, this.#policy);
     const images = input.images ?? [];
     const brandedSdkTransport = (this.#transport as SdkBranchedTransport | undefined)?.['__loopwrightSdkTransport__'] === true;
     if (this.#sdkAdapter === undefined && !brandedSdkTransport && this.#resolveApiKey() === null) {
-      const envName = DECISION_PROVIDER_API_KEY_ENV[this.#policy.provider][0];
+      const envName = this.#policy.openAiCompatibleFastOptions?.apiKeyEnv ?? DECISION_PROVIDER_API_KEY_ENV[this.#policy.provider][0];
       throw new DecisionError('DECISION_TRANSPORT_ERROR', `no API key configured for provider ${this.#policy.provider} (set ${envName} or supply an sdkAdapter)`);
     }
     const endpoint = this.#endpointOverride ?? this.#policy.endpoint;
@@ -252,7 +276,9 @@ export class DecisionClient {
     let state: Record<string, unknown> = {};
     if (adapter !== undefined) {
       wirePayload = JSON.parse(body) as Record<string, unknown>;
-      state = (wirePayload['state'] ?? wirePayload['input'] ?? {}) as Record<string, unknown>;
+      state = this.#policy.provider === 'openai-compatible-fast'
+        ? (JSON.parse(input.stateBody) as Record<string, unknown>)
+        : ((wirePayload['state'] ?? wirePayload['input'] ?? {}) as Record<string, unknown>);
     }
     const performSend = async (signal: AbortSignal): Promise<unknown> => {
       if (adapter !== undefined) {

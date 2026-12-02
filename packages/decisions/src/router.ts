@@ -1,12 +1,13 @@
 import { DecisionClient, type DecisionBudgetLedgerPort } from './client.js';
+import { evaluatePolicyCalibrationGate } from './openai-compatible-fast-wire.js';
 import { classifyQuestionOutcome } from './primitives.js';
 import { sanitizeDecisionState, validateDecisionImages, type DecisionScrubber } from './redaction.js';
-import { DecisionError } from './types.js';
+import { assertDecisionAuthorityBoundary, DecisionError } from './types.js';
 import type {
-  DecisionClientOptions, DecisionEvaluation, DecisionFanOutBranch, DecisionImageAsset, DecisionMode,
-  DecisionPolicyConfig, DecisionQuestion, DecisionQuestionOutcome, DecisionQuestionOutput, DecisionSdkAdapter,
-  DecisionSdkRequest, DecisionTransport, DecisionTransportRequest, DecisionUsage, DecisionZoneAction,
-  DecisionConfidenceZone,
+  DecisionCalibrationCheckResult, DecisionClientOptions, DecisionConfidenceZone, DecisionEvaluation,
+  DecisionFanOutBranch, DecisionImageAsset, DecisionMode, DecisionPolicyConfig, DecisionQuestion,
+  DecisionQuestionOutcome, DecisionQuestionOutput, DecisionSdkAdapter, DecisionSdkRequest, DecisionTransport,
+  DecisionTransportRequest, DecisionUsage, DecisionZoneAction,
 } from './types.js';
 
 /** Context handed to a deterministic fallback handler. */
@@ -19,11 +20,14 @@ export interface DecisionRequestBase {
   readonly policy: DecisionPolicyConfig;
   readonly state: unknown;
   readonly budget: DecisionBudgetLedgerPort;
+  /** Optional advisory intent validated fail-closed against `DECISION_FORBIDDEN_AUTHORITY_INTENTS`. */
+  readonly intent?: string;
   readonly scrubber?: DecisionScrubber;
   readonly images?: readonly DecisionImageAsset[];
   readonly transport?: DecisionTransport;
   readonly sdkAdapter?: DecisionSdkAdapter;
   readonly apiKey?: string;
+  readonly now?: () => number;
   readonly fallback?: (context: DecisionFallbackContext) => unknown;
 }
 
@@ -55,21 +59,28 @@ function gateApplies(policy: DecisionPolicyConfig): boolean {
   return policy.enabled !== true || policy.disclosurePolicy === 'disabled';
 }
 
-function fallbackResult<T>(fallbackReason: DecisionFallbackReason, value: T | null, transportCalls: number): DecisionEvaluationResult<T> {
+function fallbackResult<T>(
+  fallbackReason: DecisionFallbackReason,
+  value: T | null,
+  transportCalls: number,
+  clampLow = false,
+  calibration?: DecisionCalibrationCheckResult,
+): DecisionEvaluationResult<T> {
   return {
     mode: fallbackReason === 'policy_disabled' ? ('disabled' as DecisionMode) : 'fallback',
     source: 'deterministic_fallback',
-    aggregateZone: null,
-    aggregateAction: null,
+    aggregateZone: clampLow ? 'low' : null,
+    aggregateAction: clampLow ? 'fallback' : null,
     outcomes: [],
     value,
     fallbackReason,
     transportCalls,
     usage: null,
+    ...(calibration !== undefined ? { calibration } : {}),
   };
 }
 
-function reasonToErrorCode(reason: DecisionFallbackReason): 'DECISION_DEADLINE_EXCEEDED' | 'DECISION_TRANSPORT_ERROR' | 'DECISION_BUDGET_EXCEEDED' | 'DECISION_RESPONSE_INVALID' | 'DECISION_DISCLOSURE_VIOLATION' | 'DECISION_SCHEMA_INVALID' | 'DECISION_PRIMITIVE_UNSUPPORTED' {
+function reasonToErrorCode(reason: DecisionFallbackReason): 'DECISION_DEADLINE_EXCEEDED' | 'DECISION_TRANSPORT_ERROR' | 'DECISION_BUDGET_EXCEEDED' | 'DECISION_RESPONSE_INVALID' | 'DECISION_DISCLOSURE_VIOLATION' | 'DECISION_SCHEMA_INVALID' | 'DECISION_PRIMITIVE_UNSUPPORTED' | 'DECISION_UNCALIBRATED' {
   switch (reason) {
     case 'deadline_exceeded': return 'DECISION_DEADLINE_EXCEEDED';
     case 'budget_exceeded': return 'DECISION_BUDGET_EXCEEDED';
@@ -77,6 +88,7 @@ function reasonToErrorCode(reason: DecisionFallbackReason): 'DECISION_DEADLINE_E
     case 'invalid_state': return 'DECISION_SCHEMA_INVALID';
     case 'invalid_response': return 'DECISION_RESPONSE_INVALID';
     case 'unsupported_primitive': return 'DECISION_PRIMITIVE_UNSUPPORTED';
+    case 'uncalibrated_provider': return 'DECISION_UNCALIBRATED';
     default: return 'DECISION_TRANSPORT_ERROR';
   }
 }
@@ -88,23 +100,33 @@ function failureReason(error: unknown): DecisionFallbackReason {
       case 'DECISION_BUDGET_EXCEEDED': return 'budget_exceeded';
       case 'DECISION_RESPONSE_INVALID': return 'invalid_response';
       case 'DECISION_DISCLOSURE_VIOLATION': return 'disclosure_violation';
-      case 'DECISION_SCHEMA_INVALID': return 'invalid_state';
+      case 'DECISION_SCHEMA_INVALID':
+      case 'DECISION_BATCH_SIZE_INVALID':
+        return 'invalid_state';
       case 'DECISION_PRIMITIVE_UNSUPPORTED': return 'unsupported_primitive';
+      case 'DECISION_UNCALIBRATED': return 'uncalibrated_provider';
       default: return 'transport_error';
     }
   }
   return 'transport_error';
 }
 
-function runFallback<T>(request: DecisionRequestBase, fallbackReason: DecisionFallbackReason, outputs: readonly DecisionQuestionOutput[], transportCalls: number): DecisionEvaluationResult<T> {
+function runFallback<T>(
+  request: DecisionRequestBase,
+  fallbackReason: DecisionFallbackReason,
+  outputs: readonly DecisionQuestionOutput[],
+  transportCalls: number,
+  calibration?: DecisionCalibrationCheckResult,
+): DecisionEvaluationResult<T> {
+  const clampLow = request.policy.provider === 'openai-compatible-fast';
   const handler = request.fallback;
   if (handler === undefined) {
     if (request.policy.onFallbackUnavailable === 'blocked') {
       throw new DecisionError(reasonToErrorCode(fallbackReason), `no deterministic fallback handler is available for ${fallbackReason}`);
     }
-    return fallbackResult<T>(fallbackReason, null, transportCalls);
+    return fallbackResult<T>(fallbackReason, null, transportCalls, clampLow, calibration);
   }
-  return fallbackResult<T>(fallbackReason, handler({ fallbackReason, outputs }) as T, transportCalls);
+  return fallbackResult<T>(fallbackReason, handler({ fallbackReason, outputs }) as T, transportCalls, clampLow, calibration);
 }
 
 function classifyOutputOutcome(question: DecisionQuestion, output: DecisionQuestionOutput, policy: DecisionPolicyConfig): DecisionQuestionOutcome {
@@ -128,14 +150,22 @@ interface Prepared {
   readonly client: DecisionClient;
   readonly stateBody: string;
   readonly transportCalls: () => number;
+  readonly calibration?: DecisionCalibrationCheckResult;
 }
 
 /**
- * Zero-call gate (AC-1.2), image-asset disclosure checks, and pre-send state sanitization (AC-1.3) shared
- * by both router entries; disclosure and structural violations route to the deterministic fallback.
+ * Zero-call gate (AC-1.2), offline ECE calibration gate for `openai-compatible-fast`, image-asset
+ * disclosure checks, and pre-send state sanitization (AC-1.3) shared by both router entries;
+ * disclosure, calibration, and structural violations route to the deterministic fallback.
  */
 function prepare(request: DecisionRequestBase): Prepared | DecisionEvaluationResult<never> {
-  if (gateApplies(request.policy)) return runFallback<never>(request, 'policy_disabled', [], 0);
+  const calibration = request.policy.provider === 'openai-compatible-fast'
+    ? evaluatePolicyCalibrationGate(request.policy)
+    : undefined;
+  if (gateApplies(request.policy)) return runFallback<never>(request, 'policy_disabled', [], 0, calibration);
+  if (calibration !== undefined && !calibration.calibrated) {
+    return runFallback<never>(request, 'uncalibrated_provider', [], 0, calibration);
+  }
   let calls = 0;
   try {
     validateDecisionImages(request.images, request.policy);
@@ -145,14 +175,20 @@ function prepare(request: DecisionRequestBase): Prepared | DecisionEvaluationRes
     const clientOptions: DecisionClientOptions = {
       policy: request.policy,
       ...(request.apiKey !== undefined ? { apiKey: request.apiKey } : {}),
+      ...(request.now !== undefined ? { now: request.now } : {}),
       ...(transport !== undefined ? { transport: { async send(req: DecisionTransportRequest) { calls += 1; return transport.send(req); } } } : {}),
       ...(adapter !== undefined ? { sdkAdapter: { async evaluate(req: DecisionSdkRequest) { calls += 1; return adapter.evaluate(req); } } } : {}),
     };
-    return { client: new DecisionClient(clientOptions), stateBody, transportCalls: () => calls };
+    return {
+      client: new DecisionClient(clientOptions),
+      stateBody,
+      transportCalls: () => calls,
+      ...(calibration !== undefined ? { calibration } : {}),
+    };
   } catch (error) {
     const reason = failureReason(error);
-    if (reason === 'disclosure_violation' || reason === 'invalid_state' || reason === 'unsupported_primitive') {
-      return runFallback<never>(request, reason, [], 0);
+    if (reason === 'disclosure_violation' || reason === 'invalid_state' || reason === 'unsupported_primitive' || reason === 'uncalibrated_provider') {
+      return runFallback<never>(request, reason, [], 0, calibration);
     }
     throw error;
   }
@@ -170,9 +206,12 @@ function isPrepared(prepared: Prepared | DecisionEvaluationResult<never>): prepa
  * throwing, unless no fallback handler exists under `onFallbackUnavailable: 'blocked'` (AC-3.1).
  */
 export async function evaluateDecision<T>(request: DecisionRequest & { fallback?: (context: DecisionFallbackContext) => T }): Promise<DecisionEvaluationResult<T>> {
+  if (request.intent !== undefined) {
+    assertDecisionAuthorityBoundary(request.intent);
+  }
   const prepared = prepare(request);
   if (!isPrepared(prepared)) return prepared as DecisionEvaluationResult<T>;
-  const { client, stateBody, transportCalls } = prepared;
+  const { client, stateBody, transportCalls, calibration } = prepared;
   try {
     const images = request.images;
     const result = await client.execute(images === undefined
@@ -183,7 +222,7 @@ export async function evaluateDecision<T>(request: DecisionRequest & { fallback?
     const worst = aggregate(outcomes);
     const usage = toUsage(result.usage);
     if (worst === null || worst.zone === 'low') {
-      const fallbackOutcome = runFallback<T>(request, 'low_confidence', result.outputs, transportCalls());
+      const fallbackOutcome = runFallback<T>(request, 'low_confidence', result.outputs, transportCalls(), calibration);
       return { ...fallbackOutcome, outcomes, aggregateZone: worst?.zone ?? 'low', aggregateAction: worst?.action ?? 'fallback', usage };
     }
     return {
@@ -196,9 +235,11 @@ export async function evaluateDecision<T>(request: DecisionRequest & { fallback?
       fallbackReason: null,
       transportCalls: transportCalls(),
       usage,
+      ...(calibration !== undefined ? { calibration } : {}),
     };
   } catch (error) {
-    return runFallback<T>(request, failureReason(error), [], transportCalls());
+    if (error instanceof DecisionError && error.authorityViolation) throw error;
+    return runFallback<T>(request, failureReason(error), [], transportCalls(), calibration);
   }
 }
 
@@ -215,6 +256,9 @@ function branchAnswerValue(output: DecisionQuestionOutput): string {
  * are ignored without extra network calls and reported in `ignoredBranchIds`.
  */
 export async function evaluateSpeculativeFanOut<T>(request: DecisionFanOutRequest & { fallback?: (context: DecisionFallbackContext) => T }): Promise<DecisionFanOutResult<T>> {
+  if (request.intent !== undefined) {
+    assertDecisionAuthorityBoundary(request.intent);
+  }
   if (request.branches.length < 1 || request.branches.length > 100) {
     throw new DecisionError('DECISION_BATCH_SIZE_INVALID', 'fan-out branches must number between 1 and 100');
   }
@@ -223,7 +267,7 @@ export async function evaluateSpeculativeFanOut<T>(request: DecisionFanOutReques
   if (!isPrepared(prepared)) {
     return { ...prepared, totalQuestions: request.branches.length, evaluatedBranchIds: [], ignoredBranchIds: [], outcomes: [] };
   }
-  const { client, stateBody, transportCalls } = prepared;
+  const { client, stateBody, transportCalls, calibration } = prepared;
   try {
     const images = request.images;
     const result = await client.execute(images === undefined
@@ -265,7 +309,7 @@ export async function evaluateSpeculativeFanOut<T>(request: DecisionFanOutReques
     const worst = aggregate(outcomes);
     const usage = toUsage(result.usage);
     if (worst === null || worst.zone === 'low') {
-      const fallbackOutcome = runFallback<T>(request, 'low_confidence', result.outputs, transportCalls());
+      const fallbackOutcome = runFallback<T>(request, 'low_confidence', result.outputs, transportCalls(), calibration);
       return {
         ...fallbackOutcome,
         totalQuestions: request.branches.length,
@@ -287,12 +331,14 @@ export async function evaluateSpeculativeFanOut<T>(request: DecisionFanOutReques
       fallbackReason: null,
       transportCalls: transportCalls(),
       usage,
+      ...(calibration !== undefined ? { calibration } : {}),
       totalQuestions: request.branches.length,
       evaluatedBranchIds,
       ignoredBranchIds,
     };
   } catch (error) {
-    const fallbackOutcome = runFallback<T>(request, failureReason(error), [], transportCalls());
+    if (error instanceof DecisionError && error.authorityViolation) throw error;
+    const fallbackOutcome = runFallback<T>(request, failureReason(error), [], transportCalls(), calibration);
     return {
       ...fallbackOutcome,
       totalQuestions: request.branches.length,
