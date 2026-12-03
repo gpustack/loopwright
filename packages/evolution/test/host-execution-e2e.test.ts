@@ -1064,6 +1064,7 @@ test('Integrated E2E: real command.v1 direct bucket checks -> HostExecutionEvalu
     assert.equal(evictedRes.evictedRecordedTuplesCount, 2);
     weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c1', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c1')], allowDuplicateTuple: true });
     weightedEval.clearRecordedTuples();
+    assert.equal(weightedEval.evictedRecordedTuplesCount, 0);
     weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c1', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c1')] });
     assert.throws(
       () => weightedEval.aggregate({

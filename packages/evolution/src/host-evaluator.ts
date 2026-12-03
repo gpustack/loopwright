@@ -404,9 +404,10 @@ export class HostExecutionEvaluator {
     return this.#evictedRecordedTuplesCount;
   }
 
-  /** Clear cross-call duplicate tuple memory (e.g. after recovering from a transient host error). */
+  /** Clear cross-call duplicate tuple memory and reset the eviction counter (e.g. after recovering from a transient host error). */
   clearRecordedTuples(): void {
     this.#recordedTuples.clear();
+    this.#evictedRecordedTuplesCount = 0;
   }
 
   /**
