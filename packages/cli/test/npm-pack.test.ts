@@ -33,6 +33,34 @@ interface PackNpmResult {
   readonly sha256: string;
 }
 
+function runOfflineFirstNpmInstall(args: readonly string[], cwd?: string): void {
+  const baseArgs = [...args, '--ignore-scripts', '--no-audit', '--no-fund'];
+  const execOpts = {
+    ...(cwd !== undefined ? { cwd } : {}),
+    stdio: 'pipe' as const,
+    timeout: 120_000,
+  };
+  try {
+    execFileSync('npm', [...baseArgs, '--offline'], execOpts);
+  } catch (error) {
+    const stderr = error !== null && typeof error === 'object' && 'stderr' in error && Buffer.isBuffer(error.stderr)
+      ? error.stderr.toString('utf8')
+      : String(error);
+    if (!stderr.includes('ENOTCACHED')) throw error;
+    execFileSync(
+      'npm',
+      [
+        ...baseArgs,
+        '--prefer-offline',
+        '--fetch-retries=2',
+        '--fetch-retry-mintimeout=1000',
+        '--fetch-retry-maxtimeout=5000',
+      ],
+      execOpts,
+    );
+  }
+}
+
 test('pack-npm: builds single @gpustack/loopwright tarball, keeps workspace packages private, and installs functional global CLI', async () => {
   const packMod = (await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'pack-npm.mjs')).href)) as {
     packNpmPackage: (options: { repoRoot: string; version: string; outDir: string }) => PackNpmResult;
@@ -52,29 +80,7 @@ test('pack-npm: builds single @gpustack/loopwright tarball, keeps workspace pack
     );
 
     const prefixDir = join(sandbox, 'global-prefix');
-    const useOfflineFirst = Boolean(process.env['SELF_UPGRADE_STAGE_DIR']) || process.env['npm_config_offline'] === 'true';
-    if (useOfflineFirst) {
-      try {
-        execFileSync('npm', ['install', '-g', '--prefix', prefixDir, packed.tarballPath, '--offline', '--ignore-scripts', '--no-audit', '--no-fund'], {
-          stdio: 'pipe',
-          timeout: 60000
-        });
-      } catch (error) {
-        const stderr = error !== null && typeof error === 'object' && 'stderr' in error && Buffer.isBuffer(error.stderr)
-          ? error.stderr.toString('utf8')
-          : String(error);
-        if (!stderr.includes('ENOTCACHED')) throw error;
-        execFileSync('npm', ['install', '-g', '--prefix', prefixDir, packed.tarballPath, '--prefer-offline', '--ignore-scripts', '--no-audit', '--no-fund'], {
-          stdio: 'pipe',
-          timeout: 60000
-        });
-      }
-    } else {
-      execFileSync('npm', ['install', '-g', '--prefix', prefixDir, packed.tarballPath, '--prefer-offline', '--ignore-scripts', '--no-audit', '--no-fund'], {
-        stdio: 'pipe',
-        timeout: 60000
-      });
-    }
+    runOfflineFirstNpmInstall(['install', '-g', '--prefix', prefixDir, packed.tarballPath]);
 
     const installedPkgRoot = join(prefixDir, 'lib', 'node_modules', '@gpustack', 'loopwright');
     const installedManifest = JSON.parse(readFileSync(join(installedPkgRoot, 'package.json'), 'utf8')) as {
@@ -201,21 +207,7 @@ test('pack-npm: isolated consumer npm install resolves all 6 ./sdk/* ESM subpath
       'utf8',
     );
 
-    const installArgs = ['install', packed.tarballPath, '--ignore-scripts', '--no-audit', '--no-fund'];
-    const useOfflineFirst = Boolean(process.env['SELF_UPGRADE_STAGE_DIR']) || process.env['npm_config_offline'] === 'true';
-    if (useOfflineFirst) {
-      try {
-        execFileSync('npm', [...installArgs, '--offline'], { cwd: consumerDir, stdio: 'pipe', timeout: 60000 });
-      } catch (error) {
-        const stderr = error !== null && typeof error === 'object' && 'stderr' in error && Buffer.isBuffer(error.stderr)
-          ? error.stderr.toString('utf8')
-          : String(error);
-        if (!stderr.includes('ENOTCACHED')) throw error;
-        execFileSync('npm', [...installArgs, '--prefer-offline'], { cwd: consumerDir, stdio: 'pipe', timeout: 60000 });
-      }
-    } else {
-      execFileSync('npm', [...installArgs, '--prefer-offline'], { cwd: consumerDir, stdio: 'pipe', timeout: 60000 });
-    }
+    runOfflineFirstNpmInstall(['install', packed.tarballPath], consumerDir);
 
     // 1. Live Node 26.x dynamic ESM import of all 6 entrypoints with zero monorepo hoisting
     const consumerScript = [
