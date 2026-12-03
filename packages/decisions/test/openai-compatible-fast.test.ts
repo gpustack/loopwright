@@ -907,6 +907,17 @@ describe('openai-compatible-fast decision node and benchmark integration', () =>
       }),
       (error: unknown) => error instanceof DecisionError && error.code === 'DECISION_POLICY_INVALID',
     );
+    assert.throws(
+      () => validateDecisionPolicy({
+        provider: 'openai-compatible-fast',
+        endpoint: 'https://gateway.example.com/v1/chat/completions#frag',
+      }),
+      (error: unknown) => error instanceof DecisionError && error.code === 'DECISION_POLICY_INVALID',
+    );
+    assert.throws(
+      () => resolveOpenAiChatCompletionsEndpoint('https://gateway.example.com/v1#frag'),
+      (error: unknown) => error instanceof DecisionError && error.code === 'DECISION_POLICY_INVALID',
+    );
 
     // S9: parseOpenAiCompatibleFastResponse guards 1-criterion score questions against divide-by-zero
     const validPolicy = validateDecisionPolicy({

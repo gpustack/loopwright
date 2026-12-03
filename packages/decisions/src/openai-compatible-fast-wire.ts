@@ -101,7 +101,9 @@ export function validateOpenAiFastDirectEndpoint(endpoint: string): string {
   if (parsed.search.length > 0) {
     throw new DecisionError('DECISION_POLICY_INVALID', 'endpoint must not carry query parameters; pass credentials via apiKey or apiKeyEnv');
   }
-  parsed.hash = '';
+  if (parsed.hash.length > 0) {
+    throw new DecisionError('DECISION_POLICY_INVALID', 'endpoint must not carry a URL fragment');
+  }
   return parsed.toString();
 }
 
@@ -128,6 +130,9 @@ export function resolveOpenAiChatCompletionsEndpoint(baseUrl: string): string {
   if (parsed.search.length > 0) {
     throw new DecisionError('DECISION_POLICY_INVALID', 'baseUrl must not carry query parameters; pass credentials via apiKey or apiKeyEnv');
   }
+  if (parsed.hash.length > 0) {
+    throw new DecisionError('DECISION_POLICY_INVALID', 'baseUrl must not carry a URL fragment');
+  }
   const trimmedPath = parsed.pathname.replace(/\/+$/, '');
   if (trimmedPath.length === 0) {
     parsed.pathname = '/v1/chat/completions';
@@ -136,7 +141,6 @@ export function resolveOpenAiChatCompletionsEndpoint(baseUrl: string): string {
   } else {
     parsed.pathname = `${trimmedPath}/chat/completions`;
   }
-  parsed.hash = '';
   return parsed.toString();
 }
 
