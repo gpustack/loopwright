@@ -2557,6 +2557,13 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
           skippedWarmStartSeedIds.push(...stageSkippedSeedIds);
         }
         if (remainingForSeeds <= 0) {
+          await store.updateCampaignProgress(lease, {
+            campaignId,
+            status: 'active',
+            stagePhase: params.stagePhase,
+            activeBucketId: params.bucketId,
+            currentGeneration: 0,
+          });
           await emitGenerationCommitted({
             generation: 0,
             stagePhase: params.stagePhase,

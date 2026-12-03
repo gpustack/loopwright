@@ -84,6 +84,7 @@ export interface HostExecutionEvaluationResult extends CandidateEvaluationResult
   readonly parityPassed: boolean;
   readonly parityPassedByBucket: Readonly<Record<string, boolean>>;
   readonly completeWireRows: boolean;
+  readonly evictedRecordedTuplesCount: number;
   readonly subjectDigest: Digest;
   readonly storeId: string;
   readonly runId: string;
@@ -98,7 +99,6 @@ export interface HostExecutionDispatchOutcome {
   readonly checks: readonly HostExecutionBucketCheckInput[];
   readonly outputArtifacts?: readonly ArtifactRef[] | undefined;
   readonly completeWireRows?: boolean | undefined;
-  readonly allowDuplicateTuple?: boolean | undefined;
 }
 
 export interface HostExecutionEvaluatorOptions {
@@ -340,7 +340,6 @@ function validateBucketWeightsMap(
   const out = Object.create(null) as Record<string, number>;
   let positiveCount = 0;
   for (const key of Object.keys(weights)) {
-    if (!Object.hasOwn(weights, key)) continue;
     assertBucketId(key, `/bucketWeights/${key}`);
     const w = weights[key];
     if (typeof w !== 'number' || !Number.isFinite(w) || Object.is(w, -0) || w < 0) {
@@ -377,6 +376,7 @@ export class HostExecutionEvaluator {
   readonly #scrubber: SecretScrubber;
   readonly #dispatchBucketChecks: ((proposal: CandidateEvaluationProposal) => Promise<HostExecutionDispatchOutcome>) | undefined;
   readonly #recordedTuples = new Set<string>();
+  #evictedRecordedTuplesCount = 0;
 
   constructor(options: HostExecutionEvaluatorOptions = {}) {
     this.#metricBounds = validateMetricBoundsMap(options.metricBounds);
@@ -399,6 +399,11 @@ export class HostExecutionEvaluator {
     this.#dispatchBucketChecks = options.dispatchBucketChecks;
   }
 
+  /** Total count of recorded tuple keys evicted due to `maxRecordedTuples` FIFO bounding. */
+  get evictedRecordedTuplesCount(): number {
+    return this.#evictedRecordedTuplesCount;
+  }
+
   /** Clear cross-call duplicate tuple memory (e.g. after recovering from a transient host error). */
   clearRecordedTuples(): void {
     this.#recordedTuples.clear();
@@ -416,6 +421,12 @@ export class HostExecutionEvaluator {
 
     if (typeof input.codeSlice !== 'string') {
       throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'codeSlice must be a string', '/codeSlice');
+    }
+    if (input.completeWireRows !== undefined && typeof input.completeWireRows !== 'boolean') {
+      throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'completeWireRows must be a boolean when provided', '/completeWireRows');
+    }
+    if (input.allowDuplicateTuple !== undefined && typeof input.allowDuplicateTuple !== 'boolean') {
+      throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'allowDuplicateTuple must be a boolean when provided', '/allowDuplicateTuple');
     }
     assertNoSecrets(input.codeSlice, this.#scrubber, '/codeSlice');
 
@@ -561,6 +572,14 @@ export class HostExecutionEvaluator {
         continue;
       }
 
+      if (this.#summaryAggregation === 'weighted' && this.#bucketWeights !== undefined && !Object.hasOwn(this.#bucketWeights, bucketId)) {
+        throw new EvolutionError(
+          'EVOLUTION_SCHEMA_INVALID',
+          `weighted summary aggregation missing bucketWeights entry for bucket "${bucketId}"`,
+          `/bucketWeights/${bucketId}`,
+        );
+      }
+
       // Passed bucket check: validate scalar numeric metrics strictly (<= 16 entries, finite, non-`-0`, in bounds).
       if (check.metrics === undefined || check.metrics === null || typeof check.metrics !== 'object' || Array.isArray(check.metrics)) {
         throw new EvolutionError(
@@ -667,6 +686,7 @@ export class HostExecutionEvaluator {
         const oldest = this.#recordedTuples.values().next().value;
         if (oldest !== undefined) {
           this.#recordedTuples.delete(oldest);
+          this.#evictedRecordedTuplesCount += 1;
         }
       }
       this.#recordedTuples.add(tupleKey);
@@ -700,6 +720,7 @@ export class HostExecutionEvaluator {
       parityPassed: allParityPassed,
       parityPassedByBucket: Object.freeze(parityByBucket),
       completeWireRows,
+      evictedRecordedTuplesCount: this.#evictedRecordedTuplesCount,
       subjectDigest: expectedSubjectDigest,
       storeId,
       runId,
@@ -730,7 +751,6 @@ export class HostExecutionEvaluator {
         checks: dispatched.checks,
         ...(dispatched.outputArtifacts !== undefined ? { outputArtifacts: dispatched.outputArtifacts } : {}),
         ...(dispatched.completeWireRows !== undefined ? { completeWireRows: dispatched.completeWireRows } : {}),
-        ...(dispatched.allowDuplicateTuple !== undefined ? { allowDuplicateTuple: dispatched.allowDuplicateTuple } : {}),
       });
     };
   }

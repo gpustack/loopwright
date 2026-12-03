@@ -1058,11 +1058,25 @@ test('Integrated E2E: real command.v1 direct bucket checks -> HostExecutionEvalu
     weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c1', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c1')] });
     weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c2', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c2')] });
     weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c3', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c3')] });
-    // FIFO eviction evicted c1 when cap=2, while allowDuplicateTuple / clearRecordedTuples allow explicit retry
-    weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c1', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c1')] });
+    // FIFO eviction evicted c1 when cap=2 and increments evictedRecordedTuplesCount, while allowDuplicateTuple / clearRecordedTuples allow explicit retry
+    assert.equal(weightedEval.evictedRecordedTuplesCount, 1);
+    const evictedRes = weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c1', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c1')] });
+    assert.equal(evictedRes.evictedRecordedTuplesCount, 2);
     weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c1', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c1')], allowDuplicateTuple: true });
     weightedEval.clearRecordedTuples();
     weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c1', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c1')] });
+    assert.throws(
+      () => weightedEval.aggregate({
+        storeId: 's1',
+        runId: 'r1',
+        candidateId: 'c9',
+        expectedSubjectDigest: digestA,
+        codeSlice: 'def k(): return 1\n',
+        checks: [mkValidCheck('c9')],
+        completeWireRows: 'false' as unknown as boolean,
+      }),
+      (err: unknown) => err instanceof EvolutionError && err.code === 'EVOLUTION_SCHEMA_INVALID',
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
