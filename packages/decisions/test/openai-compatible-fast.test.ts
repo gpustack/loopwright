@@ -9,6 +9,7 @@ import {
   DecisionClient,
   DecisionError,
   HttpDecisionTransport,
+  assertDecisionAuthorityBoundary,
   buildOpenAiCompatibleFastResponseSchema,
   createOpenAiCompatibleFastAdapter,
   evaluateCalibrationEvidence,
@@ -16,6 +17,7 @@ import {
   evaluateSpeculativeFanOut,
   getProviderDialect,
   parseDecisionPolicyDocument,
+  parseOpenAiCompatibleFastResponse,
   resolveOpenAiChatCompletionsEndpoint,
   routeEvolutionStrategy,
   routeTaskCapability,
@@ -835,5 +837,90 @@ describe('openai-compatible-fast decision node and benchmark integration', () =>
     }
     const jevOn = report.arms.find(arm => arm.arm === 'jev_on');
     assert.ok(jevOn !== undefined && jevOn.passedCases === jevOn.totalCases);
+  });
+
+  it('enforces endpoint/baseUrl conflict, query-param rejection, provider-scoped options, stale calibration, and strict guards', async () => {
+    // S12: reject query parameters in baseUrl
+    assert.throws(
+      () => resolveOpenAiChatCompletionsEndpoint('https://gateway.example.com/v1?api_key=sk-leak'),
+      (error: unknown) => error instanceof DecisionError && error.code === 'DECISION_POLICY_INVALID',
+    );
+
+    // T3: reject conflicting endpoint and baseUrl
+    assert.throws(
+      () => createOpenAiCompatibleFastAdapter({
+        baseUrl: 'https://a.example.com/v1',
+        endpoint: 'https://b.example.com/v1/chat/completions',
+      }),
+      (error: unknown) => error instanceof DecisionError && error.code === 'DECISION_POLICY_INVALID',
+    );
+
+    // S11: reject fast-provider-only calibration fields on non-fast providers
+    assert.throws(
+      () => validateDecisionPolicy({
+        provider: 'typesafe-jev',
+        maxEce: 0.05,
+      }),
+      (error: unknown) => error instanceof DecisionError && error.code === 'DECISION_POLICY_INVALID',
+    );
+
+    // T4 / S8: malformed calibrationEvidence never leaves an untyped sentinel on policy.calibrationEvidence
+    const malformedPolicy = validateDecisionPolicy({
+      enabled: true,
+      provider: 'openai-compatible-fast',
+      disclosurePolicy: 'repo-approved-redacted-evidence',
+      calibrationEvidence: 'not-an-object' as unknown as DecisionCalibrationEvidence,
+    });
+    assert.equal(malformedPolicy.calibrationEvidence, null);
+    assert.equal(typeof malformedPolicy.calibrationEvidenceMalformedReason, 'string');
+
+    // S1: optional maxCalibrationAgeMs enforces stale_evidence fail-closed
+    const staleAdapter = createOpenAiCompatibleFastAdapter({
+      baseUrl: 'http://127.0.0.1:8080/v1',
+      model: 'fast-advisory-model',
+      apiKey: 'secret-token',
+      calibrationEvidence: VALID_CALIBRATION,
+      maxCalibrationAgeMs: 60_000,
+      now: () => Date.parse(VALID_CALIBRATION.evaluatedAt) + 120_000,
+    });
+    assert.equal(staleAdapter.calibration.calibrated, false);
+    assert.equal(staleAdapter.calibration.status, 'stale_evidence');
+
+    // S9: parseOpenAiCompatibleFastResponse guards 1-criterion score questions against divide-by-zero
+    const validPolicy = validateDecisionPolicy({
+      enabled: true,
+      provider: 'openai-compatible-fast',
+      disclosurePolicy: 'repo-approved-redacted-evidence',
+      model: 'fast-advisory-model',
+      calibrationEvidence: VALID_CALIBRATION,
+    });
+    assert.throws(
+      () => parseOpenAiCompatibleFastResponse(
+        [{ type: 'score', id: 's1', prompt: 'Score?', criteria: ['only-one'] }],
+        makeChatCompletionResponse({ s1: { score: 0, confidence: 0.9, probabilities: [1] } }),
+        validPolicy,
+      ),
+      (error: unknown) => error instanceof DecisionError && error.code === 'DECISION_RESPONSE_INVALID',
+    );
+
+    // T2: DecisionClient.execute classifies malformed stateBody as DECISION_SCHEMA_INVALID when using sdkAdapter
+    const client = new DecisionClient({
+      policy: validPolicy,
+      sdkAdapter: { evaluate: async () => ({}) },
+    });
+    await assert.rejects(
+      () => client.execute({
+        stateBody: '{not-valid-json',
+        questions: [{ type: 'noul', id: 'q1', prompt: 'Ok?' }],
+        budget: new DecisionBudgetTracker(),
+      }),
+      (error: unknown) => error instanceof DecisionError && error.code === 'DECISION_SCHEMA_INVALID',
+    );
+
+    // S7: assertDecisionAuthorityBoundary accepts unknown runtime values safely
+    assert.throws(
+      () => assertDecisionAuthorityBoundary(42),
+      (error: unknown) => error instanceof DecisionError && error.code === 'DECISION_AUTHORITY_VIOLATION',
+    );
   });
 });

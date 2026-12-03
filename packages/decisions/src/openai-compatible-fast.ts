@@ -14,6 +14,8 @@ import {
   assertDecisionAuthorityBoundary,
   DECISION_DEFAULT_MAX_ECE,
   DECISION_PROVIDER_DEFAULTS,
+  DEFAULT_DECISION_POLICY,
+  DecisionError,
 } from './types.js';
 import type {
   DecisionCalibrationCheckResult,
@@ -52,6 +54,7 @@ export interface OpenAiCompatibleFastConfig {
   readonly enabled?: boolean;
   readonly maxEce?: number;
   readonly minSampleCount?: number;
+  readonly maxCalibrationAgeMs?: number;
   readonly calibrationEvidence?: DecisionCalibrationEvidence | null;
   readonly fetch?: DecisionFetch;
   readonly transport?: DecisionTransport;
@@ -119,30 +122,39 @@ export class OpenAiCompatibleFastDecisionAdapter {
       ...(config.baseUrl !== undefined ? { baseUrl: config.baseUrl } : {}),
       ...(config.apiKeyEnv !== undefined ? { apiKeyEnv: config.apiKeyEnv } : {}),
       ...(config.minSampleCount !== undefined ? { minSampleCount: config.minSampleCount } : {}),
+      ...(config.maxCalibrationAgeMs !== undefined ? { maxCalibrationAgeMs: config.maxCalibrationAgeMs } : {}),
       ...(Object.prototype.hasOwnProperty.call(config, 'calibrationEvidence')
         ? { calibrationEvidence: config.calibrationEvidence ?? null }
         : {}),
     };
-    const resolvedEndpoint = config.endpoint !== undefined
-      ? config.endpoint
-      : config.baseUrl !== undefined
-        ? resolveOpenAiChatCompletionsEndpoint(config.baseUrl)
-        : defaults.endpoint;
+    let explicitEndpoint: string | undefined;
+    if (config.endpoint !== undefined && config.baseUrl !== undefined) {
+      const normalizedFromBase = resolveOpenAiChatCompletionsEndpoint(config.baseUrl);
+      if (config.endpoint.trim() !== normalizedFromBase) {
+        throw new DecisionError(
+          'DECISION_POLICY_INVALID',
+          'conflicting endpoint and baseUrl provided; specify only one or ensure endpoint matches the resolved baseUrl',
+        );
+      }
+      explicitEndpoint = config.endpoint.trim();
+    } else if (config.endpoint !== undefined) {
+      explicitEndpoint = config.endpoint;
+    }
     this.#policy = validateDecisionPolicy({
       enabled: config.enabled ?? true,
       provider: 'openai-compatible-fast',
       disclosurePolicy: config.disclosurePolicy ?? 'repo-approved-redacted-evidence',
-      endpoint: resolvedEndpoint,
+      ...(explicitEndpoint !== undefined ? { endpoint: explicitEndpoint } : {}),
       model: config.model ?? defaults.model,
-      hardDeadlineMs: config.timeoutMs ?? 5000,
-      maxAttempts: config.maxAttempts ?? 1,
-      minConfidence: config.minConfidence ?? 0.8,
-      confirmThreshold: config.confirmThreshold ?? 0.6,
+      hardDeadlineMs: config.timeoutMs ?? DEFAULT_DECISION_POLICY.hardDeadlineMs,
+      maxAttempts: config.maxAttempts ?? DEFAULT_DECISION_POLICY.maxAttempts,
+      minConfidence: config.minConfidence ?? DEFAULT_DECISION_POLICY.minConfidence,
+      confirmThreshold: config.confirmThreshold ?? DEFAULT_DECISION_POLICY.confirmThreshold,
       fallbackRole: 'deterministic',
       onFallbackUnavailable: 'deterministic_default',
       openAiCompatibleFastOptions: fastOptions,
     });
-    this.#calibration = evaluatePolicyCalibrationGate(this.#policy);
+    this.#calibration = evaluatePolicyCalibrationGate(this.#policy, config.now);
     this.#transport = config.transport ?? new HttpDecisionTransport(
       config.fetch !== undefined ? { fetch: config.fetch } : {},
     );

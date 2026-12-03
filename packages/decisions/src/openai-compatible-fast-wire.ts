@@ -94,6 +94,9 @@ export function resolveOpenAiChatCompletionsEndpoint(baseUrl: string): string {
   if (parsed.username.length > 0 || parsed.password.length > 0) {
     throw new DecisionError('DECISION_POLICY_INVALID', 'baseUrl must not embed credentials');
   }
+  if (parsed.search.length > 0) {
+    throw new DecisionError('DECISION_POLICY_INVALID', 'baseUrl must not carry query parameters; pass credentials via apiKey or apiKeyEnv');
+  }
   const trimmedPath = parsed.pathname.replace(/\/+$/, '');
   if (trimmedPath.length === 0) {
     parsed.pathname = '/v1/chat/completions';
@@ -110,6 +113,8 @@ export interface EvaluateCalibrationEvidenceOptions {
   readonly maxEce?: number;
   readonly minSampleCount?: number;
   readonly expectedModel?: string;
+  readonly maxCalibrationAgeMs?: number;
+  readonly now?: () => number;
 }
 
 /**
@@ -145,6 +150,22 @@ export function evaluateCalibrationEvidence(
       maxEce,
       sampleCount: null,
     });
+  }
+  if (options.maxCalibrationAgeMs !== undefined) {
+    if (
+      typeof options.maxCalibrationAgeMs !== 'number'
+      || !Number.isSafeInteger(options.maxCalibrationAgeMs)
+      || options.maxCalibrationAgeMs < 1
+    ) {
+      return Object.freeze({
+        calibrated: false,
+        status: 'malformed_evidence',
+        reason: 'maxCalibrationAgeMs must be a positive integer',
+        ece: null,
+        maxEce,
+        sampleCount: null,
+      });
+    }
   }
   if (evidence === undefined || evidence === null) {
     return Object.freeze({
@@ -205,6 +226,20 @@ export function evaluateCalibrationEvidence(
       sampleCount,
     });
   }
+  const evaluatedAtMs = Date.parse(evaluatedAt);
+  if (options.maxCalibrationAgeMs !== undefined) {
+    const nowMs = (options.now ?? Date.now)();
+    if (!Number.isFinite(nowMs) || nowMs - evaluatedAtMs > options.maxCalibrationAgeMs) {
+      return Object.freeze({
+        calibrated: false,
+        status: 'stale_evidence',
+        reason: `calibrationEvidence.evaluatedAt (${evaluatedAt}) exceeds maxCalibrationAgeMs (${options.maxCalibrationAgeMs})`,
+        ece,
+        maxEce,
+        sampleCount,
+      });
+    }
+  }
   for (const optionalKey of ['corpusId', 'reportDigest', 'model'] as const) {
     const val = evidence[optionalKey];
     if (val !== undefined && (typeof val !== 'string' || val.trim().length === 0 || val.length > MAX_CALIBRATION_METADATA_CHARS)) {
@@ -260,17 +295,43 @@ export function evaluateCalibrationEvidence(
 }
 
 /** Evaluate offline ECE calibration gating for a normalized `DecisionPolicyConfig`. */
-export function evaluatePolicyCalibrationGate(policy: DecisionPolicyConfig): DecisionCalibrationCheckResult {
+export function evaluatePolicyCalibrationGate(
+  policy: DecisionPolicyConfig,
+  now?: () => number,
+): DecisionCalibrationCheckResult {
   const opts = policy.openAiCompatibleFastOptions ?? null;
-  const evidence = opts !== null && Object.prototype.hasOwnProperty.call(opts, 'calibrationEvidence')
-    ? opts.calibrationEvidence
-    : policy.calibrationEvidence;
+  const hasOptsCalibration = opts !== null && (
+    Object.prototype.hasOwnProperty.call(opts, 'calibrationEvidence')
+    || Object.prototype.hasOwnProperty.call(opts, 'calibrationEvidenceMalformedReason')
+  );
+  const malformedReason = hasOptsCalibration
+    ? opts.calibrationEvidenceMalformedReason ?? null
+    : policy.calibrationEvidenceMalformedReason ?? null;
   const maxEce = opts?.maxEce ?? policy.maxEce ?? DECISION_DEFAULT_MAX_ECE;
   const minSampleCount = opts?.minSampleCount ?? 1;
+  const maxCalibrationAgeMs = opts?.maxCalibrationAgeMs ?? policy.maxCalibrationAgeMs;
+  if (malformedReason !== null) {
+    const normalizedMaxEce = typeof maxEce === 'number' && Number.isFinite(maxEce) && maxEce >= 0 && maxEce <= 1
+      ? maxEce
+      : DECISION_DEFAULT_MAX_ECE;
+    return Object.freeze({
+      calibrated: false,
+      status: 'malformed_evidence',
+      reason: malformedReason,
+      ece: null,
+      maxEce: normalizedMaxEce,
+      sampleCount: null,
+    });
+  }
+  const evidence = hasOptsCalibration
+    ? opts.calibrationEvidence
+    : policy.calibrationEvidence;
   return evaluateCalibrationEvidence(evidence, {
     maxEce,
     minSampleCount,
     expectedModel: policy.model,
+    ...(maxCalibrationAgeMs !== undefined ? { maxCalibrationAgeMs } : {}),
+    ...(now !== undefined ? { now } : {}),
   });
 }
 
@@ -476,6 +537,9 @@ function parseStrictScore(question: DecisionScoreQuestion, raw: Record<string, u
     failResponse(`score answer ${question.id} score ${rawScore} is outside the declared [0, ${criteriaCount - 1}] scale`);
   }
   const confidence = assertFiniteUnit(raw['confidence'], `score answer ${question.id} confidence`);
+  if (criteriaCount < 2) {
+    failResponse(`score answer ${question.id} requires at least two criteria levels`);
+  }
   const normalizedScore = rawScore / (criteriaCount - 1);
   return { type: 'score', id: question.id, score: rawScore, normalizedScore, confidence, probabilities };
 }

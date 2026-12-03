@@ -254,7 +254,7 @@ export class DecisionClient {
 
   async execute(input: DecisionExecuteInput): Promise<DecisionClientResult> {
     if (this.#policy.provider === 'openai-compatible-fast') {
-      const calibration = evaluatePolicyCalibrationGate(this.#policy);
+      const calibration = evaluatePolicyCalibrationGate(this.#policy, this.#now);
       if (!calibration.calibrated) {
         throw new DecisionError('DECISION_UNCALIBRATED', calibration.reason ?? 'openai-compatible-fast requires valid offline ECE calibration evidence');
       }
@@ -276,9 +276,20 @@ export class DecisionClient {
     let state: Record<string, unknown> = {};
     if (adapter !== undefined) {
       wirePayload = JSON.parse(body) as Record<string, unknown>;
-      state = this.#policy.provider === 'openai-compatible-fast'
-        ? (JSON.parse(input.stateBody) as Record<string, unknown>)
-        : ((wirePayload['state'] ?? wirePayload['input'] ?? {}) as Record<string, unknown>);
+      if (this.#policy.provider === 'openai-compatible-fast') {
+        try {
+          const parsedState: unknown = JSON.parse(input.stateBody);
+          if (typeof parsedState !== 'object' || parsedState === null || Array.isArray(parsedState)) {
+            throw new DecisionError('DECISION_SCHEMA_INVALID', 'sanitized state body must decode to a JSON object');
+          }
+          state = parsedState as Record<string, unknown>;
+        } catch (error) {
+          if (error instanceof DecisionError) throw error;
+          throw new DecisionError('DECISION_SCHEMA_INVALID', 'sanitized state body is not valid JSON');
+        }
+      } else {
+        state = (wirePayload['state'] ?? wirePayload['input'] ?? {}) as Record<string, unknown>;
+      }
     }
     const performSend = async (signal: AbortSignal): Promise<unknown> => {
       if (adapter !== undefined) {

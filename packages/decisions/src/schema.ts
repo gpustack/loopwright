@@ -5,7 +5,7 @@ import { CST, isAlias, isMap, isScalar, isSeq, Lexer, parseDocument } from 'yaml
 import { DecisionError, DECISION_MAX_CRITERIA, DECISION_MAX_OPTIONS, DECISION_MAX_QUESTIONS, DECISION_MIN_CRITERIA,
   DECISION_POLICY_DOCUMENT_API_VERSION, DECISION_POLICY_MAX_BYTES,
   DECISION_PROVIDER_DEFAULTS, DEFAULT_DECISION_POLICY } from './types.js';
-import { resolveOpenAiChatCompletionsEndpoint } from './openai-compatible-fast-wire.js';
+import { evaluateCalibrationEvidence, resolveOpenAiChatCompletionsEndpoint } from './openai-compatible-fast-wire.js';
 import type {
   DecisionCalibrationEvidence, DecisionChoiceQuestion, DecisionDisclosurePolicy, DecisionFallbackUnavailableAction,
   DecisionNoulQuestion, DecisionOpenAiCompatibleFastOptions, DecisionPolicyConfig, DecisionProviderKind,
@@ -36,24 +36,44 @@ const PROVIDER_KINDS: readonly DecisionProviderKind[] = [
 ];
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-function sanitizeCalibrationEvidenceField(raw: unknown): DecisionCalibrationEvidence | null {
-  if (raw === undefined || raw === null) return null;
-  if (!isPlainObject(raw)) {
-    return Object.freeze({ __malformed: true }) as unknown as DecisionCalibrationEvidence;
+interface SanitizedCalibrationEvidenceField {
+  readonly evidence: DecisionCalibrationEvidence | null;
+  readonly malformedReason: string | null;
+}
+
+function sanitizeCalibrationEvidenceField(raw: unknown): SanitizedCalibrationEvidenceField {
+  if (raw === undefined || raw === null) {
+    return { evidence: null, malformedReason: null };
   }
-  const copy: Record<string, unknown> = {};
+  if (!isPlainObject(raw)) {
+    return { evidence: null, malformedReason: 'calibrationEvidence must be a plain object without forbidden prototype keys' };
+  }
   for (const key of Object.keys(raw)) {
     if (FORBIDDEN_KEYS.has(key)) {
-      return Object.freeze({ __malformed: true }) as unknown as DecisionCalibrationEvidence;
+      return { evidence: null, malformedReason: 'calibrationEvidence must be a plain object without forbidden prototype keys' };
     }
-    copy[key] = raw[key];
   }
-  return Object.freeze(copy) as unknown as DecisionCalibrationEvidence;
+  const structuralCheck = evaluateCalibrationEvidence(raw, { maxEce: 1, minSampleCount: 1 });
+  if (structuralCheck.status === 'malformed_evidence' || structuralCheck.status === 'missing_evidence') {
+    return {
+      evidence: null,
+      malformedReason: structuralCheck.reason ?? 'calibrationEvidence is malformed',
+    };
+  }
+  const normalized: DecisionCalibrationEvidence = Object.freeze({
+    ece: raw['ece'] as number,
+    sampleCount: raw['sampleCount'] as number,
+    evaluatedAt: raw['evaluatedAt'] as string,
+    ...(raw['corpusId'] !== undefined ? { corpusId: raw['corpusId'] as string } : {}),
+    ...(raw['reportDigest'] !== undefined ? { reportDigest: raw['reportDigest'] as string } : {}),
+    ...(raw['model'] !== undefined ? { model: raw['model'] as string } : {}),
+  });
+  return { evidence: normalized, malformedReason: null };
 }
 
 function validateOpenAiCompatibleFastOptions(raw: unknown): DecisionOpenAiCompatibleFastOptions {
   if (!isPlainObject(raw)) failInvalid('openAiCompatibleFastOptions must be a plain object when provided');
-  const allowedKeys = new Set(['baseUrl', 'apiKeyEnv', 'maxEce', 'minSampleCount', 'calibrationEvidence']);
+  const allowedKeys = new Set(['baseUrl', 'apiKeyEnv', 'maxEce', 'minSampleCount', 'maxCalibrationAgeMs', 'calibrationEvidence']);
   for (const key of Object.keys(raw)) {
     if (!allowedKeys.has(key)) failInvalid(`unknown openAiCompatibleFastOptions field "${key}"`);
   }
@@ -86,8 +106,19 @@ function validateOpenAiCompatibleFastOptions(raw: unknown): DecisionOpenAiCompat
     }
     out['minSampleCount'] = minSampleCount;
   }
+  const maxCalibrationAgeMs = raw['maxCalibrationAgeMs'];
+  if (maxCalibrationAgeMs !== undefined) {
+    if (!isFiniteNumber(maxCalibrationAgeMs) || !Number.isSafeInteger(maxCalibrationAgeMs) || maxCalibrationAgeMs < 1) {
+      failInvalid('openAiCompatibleFastOptions.maxCalibrationAgeMs must be a positive integer');
+    }
+    out['maxCalibrationAgeMs'] = maxCalibrationAgeMs;
+  }
   if (Object.prototype.hasOwnProperty.call(raw, 'calibrationEvidence')) {
-    out['calibrationEvidence'] = sanitizeCalibrationEvidenceField(raw['calibrationEvidence']);
+    const sanitizedCalibration = sanitizeCalibrationEvidenceField(raw['calibrationEvidence']);
+    out['calibrationEvidence'] = sanitizedCalibration.evidence;
+    if (sanitizedCalibration.malformedReason !== null) {
+      out['calibrationEvidenceMalformedReason'] = sanitizedCalibration.malformedReason;
+    }
   }
   return Object.freeze(out) as DecisionOpenAiCompatibleFastOptions;
 }
@@ -161,16 +192,37 @@ export function validateDecisionPolicy(input: unknown): DecisionPolicyConfig {
   if (typeof onFallbackUnavailable !== 'string' || !FALLBACK_ACTIONS.includes(onFallbackUnavailable as DecisionFallbackUnavailableAction)) {
     failInvalid(`onFallbackUnavailable must be one of ${FALLBACK_ACTIONS.join(' | ')}`);
   }
-  const hasOpenAiFastOpts = Object.prototype.hasOwnProperty.call(raw, 'openAiCompatibleFastOptions');
+  const hasOpenAiFastOpts = Object.prototype.hasOwnProperty.call(raw, 'openAiCompatibleFastOptions')
+    && raw['openAiCompatibleFastOptions'] !== undefined;
+  const hasTopCalibration = Object.prototype.hasOwnProperty.call(raw, 'calibrationEvidence')
+    && raw['calibrationEvidence'] !== undefined;
+  const hasTopMaxEce = Object.prototype.hasOwnProperty.call(raw, 'maxEce') && raw['maxEce'] !== undefined;
+  const hasTopMaxCalibrationAgeMs = Object.prototype.hasOwnProperty.call(raw, 'maxCalibrationAgeMs')
+    && raw['maxCalibrationAgeMs'] !== undefined;
+  if (
+    provider !== 'openai-compatible-fast'
+    && (
+      (hasOpenAiFastOpts && raw['openAiCompatibleFastOptions'] !== null)
+      || (hasTopCalibration && raw['calibrationEvidence'] !== null)
+      || hasTopMaxEce
+      || hasTopMaxCalibrationAgeMs
+    )
+  ) {
+    failInvalid('openAiCompatibleFastOptions, calibrationEvidence, maxEce, and maxCalibrationAgeMs apply only to the openai-compatible-fast provider');
+  }
   const openAiCompatibleFastOptions = raw['openAiCompatibleFastOptions'] === undefined || raw['openAiCompatibleFastOptions'] === null
     ? null
     : validateOpenAiCompatibleFastOptions(raw['openAiCompatibleFastOptions']);
-  const hasTopCalibration = Object.prototype.hasOwnProperty.call(raw, 'calibrationEvidence');
-  const calibrationEvidence = hasTopCalibration ? sanitizeCalibrationEvidenceField(raw['calibrationEvidence']) : undefined;
-  const hasTopMaxEce = Object.prototype.hasOwnProperty.call(raw, 'maxEce') && raw['maxEce'] !== undefined;
+  const sanitizedTopCalibration = hasTopCalibration
+    ? sanitizeCalibrationEvidenceField(raw['calibrationEvidence'])
+    : undefined;
   const maxEce = raw['maxEce'];
   if (hasTopMaxEce && (!isFiniteNumber(maxEce) || maxEce < 0 || maxEce > 1)) {
     failInvalid('maxEce must be a finite number in [0.00, 1.00]');
+  }
+  const maxCalibrationAgeMs = raw['maxCalibrationAgeMs'];
+  if (hasTopMaxCalibrationAgeMs && (!isFiniteNumber(maxCalibrationAgeMs) || !Number.isSafeInteger(maxCalibrationAgeMs) || maxCalibrationAgeMs < 1)) {
+    failInvalid('maxCalibrationAgeMs must be a positive integer');
   }
   const providerDefaults = DECISION_PROVIDER_DEFAULTS[provider as DecisionProviderKind];
   const defaultEndpoint = provider === 'openai-compatible-fast' && openAiCompatibleFastOptions?.baseUrl !== undefined
@@ -198,8 +250,10 @@ export function validateDecisionPolicy(input: unknown): DecisionPolicyConfig {
     startluxOptions,
     allowImages,
     ...(hasOpenAiFastOpts ? { openAiCompatibleFastOptions } : {}),
-    ...(hasTopCalibration ? { calibrationEvidence } : {}),
+    ...(sanitizedTopCalibration !== undefined ? { calibrationEvidence: sanitizedTopCalibration.evidence } : {}),
+    ...(sanitizedTopCalibration?.malformedReason ? { calibrationEvidenceMalformedReason: sanitizedTopCalibration.malformedReason } : {}),
     ...(hasTopMaxEce ? { maxEce: maxEce as number } : {}),
+    ...(hasTopMaxCalibrationAgeMs ? { maxCalibrationAgeMs: maxCalibrationAgeMs as number } : {}),
   }) as DecisionPolicyConfig;
 }
 

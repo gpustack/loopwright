@@ -153,7 +153,17 @@ function parseFixtureQuestions(payload: Record<string, unknown>, dialect: 'syste
   if (dialect === 'openai-chat-completions') {
     const messages = Array.isArray(payload['messages']) ? payload['messages'] as Array<Record<string, unknown>> : [];
     const userMessage = messages.find(entry => entry['role'] === 'user');
-    const content = typeof userMessage?.['content'] === 'string' ? JSON.parse(userMessage['content']) as Record<string, unknown> : {};
+    let content: Record<string, unknown> = {};
+    if (typeof userMessage?.['content'] === 'string') {
+      try {
+        const parsed: unknown = JSON.parse(userMessage['content']);
+        content = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+          ? parsed as Record<string, unknown>
+          : {};
+      } catch {
+        content = {};
+      }
+    }
     const list = Array.isArray(content['questions']) ? content['questions'] as Array<Record<string, unknown>> : [];
     return list.map(entry => {
       const id = String(entry['id'] ?? '');
@@ -235,17 +245,20 @@ function fixtureTransport(arm: DecisionBenchmarkArm, testCase: DecisionBenchmark
         answers[question.id] = answer;
         listAnswers.push({ name: question.id, ...answer });
       }
-      const body = dialect === 'openai-chat-completions'
-        ? {
+      let body: Record<string, unknown>;
+      if (dialect === 'openai-chat-completions') {
+        body = {
           id: 'chatcmpl-fixture',
           object: 'chat.completion',
           model: typeof payload['model'] === 'string' ? payload['model'] : 'gpt-4o-mini',
           choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify({ answers }) }, finish_reason: 'stop' }],
           usage: { prompt_tokens: FIXTURE_USAGE.input_tokens, completion_tokens: FIXTURE_USAGE.output_tokens },
-        }
-        : dialect === 'openai-decisions'
-          ? { answers: listAnswers, usage: FIXTURE_USAGE }
-          : { answers, usage: FIXTURE_USAGE };
+        };
+      } else if (dialect === 'openai-decisions') {
+        body = { answers: listAnswers, usage: FIXTURE_USAGE };
+      } else {
+        body = { answers, usage: FIXTURE_USAGE };
+      }
       return { status: 200, body: JSON.stringify(body) };
     },
   };

@@ -160,7 +160,7 @@ interface Prepared {
  */
 function prepare(request: DecisionRequestBase): Prepared | DecisionEvaluationResult<never> {
   const calibration = request.policy.provider === 'openai-compatible-fast'
-    ? evaluatePolicyCalibrationGate(request.policy)
+    ? evaluatePolicyCalibrationGate(request.policy, request.now)
     : undefined;
   if (gateApplies(request.policy)) return runFallback<never>(request, 'policy_disabled', [], 0, calibration);
   if (calibration !== undefined && !calibration.calibrated) {

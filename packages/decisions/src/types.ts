@@ -67,6 +67,7 @@ export type DecisionCalibrationStatus =
   | 'calibrated'
   | 'missing_evidence'
   | 'malformed_evidence'
+  | 'stale_evidence'
   | 'ece_exceeded'
   | 'insufficient_samples'
   | 'model_mismatch';
@@ -87,7 +88,9 @@ export interface DecisionOpenAiCompatibleFastOptions {
   readonly apiKeyEnv?: string;
   readonly maxEce?: number;
   readonly minSampleCount?: number;
+  readonly maxCalibrationAgeMs?: number;
   readonly calibrationEvidence?: DecisionCalibrationEvidence | null;
+  readonly calibrationEvidenceMalformedReason?: string | null;
 }
 
 export interface DecisionStartluxOptions {
@@ -139,7 +142,9 @@ export interface DecisionPolicyConfig {
   readonly allowImages: boolean;
   readonly openAiCompatibleFastOptions?: DecisionOpenAiCompatibleFastOptions | null;
   readonly calibrationEvidence?: DecisionCalibrationEvidence | null;
+  readonly calibrationEvidenceMalformedReason?: string | null;
   readonly maxEce?: number;
+  readonly maxCalibrationAgeMs?: number;
 }
 
 export const DEFAULT_DECISION_POLICY: DecisionPolicyConfig = Object.freeze({
@@ -426,7 +431,7 @@ export const DECISION_ALLOWED_AUTHORITY_INTENTS: readonly string[] = Object.free
  * forbidden intent or unknown intent fails closed with `DECISION_AUTHORITY_VIOLATION` and
  * `authorityViolation: true`.
  */
-export function assertDecisionAuthorityBoundary(intent: string): void {
+export function assertDecisionAuthorityBoundary(intent: unknown): void {
   if (typeof intent === 'string' && DECISION_ALLOWED_AUTHORITY_INTENTS.includes(intent)) return;
   const label = typeof intent === 'string' ? intent : String(intent);
   const forbidden = typeof intent === 'string' && DECISION_FORBIDDEN_AUTHORITY_INTENTS.includes(intent)
