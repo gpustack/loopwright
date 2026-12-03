@@ -717,6 +717,7 @@ const BUDGETS_KEYS = new Set([
   'scratchpadIntervalGenerations',
 ]);
 const EXPORT_KEYS = new Set(['format', 'outputDir']);
+const VALIDATED_WEIGHTED_TARGET_SPECS = new WeakMap<WeightedBucketTargetSpec, WeakSet<SecretScrubber>>();
 
 /** Validate a `WeightedBucketTargetSpec` into a strict null-prototype record. */
 export function validateWeightedBucketTargetSpec(
@@ -724,6 +725,13 @@ export function validateWeightedBucketTargetSpec(
   diagPath = '/spec/budgets/weightedBucketTarget',
   scrubber: SecretScrubber = DEFAULT_SECRET_SCRUBBER,
 ): WeightedBucketTargetSpec {
+  if (
+    typeof input === 'object'
+    && input !== null
+    && VALIDATED_WEIGHTED_TARGET_SPECS.get(input as WeightedBucketTargetSpec)?.has(scrubber) === true
+  ) {
+    return input as WeightedBucketTargetSpec;
+  }
   const sanitized = sanitizeUntrustedValue(input, { maxBytes: EVOLUTION_CAMPAIGN_MAX_BYTES, path: diagPath });
   const obj = expectObject(
     sanitized,
@@ -815,16 +823,19 @@ export function validateWeightedBucketTargetSpec(
   out.metric = metric;
   out.units = units;
   out.targetValue = targetValue;
-  out.weights = weights;
-  out.fallbackValues = fallbackValues;
-  out.requiredBucketIds = requiredBucketIds;
+  out.weights = Object.freeze(weights);
+  out.fallbackValues = Object.freeze(fallbackValues);
+  out.requiredBucketIds = Object.freeze(requiredBucketIds);
 
   if (Object.hasOwn(obj, 'maxBucketValue') && obj['maxBucketValue'] !== undefined) {
     out.maxBucketValue = expectFiniteNumber(obj['maxBucketValue'], { minExclusive: 0 }, `${diagPath}/maxBucketValue`);
   }
 
   assertCleanSecrets(canonicalizeJson(out), scrubber, diagPath);
-  return out as WeightedBucketTargetSpec;
+  const frozen = Object.freeze(out) as WeightedBucketTargetSpec;
+  const scrubbers = new WeakSet<SecretScrubber>([DEFAULT_SECRET_SCRUBBER, scrubber]);
+  VALIDATED_WEIGHTED_TARGET_SPECS.set(frozen, scrubbers);
+  return frozen;
 }
 
 /** Parse and validate an `EvolutionCampaign` YAML/JSON document (`<= 65,536` bytes) into null-prototype records. */

@@ -80,7 +80,7 @@ test('pack-npm: builds single @gpustack/loopwright tarball, keeps workspace pack
     const installedManifest = JSON.parse(readFileSync(join(installedPkgRoot, 'package.json'), 'utf8')) as {
       name: string;
       version: string;
-      exports: Record<string, { types: string; import: string }>;
+      exports: Record<string, string | { types: string; import: string }>;
       bundledDependencies: string[];
       dependencies: Record<string, string>;
     };
@@ -94,12 +94,17 @@ test('pack-npm: builds single @gpustack/loopwright tarball, keeps workspace pack
       './decisions',
       './evolution',
       './memory',
+      './package.json',
     ]);
+    assert.equal(installedManifest.exports['./package.json'], './package.json');
     for (const [subpath, target] of Object.entries(installedManifest.exports)) {
-      assert.ok(target.import.startsWith('./sdk/'), `${subpath} import must target ./sdk/* (got ${target.import})`);
-      assert.ok(target.types.startsWith('./sdk/'), `${subpath} types must target ./sdk/* (got ${target.types})`);
-      assert.equal(target.import.includes('node_modules'), false, `${subpath} import must not reference node_modules`);
-      assert.equal(target.types.includes('node_modules'), false, `${subpath} types must not reference node_modules`);
+      if (subpath === './package.json') continue;
+      assert.equal(typeof target, 'object');
+      const entry = target as { types: string; import: string };
+      assert.ok(entry.import.startsWith('./sdk/'), `${subpath} import must target ./sdk/* (got ${entry.import})`);
+      assert.ok(entry.types.startsWith('./sdk/'), `${subpath} types must target ./sdk/* (got ${entry.types})`);
+      assert.equal(entry.import.includes('node_modules'), false, `${subpath} import must not reference node_modules`);
+      assert.equal(entry.types.includes('node_modules'), false, `${subpath} types must not reference node_modules`);
     }
     assert.ok(installedManifest.bundledDependencies.includes('@loopwright/taskpack'));
     assert.ok(installedManifest.bundledDependencies.includes('@loopwright/github-app'));
@@ -223,6 +228,8 @@ test('pack-npm: isolated consumer npm install resolves all 6 ./sdk/* ESM subpath
       "const evolution = await import('@gpustack/loopwright/evolution');",
       "const memory = await import('@gpustack/loopwright/memory');",
       "const decisions = await import('@gpustack/loopwright/decisions');",
+      "const pkgMeta = (await import('@gpustack/loopwright/package.json', { with: { type: 'json' } })).default;",
+      "assert.equal(pkgMeta.name, '@gpustack/loopwright');",
       "assert.equal(typeof root.main, 'function');",
       "assert.equal(typeof root.parseArguments, 'function');",
       "assert.equal(typeof core.SecretScrubber, 'function');",

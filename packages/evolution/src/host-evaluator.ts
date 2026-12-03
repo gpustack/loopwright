@@ -72,6 +72,8 @@ export interface HostExecutionAggregationInput {
   readonly codeSlice: string;
   readonly checks: readonly HostExecutionBucketCheckInput[];
   readonly outputArtifacts?: readonly ArtifactRef[] | undefined;
+  readonly completeWireRows?: boolean | undefined;
+  readonly allowDuplicateTuple?: boolean | undefined;
 }
 
 export interface HostExecutionEvaluationResult extends CandidateEvaluationResult {
@@ -81,6 +83,7 @@ export interface HostExecutionEvaluationResult extends CandidateEvaluationResult
   readonly measuredBucketCount: number;
   readonly parityPassed: boolean;
   readonly parityPassedByBucket: Readonly<Record<string, boolean>>;
+  readonly completeWireRows: boolean;
   readonly subjectDigest: Digest;
   readonly storeId: string;
   readonly runId: string;
@@ -94,6 +97,8 @@ export interface HostExecutionDispatchOutcome {
   readonly expectedSubjectDigest: Digest;
   readonly checks: readonly HostExecutionBucketCheckInput[];
   readonly outputArtifacts?: readonly ArtifactRef[] | undefined;
+  readonly completeWireRows?: boolean | undefined;
+  readonly allowDuplicateTuple?: boolean | undefined;
 }
 
 export interface HostExecutionEvaluatorOptions {
@@ -101,6 +106,7 @@ export interface HostExecutionEvaluatorOptions {
   readonly summaryMetricAggregation?: 'mean' | 'min' | 'max' | 'weighted' | undefined;
   readonly bucketWeights?: Readonly<Record<string, number>> | undefined;
   readonly requireParityPass?: boolean | undefined;
+  readonly maxRecordedTuples?: number | undefined;
   readonly scrubber?: SecretScrubber | undefined;
   readonly dispatchBucketChecks?: ((proposal: CandidateEvaluationProposal) => Promise<HostExecutionDispatchOutcome>) | undefined;
 }
@@ -312,6 +318,51 @@ export function extractHostExecutionBucketCheck(
   });
 }
 
+const DEFAULT_MAX_RECORDED_TUPLES = 65_536;
+
+function validateBucketWeightsMap(
+  weights: Readonly<Record<string, number>> | undefined,
+  required: boolean,
+): Readonly<Record<string, number>> | undefined {
+  if (weights === undefined) {
+    if (required) {
+      throw new EvolutionError(
+        'EVOLUTION_SCHEMA_INVALID',
+        'bucketWeights must be provided when summaryMetricAggregation is "weighted"',
+        '/bucketWeights',
+      );
+    }
+    return undefined;
+  }
+  if (weights === null || typeof weights !== 'object' || Array.isArray(weights)) {
+    throw new EvolutionError('EVOLUTION_SCHEMA_INVALID', 'bucketWeights must be a plain object', '/bucketWeights');
+  }
+  const out = Object.create(null) as Record<string, number>;
+  let positiveCount = 0;
+  for (const key of Object.keys(weights)) {
+    if (!Object.hasOwn(weights, key)) continue;
+    assertBucketId(key, `/bucketWeights/${key}`);
+    const w = weights[key];
+    if (typeof w !== 'number' || !Number.isFinite(w) || Object.is(w, -0) || w < 0) {
+      throw new EvolutionError(
+        'EVOLUTION_SCHEMA_INVALID',
+        `bucketWeights["${key}"] must be a finite non-negative number`,
+        `/bucketWeights/${key}`,
+      );
+    }
+    if (w > 0) positiveCount += 1;
+    out[key] = w;
+  }
+  if (required && positiveCount === 0) {
+    throw new EvolutionError(
+      'EVOLUTION_SCHEMA_INVALID',
+      'bucketWeights must contain at least one positive weight when summaryMetricAggregation is "weighted"',
+      '/bucketWeights',
+    );
+  }
+  return Object.freeze(out);
+}
+
 /**
  * Aggregates one or more scalar `command.v1` (`passed`, `host_execution`) check outputs per bucket
  * into bounded `(store, runId, subjectDigest, candidateId, bucketId)` `BucketMetricEntry[]` and a
@@ -322,6 +373,7 @@ export class HostExecutionEvaluator {
   readonly #summaryAggregation: 'mean' | 'min' | 'max' | 'weighted';
   readonly #bucketWeights: Readonly<Record<string, number>> | undefined;
   readonly #requireParityPass: boolean;
+  readonly #maxRecordedTuples: number;
   readonly #scrubber: SecretScrubber;
   readonly #dispatchBucketChecks: ((proposal: CandidateEvaluationProposal) => Promise<HostExecutionDispatchOutcome>) | undefined;
   readonly #recordedTuples = new Set<string>();
@@ -329,10 +381,27 @@ export class HostExecutionEvaluator {
   constructor(options: HostExecutionEvaluatorOptions = {}) {
     this.#metricBounds = validateMetricBoundsMap(options.metricBounds);
     this.#summaryAggregation = options.summaryMetricAggregation ?? 'mean';
-    this.#bucketWeights = options.bucketWeights;
+    this.#bucketWeights = validateBucketWeightsMap(
+      options.bucketWeights,
+      this.#summaryAggregation === 'weighted',
+    );
     this.#requireParityPass = options.requireParityPass === true;
+    const maxTuples = options.maxRecordedTuples ?? DEFAULT_MAX_RECORDED_TUPLES;
+    if (typeof maxTuples !== 'number' || !Number.isSafeInteger(maxTuples) || maxTuples < 1) {
+      throw new EvolutionError(
+        'EVOLUTION_SCHEMA_INVALID',
+        'maxRecordedTuples must be a positive safe integer',
+        '/maxRecordedTuples',
+      );
+    }
+    this.#maxRecordedTuples = maxTuples;
     this.#scrubber = options.scrubber ?? DEFAULT_SECRET_SCRUBBER;
     this.#dispatchBucketChecks = options.dispatchBucketChecks;
+  }
+
+  /** Clear cross-call duplicate tuple memory (e.g. after recovering from a transient host error). */
+  clearRecordedTuples(): void {
+    this.#recordedTuples.clear();
   }
 
   /**
@@ -427,7 +496,7 @@ export class HostExecutionEvaluator {
       seenBuckets.add(bucketId);
 
       const tupleKey = `${storeId}\0${runId}\0${expectedSubjectDigest.hex}\0${candidateId}\0${bucketId}`;
-      if (this.#recordedTuples.has(tupleKey)) {
+      if (input.allowDuplicateTuple !== true && this.#recordedTuples.has(tupleKey)) {
         throw new EvolutionError(
           'EVOLUTION_SCHEMA_INVALID',
           `duplicate (storeId, runId, subjectDigest, candidateId, bucketId) tuple for bucket "${bucketId}"`,
@@ -590,11 +659,20 @@ export class HostExecutionEvaluator {
       status = 'passed';
     }
 
-    // Commit recorded tuple keys only after full validation succeeds.
+    // Commit recorded tuple keys only after full validation succeeds, bounding memory via FIFO eviction.
     for (const tupleKey of pendingTuples) {
+      if (this.#recordedTuples.has(tupleKey)) {
+        this.#recordedTuples.delete(tupleKey);
+      } else if (this.#recordedTuples.size >= this.#maxRecordedTuples) {
+        const oldest = this.#recordedTuples.values().next().value;
+        if (oldest !== undefined) {
+          this.#recordedTuples.delete(oldest);
+        }
+      }
       this.#recordedTuples.add(tupleKey);
     }
 
+    const completeWireRows = input.completeWireRows !== false;
     const evidenceDigest = sha256DigestOfString(
       canonicalizeJson({
         level: 'host_execution',
@@ -621,6 +699,7 @@ export class HostExecutionEvaluator {
       measuredBucketCount: finalBuckets.length,
       parityPassed: allParityPassed,
       parityPassedByBucket: Object.freeze(parityByBucket),
+      completeWireRows,
       subjectDigest: expectedSubjectDigest,
       storeId,
       runId,
@@ -650,6 +729,8 @@ export class HostExecutionEvaluator {
         codeSlice: dispatched.codeSlice,
         checks: dispatched.checks,
         ...(dispatched.outputArtifacts !== undefined ? { outputArtifacts: dispatched.outputArtifacts } : {}),
+        ...(dispatched.completeWireRows !== undefined ? { completeWireRows: dispatched.completeWireRows } : {}),
+        ...(dispatched.allowDuplicateTuple !== undefined ? { allowDuplicateTuple: dispatched.allowDuplicateTuple } : {}),
       });
     };
   }
@@ -699,13 +780,27 @@ export class HostExecutionEvaluator {
         let wSum = 0;
         let vSum = 0;
         for (const p of pairs) {
-          const w = Object.hasOwn(this.#bucketWeights, p.bucketId) ? this.#bucketWeights[p.bucketId]! : 0;
+          if (!Object.hasOwn(this.#bucketWeights, p.bucketId)) {
+            throw new EvolutionError(
+              'EVOLUTION_SCHEMA_INVALID',
+              `weighted summary aggregation missing bucketWeights entry for bucket "${p.bucketId}"`,
+              `/bucketWeights/${p.bucketId}`,
+            );
+          }
+          const w = this.#bucketWeights[p.bucketId]!;
           if (Number.isFinite(w) && w > 0) {
             wSum += w;
             vSum += w * p.value;
           }
         }
-        const agg = wSum > 0 ? vSum / wSum : pairs.reduce((acc, p) => acc + p.value, 0) / pairs.length;
+        if (wSum <= 0) {
+          throw new EvolutionError(
+            'EVOLUTION_SCHEMA_INVALID',
+            `weighted summary aggregation for metric "${key}" has zero total positive weight across measured buckets`,
+            '/bucketWeights',
+          );
+        }
+        const agg = vSum / wSum;
         out[key] = Object.is(agg, -0) ? 0 : agg;
       } else {
         const mean = pairs.reduce((acc, p) => acc + p.value, 0) / pairs.length;

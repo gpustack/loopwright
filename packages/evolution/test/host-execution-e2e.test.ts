@@ -28,6 +28,7 @@ import {
   renderCampaignSummaryMarkdown,
   resolveWarmStartSeeds,
   runEvolutionCampaign,
+  sha256Digest,
   validateEvolutionCampaign,
   verifyCampaignSnapshot,
   writeCampaignSnapshot,
@@ -945,6 +946,123 @@ test('Integrated E2E: real command.v1 direct bucket checks -> HostExecutionEvalu
       }),
       (err: unknown) => err instanceof EvolutionError && err.code === 'EVOLUTION_ATTESTED_BUNDLE_FORBIDDEN_IN_HOST_MODE',
     );
+
+    // Review fixes: completeWireRows=false refuses early-stop, budget-truncated seeds report skippedWarmStartSeedIds,
+    // HostExecutionEvaluator bounds recorded tuples & validates weighted bucketWeights strictly
+    const incompleteWireManifest = parseEvolutionCampaignDocument({
+      apiVersion: 'loopwright.dev/v1alpha1',
+      kind: 'EvolutionCampaign',
+      metadata: { name: 'incomplete-wire-and-skipped-seeds' },
+      spec: {
+        taskpack: '.loopwright/taskpack.yaml',
+        targetCellId: 'host-local-0',
+        evaluationMode: 'host-execution',
+        population: {
+          islands: 1,
+          migrationIntervalGenerations: 2,
+          maxMigrationElites: 1,
+          nicheAxes: [{ id: 'latency_us', kind: 'numeric_bins', edges: [0, 50] }],
+        },
+        sampling: {
+          noveltyDecayLambda: 0.5,
+          mutationWeights: { diff_tune: 1, full_rewrite: 0, crossover: 0 },
+          maxCrossoversPerPrompt: 0,
+        },
+        objectives: [{ metric: 'latency_us', direction: 'minimize' }],
+        budgets: {
+          maxGenerations: 1,
+          maxEvaluations: 1,
+          maxConcurrentEvaluations: 1,
+          weightedBucketTarget: {
+            scope: 'per_key',
+            metric: 'latency_us',
+            units: 'us',
+            targetValue: 20,
+            weights: { b0: 1 },
+            fallbackValues: { b0: 100 },
+            requiredBucketIds: ['b0'],
+          },
+        },
+        warmStartSeeds: [
+          { id: 'seed-a', sourcePath: 'seeds/seed-init.py' },
+          { id: 'seed-b', sourcePath: 'seeds/seed-init.py' },
+        ],
+      },
+    });
+    const incompleteEvents: GenerationCommittedEvent[] = [];
+    const incompleteRun = await runEvolutionCampaign({
+      campaignRoot: join(root, 'incomplete-wire-state'),
+      manifest: incompleteWireManifest,
+      repositoryRoot: repoDir,
+      baseRevision: revision,
+      onGenerationCommitted: event => { incompleteEvents.push(event); },
+      evaluator: async () => ({
+        status: 'passed',
+        codeSlice: 'def op(x): return x\n',
+        metrics: { latency_us: 5, parity_ok: 1 },
+        bucketMetrics: [{ bucketId: 'b0', metrics: { latency_us: 5, parity_ok: 1 } }],
+        verdictReceiptCasDigest: null,
+        completeWireRows: false,
+      }),
+    });
+    try {
+      assert.equal(incompleteRun.earlyStoppedByProxyTarget, false, 'completeWireRows=false must refuse early-stop');
+      assert.deepEqual(incompleteRun.skippedWarmStartSeedIds, ['seed-b']);
+      assert.deepEqual(incompleteEvents[0]?.skippedWarmStartSeedIds, ['seed-b']);
+    } finally {
+      await incompleteRun.store.close();
+    }
+
+    assert.throws(
+      () => new HostExecutionEvaluator({ summaryMetricAggregation: 'weighted' }),
+      (err: unknown) => err instanceof EvolutionError && err.code === 'EVOLUTION_SCHEMA_INVALID',
+    );
+    const weightedEval = new HostExecutionEvaluator({
+      summaryMetricAggregation: 'weighted',
+      bucketWeights: { b0: 1 },
+      maxRecordedTuples: 2,
+    });
+    const digestA = sha256Digest('slice-a');
+    assert.throws(
+      () => weightedEval.aggregate({
+        storeId: 's1',
+        runId: 'r1',
+        candidateId: 'c1',
+        expectedSubjectDigest: digestA,
+        codeSlice: 'def k(): return 1\n',
+        checks: [{
+          storeId: 's1',
+          runId: 'r1',
+          subjectDigest: digestA,
+          candidateId: 'c1',
+          bucketId: 'b_missing',
+          checkId: 'chk',
+          status: 'passed',
+          level: 'host_execution',
+          metrics: { latency_us: 10, parity_ok: 1 },
+        }],
+      }),
+      (err: unknown) => err instanceof EvolutionError && err.code === 'EVOLUTION_SCHEMA_INVALID' && /missing bucketWeights/.test(err.message),
+    );
+    const mkValidCheck = (candidateId: string): HostExecutionBucketCheckInput => ({
+      storeId: 's1',
+      runId: 'r1',
+      subjectDigest: digestA,
+      candidateId,
+      bucketId: 'b0',
+      checkId: 'chk',
+      status: 'passed',
+      level: 'host_execution',
+      metrics: { latency_us: 10, parity_ok: 1 },
+    });
+    weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c1', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c1')] });
+    weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c2', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c2')] });
+    weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c3', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c3')] });
+    // FIFO eviction evicted c1 when cap=2, while allowDuplicateTuple / clearRecordedTuples allow explicit retry
+    weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c1', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c1')] });
+    weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c1', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c1')], allowDuplicateTuple: true });
+    weightedEval.clearRecordedTuples();
+    weightedEval.aggregate({ storeId: 's1', runId: 'r1', candidateId: 'c1', expectedSubjectDigest: digestA, codeSlice: 'def k(): return 1\n', checks: [mkValidCheck('c1')] });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

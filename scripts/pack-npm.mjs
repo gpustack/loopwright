@@ -97,15 +97,18 @@ export function packNpmPackage(options = {}) {
     mkdirSync(join(pkgDir, 'sdk'), { recursive: true });
     mkdirSync(join(pkgDir, 'node_modules', '@loopwright'), { recursive: true });
 
-    const publishedExports = Object.fromEntries(
-      SDK_SHIMS.map(shim => [
-        shim.exportKey,
-        {
-          types: `./sdk/${shim.fileBase}.d.ts`,
-          import: `./sdk/${shim.fileBase}.js`
-        }
-      ])
-    );
+    const publishedExports = {
+      ...Object.fromEntries(
+        SDK_SHIMS.map(shim => [
+          shim.exportKey,
+          {
+            types: `./sdk/${shim.fileBase}.d.ts`,
+            import: `./sdk/${shim.fileBase}.js`
+          }
+        ])
+      ),
+      './package.json': './package.json'
+    };
 
     const publishedManifest = {
       name: '@gpustack/loopwright',
@@ -138,6 +141,7 @@ export function packNpmPackage(options = {}) {
 
     writeFileSync(join(pkgDir, 'package.json'), `${JSON.stringify(publishedManifest, null, 2)}\n`, 'utf8');
 
+    // All @loopwright/* workspace packages expose named exports only (no default exports).
     for (const shim of SDK_SHIMS) {
       const shimContent = `export * from '${shim.workspacePkg}';\n`;
       writeFileSync(join(pkgDir, 'sdk', `${shim.fileBase}.js`), shimContent, 'utf8');

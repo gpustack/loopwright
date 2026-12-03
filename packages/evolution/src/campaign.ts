@@ -162,6 +162,23 @@ const AVAILABLE_EVOLUTION_TRACKS: readonly string[] = Object.freeze([
   'ascend_tile',
   'policy_json',
 ]);
+const INCOMPLETE_WIRE_ROWS_FINDING_TITLE = 'INCOMPLETE_WIRE_ROWS';
+
+function attachIncompleteWireRowsFinding(
+  findings: readonly StructuredFinding[] | undefined,
+  completeWireRows: boolean | undefined,
+): readonly StructuredFinding[] | undefined {
+  if (completeWireRows !== false) return findings;
+  const list = findings !== undefined ? [...findings] : [];
+  if (!list.some(item => item.title === INCOMPLETE_WIRE_ROWS_FINDING_TITLE) && list.length < LIMITS.findings) {
+    list.push({
+      title: INCOMPLETE_WIRE_ROWS_FINDING_TITLE,
+      severity: 'medium',
+      evidence: 'candidate evaluation reported incomplete wire rows; excluded from weightedBucketTarget early-stop',
+    });
+  }
+  return list;
+}
 
 const DEFAULT_CHILD_TASK_BUDGETS: TaskContract['spec']['budgets'] = Object.freeze({
   wallTimeMs: 600_000,
@@ -239,6 +256,7 @@ export interface GenerationCommittedEvent {
   readonly paretoFrontierIds: readonly string[];
   readonly earlyStoppedByRoofline: boolean;
   readonly earlyStoppedByProxyTarget: boolean;
+  readonly skippedWarmStartSeedIds?: readonly string[] | undefined;
 }
 
 export type OnGenerationCommittedHook = (
@@ -343,6 +361,7 @@ export interface CandidateEvaluationResult {
   readonly childRunRelPath?: string | undefined;
   readonly runEvalReport?: RunEvalReport | undefined;
   readonly noveltyDecision?: DecisionMutationNoveltyResult | undefined;
+  readonly completeWireRows?: boolean | undefined;
 }
 
 export type CandidateEvaluator = (
@@ -456,6 +475,7 @@ export interface RunEvolutionCampaignResult {
   readonly advisoryDecisions: readonly EvolutionaryAdvisoryDecision[];
   readonly earlyStoppedByRoofline: boolean;
   readonly earlyStoppedByProxyTarget: boolean;
+  readonly skippedWarmStartSeedIds?: readonly string[] | undefined;
   readonly exportedBundle?: ExportEvolutionBundleResult | undefined;
 }
 
@@ -2402,6 +2422,8 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
   const decisionBudget = new DecisionBudgetTracker();
   let earlyStoppedByRoofline = false;
   let earlyStoppedByProxyTarget = false;
+  const incompleteWireRowIds = new Set<string>();
+  const skippedWarmStartSeedIds: string[] = [];
   let sequenceCounter = (await store.listIndividuals(campaignId)).length;
   const evaluationMode: EvolutionEvaluationMode = manifest.spec.evaluationMode ?? 'benchmark-gate';
 
@@ -2411,9 +2433,19 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
   const defaultBenchGate = taskpack.spec.verification.externalGates.find(
     g => g.implementation === 'benchmark-gate.v1' && g.targetCellId === manifest.spec.targetCellId,
   );
-  const defaultHeldOutWorkloadId = defaultBenchGate?.heldOutWorkloadId
-    ?? manifest.spec.heldOutWorkloadId
-    ?? 'host-default';
+  const resolvedHeldOutWorkloadId = defaultBenchGate?.heldOutWorkloadId ?? manifest.spec.heldOutWorkloadId;
+  let defaultHeldOutWorkloadId: string;
+  if (resolvedHeldOutWorkloadId !== undefined) {
+    defaultHeldOutWorkloadId = resolvedHeldOutWorkloadId;
+  } else if (evaluationMode === 'host-execution') {
+    defaultHeldOutWorkloadId = 'host-default';
+  } else {
+    throw new EvolutionError(
+      'EVOLUTION_SCHEMA_INVALID',
+      `benchmark-gate campaign "${manifest.metadata.name}" requires a resolvable heldOutWorkloadId on target cell "${manifest.spec.targetCellId}"`,
+      '/spec/heldOutWorkloadId',
+    );
+  }
 
   const resolvedWarmStartSeeds = manifest.spec.warmStartSeeds !== undefined && manifest.spec.warmStartSeeds.length > 0
     ? await resolveWarmStartSeeds({
@@ -2428,10 +2460,12 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
     if (budgets.weightedBucketTarget === undefined) return false;
     const stagePassed = await store.listIndividuals(campaignId, { status: ['passed'], bucketId });
     for (const ind of stagePassed) {
+      const completeWireRows = !incompleteWireRowIds.has(ind.individualId)
+        && !(ind.findings?.some(f => f.title === INCOMPLETE_WIRE_ROWS_FINDING_TITLE) ?? false);
       const result = evaluateWeightedBucketTarget(
         ind.bucketMetrics ?? [],
         budgets.weightedBucketTarget,
-        { candidateStatus: ind.status },
+        { candidateStatus: ind.status, completeWireRows },
       );
       if (result.earlyStoppedByProxyTarget) {
         return true;
@@ -2445,6 +2479,7 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
     readonly stagePhase: CampaignStagePhase;
     readonly bucketId: string | null;
     readonly committedIndividualIds: readonly string[];
+    readonly skippedWarmStartSeedIds?: readonly string[] | undefined;
   }): Promise<void> => {
     if (opts.onGenerationCommitted === undefined) return;
     const freshCamp = (await store.getCampaign(campaignId))!;
@@ -2464,6 +2499,9 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
       paretoFrontierIds: Object.freeze(frontierIds),
       earlyStoppedByRoofline,
       earlyStoppedByProxyTarget,
+      ...(params.skippedWarmStartSeedIds !== undefined && params.skippedWarmStartSeedIds.length > 0
+        ? { skippedWarmStartSeedIds: Object.freeze([...params.skippedWarmStartSeedIds]) }
+        : {}),
     }));
   };
 
@@ -2512,7 +2550,21 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
           budgets.maxEvaluations - campBeforeGen0.evaluationsUsed,
           params.maxEvalsCeiling - campBeforeGen0.evaluationsUsed,
         );
-        if (remainingForSeeds > 0) {
+        const stageSkippedSeedIds = remainingForSeeds <= 0
+          ? stageSeeds.map(seed => seed.id)
+          : stageSeeds.slice(remainingForSeeds).map(seed => seed.id);
+        if (stageSkippedSeedIds.length > 0) {
+          skippedWarmStartSeedIds.push(...stageSkippedSeedIds);
+        }
+        if (remainingForSeeds <= 0) {
+          await emitGenerationCommitted({
+            generation: 0,
+            stagePhase: params.stagePhase,
+            bucketId: params.bucketId,
+            committedIndividualIds: [],
+            skippedWarmStartSeedIds: stageSkippedSeedIds,
+          });
+        } else {
           await store.updateCampaignProgress(lease, {
             campaignId,
             status: 'active',
@@ -2541,7 +2593,14 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
               arms,
               sequenceIndex: seqIdx,
             });
-            const trackId = seed.trackId ?? declaredTracks[0] ?? 'triton';
+            const trackId = seed.trackId ?? declaredTracks[0];
+            if (trackId === undefined) {
+              throw new EvolutionError(
+                'EVOLUTION_SCHEMA_INVALID',
+                `warmStartSeed "${seed.id}" has no trackId and campaign declares no tracks`,
+                '/spec/tracks',
+              );
+            }
             const currentCampRow = (await store.getCampaign(campaignId))!;
             const activeTeamPatch = await loadValidatedActiveTeamPatch(islandRec.activeTeamConfigId);
 
@@ -2574,6 +2633,14 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
               proposedCodeSlice: seed.codeSlice,
               ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
             });
+
+            if (evalOutcome.completeWireRows === false) {
+              incompleteWireRowIds.add(individualId);
+            }
+            const seedFindings = attachIncompleteWireRowsFinding(
+              evalOutcome.findings,
+              evalOutcome.completeWireRows,
+            );
 
             const codeCas = await store.writeCasBlob(
               Buffer.from(evalOutcome.codeSlice.length > 0 ? evalOutcome.codeSlice : seed.codeSlice, 'utf8'),
@@ -2627,7 +2694,7 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
               ...(evalOutcome.bucketMetrics !== undefined && evalOutcome.bucketMetrics.length > 0 ? { bucketMetrics: evalOutcome.bucketMetrics } : {}),
               ...(evalOutcome.hardwareDiagnostics !== undefined ? { hardwareDiagnostics: evalOutcome.hardwareDiagnostics } : {}),
               ...(evalOutcome.hardwareProvenance !== undefined ? { hardwareProvenance: evalOutcome.hardwareProvenance } : {}),
-              ...(evalOutcome.findings !== undefined ? { findings: evalOutcome.findings } : {}),
+              ...(seedFindings !== undefined ? { findings: seedFindings } : {}),
             });
           });
 
@@ -2653,6 +2720,7 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
             stagePhase: params.stagePhase,
             bucketId: params.bucketId,
             committedIndividualIds: seedInds.map(ind => ind.individualId),
+            ...(stageSkippedSeedIds.length > 0 ? { skippedWarmStartSeedIds: stageSkippedSeedIds } : {}),
           });
           if (earlyStoppedByProxyTarget) {
             return 'completed_stage';
@@ -3102,6 +3170,14 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
             createdGeneration: gen,
           }));
 
+          if (evalOutcome.completeWireRows === false) {
+            incompleteWireRowIds.add(individualId);
+          }
+          const genFindings = attachIncompleteWireRowsFinding(
+            evalOutcome.findings,
+            evalOutcome.completeWireRows,
+          );
+
           const recorded = await store.recordIndividual(lease, {
             individualId,
             campaignId,
@@ -3127,7 +3203,7 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
             ...(evalOutcome.bucketMetrics !== undefined && evalOutcome.bucketMetrics.length > 0 ? { bucketMetrics: evalOutcome.bucketMetrics } : {}),
             ...(evalOutcome.hardwareDiagnostics !== undefined ? { hardwareDiagnostics: evalOutcome.hardwareDiagnostics } : {}),
             ...(evalOutcome.hardwareProvenance !== undefined ? { hardwareProvenance: evalOutcome.hardwareProvenance } : {}),
-            ...(evalOutcome.findings !== undefined ? { findings: evalOutcome.findings } : {}),
+            ...(genFindings !== undefined ? { findings: genFindings } : {}),
             lineageEdges,
           });
 
@@ -3546,6 +3622,14 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
           ? computeNicheKey(population.nicheAxes, portfolioOutcome.metrics, portfolioOutcome.hardwareDiagnostics)
           : null;
 
+        if (portfolioOutcome.completeWireRows === false) {
+          incompleteWireRowIds.add(portfolioId);
+        }
+        const portfolioFindings = attachIncompleteWireRowsFinding(
+          portfolioOutcome.findings,
+          portfolioOutcome.completeWireRows,
+        );
+
         await store.recordIndividual(lease, {
           individualId: portfolioId,
           campaignId,
@@ -3570,7 +3654,7 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
           ...(portfolioOutcome.bucketMetrics !== undefined && portfolioOutcome.bucketMetrics.length > 0 ? { bucketMetrics: portfolioOutcome.bucketMetrics } : {}),
           ...(portfolioOutcome.hardwareDiagnostics !== undefined ? { hardwareDiagnostics: portfolioOutcome.hardwareDiagnostics } : {}),
           ...(portfolioOutcome.hardwareProvenance !== undefined ? { hardwareProvenance: portfolioOutcome.hardwareProvenance } : {}),
-          ...(portfolioOutcome.findings !== undefined ? { findings: portfolioOutcome.findings } : {}),
+          ...(portfolioFindings !== undefined ? { findings: portfolioFindings } : {}),
           lineageEdges: winningSpecialists.map(sw => ({
             campaignId,
             childIndividualId: portfolioId,
@@ -3638,6 +3722,7 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
     advisoryDecisions: Object.freeze(advisoryDecisions),
     earlyStoppedByRoofline,
     earlyStoppedByProxyTarget,
+    ...(skippedWarmStartSeedIds.length > 0 ? { skippedWarmStartSeedIds: Object.freeze([...skippedWarmStartSeedIds]) } : {}),
     ...(exportedBundle !== undefined ? { exportedBundle } : {}),
   });
 }
