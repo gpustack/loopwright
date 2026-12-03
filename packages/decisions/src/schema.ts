@@ -5,9 +5,16 @@ import { CST, isAlias, isMap, isScalar, isSeq, Lexer, parseDocument } from 'yaml
 import { DecisionError, DECISION_MAX_CRITERIA, DECISION_MAX_OPTIONS, DECISION_MAX_QUESTIONS, DECISION_MIN_CRITERIA,
   DECISION_POLICY_DOCUMENT_API_VERSION, DECISION_POLICY_MAX_BYTES,
   DECISION_PROVIDER_DEFAULTS, DEFAULT_DECISION_POLICY } from './types.js';
+import {
+  evaluateCalibrationEvidence,
+  isValidMaxEce,
+  resolveOpenAiChatCompletionsEndpoint,
+  validateOpenAiFastDirectEndpoint,
+} from './openai-compatible-fast-wire.js';
 import type {
-  DecisionChoiceQuestion, DecisionDisclosurePolicy, DecisionFallbackUnavailableAction, DecisionNoulQuestion,
-  DecisionPolicyConfig, DecisionProviderKind, DecisionQuestion, DecisionScoreQuestion, DecisionStartluxOptions,
+  DecisionCalibrationEvidence, DecisionChoiceQuestion, DecisionDisclosurePolicy, DecisionFallbackUnavailableAction,
+  DecisionNoulQuestion, DecisionOpenAiCompatibleFastOptions, DecisionPolicyConfig, DecisionProviderKind,
+  DecisionQuestion, DecisionScoreQuestion, DecisionStartluxOptions,
 } from './types.js';
 
 export { DECISION_POLICY_DOCUMENT_API_VERSION, DECISION_POLICY_MAX_BYTES };
@@ -28,7 +35,98 @@ function failInvalid(detail: string): never {
 
 const DISCLOSURE_POLICIES: readonly DecisionDisclosurePolicy[] = ['disabled', 'repo-approved-redacted-evidence', 'public-metadata-only'];
 const FALLBACK_ACTIONS: readonly DecisionFallbackUnavailableAction[] = ['blocked', 'deterministic_default'];
-const PROVIDER_KINDS: readonly DecisionProviderKind[] = ['typesafe-jev', 'openai-decisions', 'startlux-decision', 'microsoft-decision', 'perplexity-decider', 'cloudflare-clef', 'liquid-d1'];
+const PROVIDER_KINDS: readonly DecisionProviderKind[] = [
+  'typesafe-jev', 'openai-decisions', 'openai-compatible-fast', 'startlux-decision',
+  'microsoft-decision', 'perplexity-decider', 'cloudflare-clef', 'liquid-d1',
+];
+const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+interface SanitizedCalibrationEvidenceField {
+  readonly evidence: DecisionCalibrationEvidence | null;
+  readonly malformedReason: string | null;
+}
+
+function sanitizeCalibrationEvidenceField(raw: unknown): SanitizedCalibrationEvidenceField {
+  if (raw === undefined || raw === null) {
+    return { evidence: null, malformedReason: null };
+  }
+  if (!isPlainObject(raw)) {
+    return { evidence: null, malformedReason: 'calibrationEvidence must be a plain object without forbidden prototype keys' };
+  }
+  for (const key of Object.keys(raw)) {
+    if (FORBIDDEN_KEYS.has(key)) {
+      return { evidence: null, malformedReason: 'calibrationEvidence must be a plain object without forbidden prototype keys' };
+    }
+  }
+  const structuralCheck = evaluateCalibrationEvidence(raw, { maxEce: 1, minSampleCount: 1 });
+  if (structuralCheck.status === 'malformed_evidence' || structuralCheck.status === 'missing_evidence') {
+    return {
+      evidence: null,
+      malformedReason: structuralCheck.reason ?? 'calibrationEvidence is malformed',
+    };
+  }
+  const normalized: DecisionCalibrationEvidence = Object.freeze({
+    ece: raw['ece'] as number,
+    sampleCount: raw['sampleCount'] as number,
+    evaluatedAt: raw['evaluatedAt'] as string,
+    ...(raw['corpusId'] !== undefined ? { corpusId: raw['corpusId'] as string } : {}),
+    ...(raw['reportDigest'] !== undefined ? { reportDigest: raw['reportDigest'] as string } : {}),
+    ...(raw['model'] !== undefined ? { model: raw['model'] as string } : {}),
+  });
+  return { evidence: normalized, malformedReason: null };
+}
+
+function validateOpenAiCompatibleFastOptions(raw: unknown): DecisionOpenAiCompatibleFastOptions {
+  if (!isPlainObject(raw)) failInvalid('openAiCompatibleFastOptions must be a plain object when provided');
+  const allowedKeys = new Set(['baseUrl', 'apiKeyEnv', 'maxEce', 'minSampleCount', 'maxCalibrationAgeMs', 'calibrationEvidence']);
+  for (const key of Object.keys(raw)) {
+    if (!allowedKeys.has(key)) failInvalid(`unknown openAiCompatibleFastOptions field "${key}"`);
+  }
+  const out: Record<string, unknown> = {};
+  const baseUrl = raw['baseUrl'];
+  if (baseUrl !== undefined) {
+    if (typeof baseUrl !== 'string') failInvalid('openAiCompatibleFastOptions.baseUrl must be an http(s) URL string');
+    // Validate baseUrl format and scheme immediately; keep normalized endpoint available for policy resolution.
+    resolveOpenAiChatCompletionsEndpoint(baseUrl);
+    out['baseUrl'] = baseUrl.trim();
+  }
+  const apiKeyEnv = raw['apiKeyEnv'];
+  if (apiKeyEnv !== undefined) {
+    if (typeof apiKeyEnv !== 'string' || apiKeyEnv.length === 0 || apiKeyEnv.length > 128 || !ENV_NAME_PATTERN.test(apiKeyEnv)) {
+      failInvalid('openAiCompatibleFastOptions.apiKeyEnv must be a valid environment variable name');
+    }
+    out['apiKeyEnv'] = apiKeyEnv;
+  }
+  const maxEce = raw['maxEce'];
+  if (maxEce !== undefined) {
+    if (!isValidMaxEce(maxEce)) {
+      failInvalid('openAiCompatibleFastOptions.maxEce must be a finite number in [0.00, 1.00]');
+    }
+    out['maxEce'] = maxEce;
+  }
+  const minSampleCount = raw['minSampleCount'];
+  if (minSampleCount !== undefined) {
+    if (!isFiniteNumber(minSampleCount) || !Number.isSafeInteger(minSampleCount) || minSampleCount < 1) {
+      failInvalid('openAiCompatibleFastOptions.minSampleCount must be a positive integer');
+    }
+    out['minSampleCount'] = minSampleCount;
+  }
+  const maxCalibrationAgeMs = raw['maxCalibrationAgeMs'];
+  if (maxCalibrationAgeMs !== undefined) {
+    if (!isFiniteNumber(maxCalibrationAgeMs) || !Number.isSafeInteger(maxCalibrationAgeMs) || maxCalibrationAgeMs < 1) {
+      failInvalid('openAiCompatibleFastOptions.maxCalibrationAgeMs must be a positive integer');
+    }
+    out['maxCalibrationAgeMs'] = maxCalibrationAgeMs;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'calibrationEvidence')) {
+    const sanitizedCalibration = sanitizeCalibrationEvidenceField(raw['calibrationEvidence']);
+    out['calibrationEvidence'] = sanitizedCalibration.evidence;
+    if (sanitizedCalibration.malformedReason !== null) {
+      out['calibrationEvidenceMalformedReason'] = sanitizedCalibration.malformedReason;
+    }
+  }
+  return Object.freeze(out) as DecisionOpenAiCompatibleFastOptions;
+}
 
 function validateStartluxOptions(raw: unknown): DecisionStartluxOptions {
   if (!isPlainObject(raw)) failInvalid('startluxOptions must be a plain object when provided');
@@ -87,21 +185,61 @@ export function validateDecisionPolicy(input: unknown): DecisionPolicyConfig {
   if (fallbackRole !== null && (typeof fallbackRole !== 'string' || fallbackRole.trim().length === 0)) {
     failInvalid('fallbackRole must be a non-empty string or null');
   }
-  const onFallbackUnavailable = raw['onFallbackUnavailable'] ?? DEFAULT_DECISION_POLICY.onFallbackUnavailable;
-  if (typeof onFallbackUnavailable !== 'string' || !FALLBACK_ACTIONS.includes(onFallbackUnavailable as DecisionFallbackUnavailableAction)) {
-    failInvalid(`onFallbackUnavailable must be one of ${FALLBACK_ACTIONS.join(' | ')}`);
-  }
   const allowImages = raw['allowImages'] ?? DEFAULT_DECISION_POLICY.allowImages;
   if (typeof allowImages !== 'boolean') failInvalid('allowImages must be a boolean');
   const provider = raw['provider'] ?? 'typesafe-jev';
   if (typeof provider !== 'string' || !PROVIDER_KINDS.includes(provider as DecisionProviderKind)) {
     failInvalid(`provider must be one of ${PROVIDER_KINDS.join(' | ')}`);
   }
+  const onFallbackUnavailable = raw['onFallbackUnavailable'] ?? (
+    provider === 'openai-compatible-fast' ? 'deterministic_default' : DEFAULT_DECISION_POLICY.onFallbackUnavailable
+  );
+  if (typeof onFallbackUnavailable !== 'string' || !FALLBACK_ACTIONS.includes(onFallbackUnavailable as DecisionFallbackUnavailableAction)) {
+    failInvalid(`onFallbackUnavailable must be one of ${FALLBACK_ACTIONS.join(' | ')}`);
+  }
+  const hasOpenAiFastOpts = Object.prototype.hasOwnProperty.call(raw, 'openAiCompatibleFastOptions')
+    && raw['openAiCompatibleFastOptions'] !== undefined;
+  const hasTopCalibration = Object.prototype.hasOwnProperty.call(raw, 'calibrationEvidence')
+    && raw['calibrationEvidence'] !== undefined;
+  const hasTopMaxEce = Object.prototype.hasOwnProperty.call(raw, 'maxEce') && raw['maxEce'] !== undefined;
+  const hasTopMaxCalibrationAgeMs = Object.prototype.hasOwnProperty.call(raw, 'maxCalibrationAgeMs')
+    && raw['maxCalibrationAgeMs'] !== undefined;
+  if (
+    provider !== 'openai-compatible-fast'
+    && (
+      (hasOpenAiFastOpts && raw['openAiCompatibleFastOptions'] !== null)
+      || (hasTopCalibration && raw['calibrationEvidence'] !== null)
+      || hasTopMaxEce
+      || hasTopMaxCalibrationAgeMs
+    )
+  ) {
+    failInvalid('openAiCompatibleFastOptions, calibrationEvidence, maxEce, and maxCalibrationAgeMs apply only to the openai-compatible-fast provider');
+  }
+  const openAiCompatibleFastOptions = raw['openAiCompatibleFastOptions'] === undefined || raw['openAiCompatibleFastOptions'] === null
+    ? null
+    : validateOpenAiCompatibleFastOptions(raw['openAiCompatibleFastOptions']);
+  const sanitizedTopCalibration = hasTopCalibration
+    ? sanitizeCalibrationEvidenceField(raw['calibrationEvidence'])
+    : undefined;
+  const maxEce = raw['maxEce'];
+  if (hasTopMaxEce && !isValidMaxEce(maxEce)) {
+    failInvalid('maxEce must be a finite number in [0.00, 1.00]');
+  }
+  const maxCalibrationAgeMs = raw['maxCalibrationAgeMs'];
+  if (hasTopMaxCalibrationAgeMs && (!isFiniteNumber(maxCalibrationAgeMs) || !Number.isSafeInteger(maxCalibrationAgeMs) || maxCalibrationAgeMs < 1)) {
+    failInvalid('maxCalibrationAgeMs must be a positive integer');
+  }
   const providerDefaults = DECISION_PROVIDER_DEFAULTS[provider as DecisionProviderKind];
-  const endpoint = raw['endpoint'] === undefined ? providerDefaults.endpoint : raw['endpoint'];
-  if (typeof endpoint !== 'string' || endpoint.trim().length === 0 || !/^https?:\/\//.test(endpoint)) {
+  const defaultEndpoint = provider === 'openai-compatible-fast' && openAiCompatibleFastOptions?.baseUrl !== undefined
+    ? resolveOpenAiChatCompletionsEndpoint(openAiCompatibleFastOptions.baseUrl)
+    : providerDefaults.endpoint;
+  const rawEndpoint = raw['endpoint'] === undefined ? defaultEndpoint : raw['endpoint'];
+  if (typeof rawEndpoint !== 'string' || rawEndpoint.trim().length === 0 || !/^https?:\/\//.test(rawEndpoint.trim())) {
     failInvalid('endpoint must be an http(s) URL string');
   }
+  const endpoint = provider === 'openai-compatible-fast'
+    ? validateOpenAiFastDirectEndpoint(rawEndpoint)
+    : rawEndpoint.trim();
   const model = raw['model'] === undefined ? providerDefaults.model : raw['model'];
   if (typeof model !== 'string' || model.trim().length === 0) failInvalid('model must be a non-empty string');
   const startluxOptions = raw['startluxOptions'] === undefined || raw['startluxOptions'] === null ? null : validateStartluxOptions(raw['startluxOptions']);
@@ -119,6 +257,11 @@ export function validateDecisionPolicy(input: unknown): DecisionPolicyConfig {
     model,
     startluxOptions,
     allowImages,
+    ...(hasOpenAiFastOpts ? { openAiCompatibleFastOptions } : {}),
+    ...(sanitizedTopCalibration !== undefined ? { calibrationEvidence: sanitizedTopCalibration.evidence } : {}),
+    ...(sanitizedTopCalibration?.malformedReason ? { calibrationEvidenceMalformedReason: sanitizedTopCalibration.malformedReason } : {}),
+    ...(hasTopMaxEce ? { maxEce: maxEce as number } : {}),
+    ...(hasTopMaxCalibrationAgeMs ? { maxCalibrationAgeMs: maxCalibrationAgeMs as number } : {}),
   }) as DecisionPolicyConfig;
 }
 
@@ -209,8 +352,8 @@ export function validateDecisionQuestions(questions: unknown, policy?: DecisionP
     if (type === 'box' && (policy === undefined || !policy.allowImages)) {
       failUnsupported('box primitive requires policy.allowImages === true');
     }
-    if (type === 'box' && policy !== undefined && policy.provider === 'openai-decisions') {
-      failUnsupported('box primitive is not supported on the openai-decisions provider');
+    if (type === 'box' && policy !== undefined && (policy.provider === 'openai-decisions' || policy.provider === 'openai-compatible-fast')) {
+      failUnsupported(`box primitive is not supported on the ${policy.provider} provider`);
     }
     const { id, prompt } = validateQuestionIdentity(entry, index);
     if (seen.has(id)) failSchema(`question id ${id} is duplicated`);
@@ -256,6 +399,7 @@ const ALLOWED_POLICY_KEYS = new Set([
   'enabled', 'disclosurePolicy', 'minConfidence', 'confirmThreshold',
   'hardDeadlineMs', 'maxAttempts', 'fallbackRole', 'onFallbackUnavailable',
   'provider', 'endpoint', 'model', 'startluxOptions', 'allowImages',
+  'openAiCompatibleFastOptions', 'calibrationEvidence', 'maxEce',
 ]);
 
 function decodePolicyText(bytes: Uint8Array): string {

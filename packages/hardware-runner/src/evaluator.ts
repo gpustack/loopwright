@@ -3581,6 +3581,8 @@ function parseTextAndPtxStaticInfo(rawText: string, fileName: string): {
   return { tokensAndLines, maxRegisters, maxSpillBytes };
 }
 
+const STAGE_A_AUDIT_TOOL_TIMEOUT_MS = 30_000;
+
 const defaultStageAAuditToolRunner: StageAAuditToolRunner = (
   _tool,
   executablePath,
@@ -3860,7 +3862,7 @@ export async function auditSealedStageAOutputs(
           if (!(await verifySealedInodeUnchanged('nm'))) break;
           try {
             const nmRes = await toolRunner('nm', resolvedNm, nmFlags, {
-              timeoutMs: 10_000,
+              timeoutMs: STAGE_A_AUDIT_TOOL_TIMEOUT_MS,
               maxOutputBytes: maxScanBytes,
               ...(options.signal !== undefined ? { signal: options.signal } : {}),
             });
@@ -3888,7 +3890,7 @@ export async function auditSealedStageAOutputs(
               resolvedCuobjdump,
               ['--dump-resource-usage', '--dump-elf-symbols', item.sealedFilePath],
               {
-                timeoutMs: 10_000,
+                timeoutMs: STAGE_A_AUDIT_TOOL_TIMEOUT_MS,
                 maxOutputBytes: maxScanBytes,
                 ...(options.signal !== undefined ? { signal: options.signal } : {}),
               },

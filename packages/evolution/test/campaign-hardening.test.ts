@@ -608,7 +608,7 @@ test('concurrent child evaluator never mutates process.env, preserves evo-parent
         workloadIds: ['cuda-default-workload'],
       },
       pollWaitMs: 50,
-      heartbeatIntervalMs: 50,
+      heartbeatIntervalMs: 250,
       requestTimeoutMs: 10_000,
       stageATimeoutMs: 45_000,
       stageBTimeoutMs: 45_000,

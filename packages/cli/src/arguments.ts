@@ -5,7 +5,7 @@ export type StepAction = 'next' | 'submit' | 'cancel';
 export type DigestAction = 'sync';
 export type SuiteAction = 'check' | 'resolve';
 export type RunnerAction = 'relay' | 'worker';
-export type EvolveAction = 'check' | 'run' | 'resume' | 'status' | 'inspect' | 'export' | 'import';
+export type EvolveAction = 'check' | 'run' | 'resume' | 'status' | 'inspect' | 'summary' | 'export' | 'import';
 export interface Arguments {
   readonly command: 'init' | 'check' | 'run' | 'resume' | 'reconcile' | 'status' | 'inspect' | 'closure' | 'app-serve' | 'step' | 'digest' | 'suite' | 'runner' | 'evolve';
   readonly stepAction?: StepAction;
@@ -90,6 +90,11 @@ const evolveRules: Record<EvolveAction, CommandRule> = {
     required: [],
     values: ['campaign', 'campaign-dir', 'root', 'island', 'individual'],
     flags: ['json'],
+  },
+  summary: {
+    required: ['out'],
+    values: ['campaign', 'campaign-dir', 'root', 'out'],
+    flags: ['overwrite', 'json'],
   },
   export: {
     required: ['out'],
@@ -340,7 +345,7 @@ export function parseArguments(argv: readonly string[]): Arguments {
     } else if (rawAction === 'run') {
       const stateAliases = ['state', 'campaign-dir', 'root'].filter(k => values.has(k));
       if (stateAliases.length !== 1) throw new UsageError();
-    } else if (rawAction === 'resume' || rawAction === 'status' || rawAction === 'inspect' || rawAction === 'export') {
+    } else if (rawAction === 'resume' || rawAction === 'status' || rawAction === 'inspect' || rawAction === 'summary' || rawAction === 'export') {
       const dirAliases = ['campaign', 'campaign-dir', 'root'].filter(k => values.has(k));
       if (dirAliases.length !== 1) throw new UsageError();
       if (rawAction === 'export' && flags.has('snapshot') && values.has('format')) throw new UsageError();

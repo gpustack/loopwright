@@ -1,11 +1,10 @@
 import { evaluateDecision, type DecisionRequestBase } from './router.js';
 import { isPlainObject } from './schema.js';
 import {
-  DECISION_ALLOWED_AUTHORITY_INTENTS,
+  assertDecisionAuthorityBoundary,
   DECISION_CASCADE_DEFAULT_REGRESSION_TOLERANCE,
   DECISION_EVOLUTION_MAX_METRICS,
   DECISION_EVOLUTION_MAX_TRACKS,
-  DECISION_FORBIDDEN_AUTHORITY_INTENTS,
   DECISION_NOVELTY_DEFAULT_SHINGLE_SIZE,
   DECISION_NOVELTY_DEFAULT_THRESHOLD,
   DECISION_NOVELTY_MAX_HISTORY_SLICES,
@@ -14,6 +13,7 @@ import {
   DECISION_NOVELTY_STATE_SLICE_CHARS,
   DecisionError,
 } from './types.js';
+export { assertDecisionAuthorityBoundary };
 import type {
   DecisionBoundPipeline, DecisionCapabilityResult, DecisionCapabilityTier, DecisionCascadeAction,
   DecisionCascadeEscalationInput, DecisionCascadeEscalationResult, DecisionCycleAlignmentResult,
@@ -23,18 +23,6 @@ import type {
   DecisionMutationNoveltyInput, DecisionMutationNoveltyResult, DecisionQuestion,
   DecisionSoftCompactionAdvisoryResult, DecisionSource, DecisionTaskMetadata,
 } from './types.js';
-
-/**
- * Non-delegable authority invariant (AC-4.1): only the five node intents are legal; any forbidden intent
- * or unknown intent fails closed with `DECISION_AUTHORITY_VIOLATION` and `authorityViolation: true`.
- */
-export function assertDecisionAuthorityBoundary(intent: string): void {
-  if (DECISION_ALLOWED_AUTHORITY_INTENTS.includes(intent)) return;
-  const forbidden = DECISION_FORBIDDEN_AUTHORITY_INTENTS.includes(intent)
-    ? `forbidden non-delegable authority intent "${intent}"`
-    : `unknown decision intent "${intent}"`;
-  throw new DecisionError('DECISION_AUTHORITY_VIOLATION', `${forbidden} must never be evaluated by the decision layer`, true);
-}
 
 function tokens(text: string): Set<string> {
   return new Set(text.toLowerCase().split(/[^a-z0-9]+/).map(token => token.replace(/s$/, '')).filter(token => token.length > 0));

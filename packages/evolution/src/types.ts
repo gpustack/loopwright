@@ -23,6 +23,9 @@ export const DISPATCH_MANIFEST_MAX_RULES = 64;
 
 export const SCRATCHPAD_MAX_BYTES = 16_384;
 export const CONTEXT_SLICE_MAX_BYTES = 32_768;
+export const MAX_WARM_START_SEEDS = 32;
+export const WARM_START_SEED_MAX_BYTES = CONTEXT_SLICE_MAX_BYTES;
+export const CAMPAIGN_SUMMARY_MAX_BYTES = 65_536;
 export const CAMPAIGN_CLOCK_MAX_DRIFT_MS = 1_000;
 export const CAMPAIGN_FORMAT_VERSION = 1 as const;
 export const CAMPAIGN_APPLICATION_ID = 0x4c574556;
@@ -41,6 +44,7 @@ export const EVOLUTION_ERROR_CODES = Object.freeze([
   'EVOLUTION_BUDGET_EXCEEDED',
   'TEAM_ENVELOPE_VIOLATION',
   'EXPORT_UNVERIFIED_FORBIDDEN',
+  'EVOLUTION_ATTESTED_BUNDLE_FORBIDDEN_IN_HOST_MODE',
   'ARTIFACT_INVALID',
   'ARTIFACT_MISSING',
   'SECRET_LEAK_DETECTED',
@@ -133,11 +137,35 @@ export interface EvolutionTeamSpec {
   readonly maxTeamSteps: number;
 }
 
+export type EvolutionEvaluationMode = 'benchmark-gate' | 'host-execution';
+
+export type WeightedBucketTargetScope = 'per_key' | 'joint_step';
+
+export interface WeightedBucketTargetSpec {
+  readonly scope: WeightedBucketTargetScope;
+  readonly metric: string;
+  readonly units: string;
+  readonly targetValue: number;
+  readonly weights: Readonly<Record<string, number>>;
+  readonly fallbackValues: Readonly<Record<string, number>>;
+  readonly requiredBucketIds: readonly string[];
+  readonly maxBucketValue?: number;
+}
+
+export interface EvolutionWarmStartSeed {
+  readonly id: string;
+  readonly sourcePath?: string;
+  readonly codeSliceCasDigest?: Digest;
+  readonly bucketId?: string;
+  readonly trackId?: string;
+}
+
 export interface EvolutionBudgetsSpec {
   readonly maxGenerations: number;
   readonly maxEvaluations: number;
   readonly maxConcurrentEvaluations: number;
   readonly targetRooflineHeadroom?: number;
+  readonly weightedBucketTarget?: WeightedBucketTargetSpec;
   readonly scratchpadIntervalGenerations: number;
 }
 
@@ -156,8 +184,10 @@ export interface EvolutionCampaignMetadata {
 export interface EvolutionCampaignSpec {
   readonly taskpack: string;
   readonly targetCellId: string;
+  readonly evaluationMode?: EvolutionEvaluationMode;
   readonly heldOutWorkloadId?: string;
   readonly tracks?: readonly string[];
+  readonly warmStartSeeds?: readonly EvolutionWarmStartSeed[];
   readonly stages: EvolutionStagesSpec;
   readonly population: EvolutionPopulationSpec;
   readonly sampling: EvolutionSamplingSpec;

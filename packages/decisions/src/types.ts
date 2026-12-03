@@ -12,6 +12,7 @@ export type DecisionErrorCode =
   | 'DECISION_DEADLINE_EXCEEDED'
   | 'DECISION_TRANSPORT_ERROR'
   | 'DECISION_BUDGET_EXCEEDED'
+  | 'DECISION_UNCALIBRATED'
   | 'DECISION_AUTHORITY_VIOLATION';
 
 /** Fail-closed decision-layer error; `authorityViolation` is true only for authority refusals. */
@@ -34,17 +35,62 @@ export type DecisionFallbackUnavailableAction = 'blocked' | 'deterministic_defau
 export type DecisionProviderKind =
   | 'typesafe-jev'
   | 'openai-decisions'
+  | 'openai-compatible-fast'
   | 'startlux-decision'
   | 'microsoft-decision'
   | 'perplexity-decider'
   | 'cloudflare-clef'
   | 'liquid-d1';
 
-/** Wire protocol families: keyed map questions/answers (`systemone`) vs positional arrays (`openai-decisions`). */
-export type DecisionWireDialect = 'systemone' | 'openai-decisions';
+/** Wire protocol families: keyed map (`systemone`), positional arrays (`openai-decisions`), or structured chat completions (`openai-chat-completions`). */
+export type DecisionWireDialect = 'systemone' | 'openai-decisions' | 'openai-chat-completions';
 
 export function getProviderDialect(provider: DecisionProviderKind): DecisionWireDialect {
-  return provider === 'openai-decisions' ? 'openai-decisions' : 'systemone';
+  if (provider === 'openai-decisions') return 'openai-decisions';
+  if (provider === 'openai-compatible-fast') return 'openai-chat-completions';
+  return 'systemone';
+}
+
+export const DECISION_DEFAULT_MAX_ECE = 0.08;
+
+/** Offline Expected Calibration Error (ECE) evidence gating calibrated model-backed decision providers. */
+export interface DecisionCalibrationEvidence {
+  readonly ece: number;
+  readonly sampleCount: number;
+  readonly evaluatedAt: string;
+  readonly corpusId?: string;
+  readonly reportDigest?: string;
+  readonly model?: string;
+}
+
+export type DecisionCalibrationStatus =
+  | 'calibrated'
+  | 'missing_evidence'
+  | 'malformed_evidence'
+  | 'stale_evidence'
+  | 'ece_exceeded'
+  | 'insufficient_samples'
+  | 'model_mismatch';
+
+/** Outcome of evaluating offline ECE calibration evidence against policy thresholds. */
+export interface DecisionCalibrationCheckResult {
+  readonly calibrated: boolean;
+  readonly status: DecisionCalibrationStatus;
+  readonly reason: string | null;
+  readonly ece: number | null;
+  readonly maxEce: number;
+  readonly sampleCount: number | null;
+}
+
+/** Configuration and offline calibration gating options for the `openai-compatible-fast` provider. */
+export interface DecisionOpenAiCompatibleFastOptions {
+  readonly baseUrl?: string;
+  readonly apiKeyEnv?: string;
+  readonly maxEce?: number;
+  readonly minSampleCount?: number;
+  readonly maxCalibrationAgeMs?: number;
+  readonly calibrationEvidence?: DecisionCalibrationEvidence | null;
+  readonly calibrationEvidenceMalformedReason?: string | null;
 }
 
 export interface DecisionStartluxOptions {
@@ -60,6 +106,7 @@ export interface DecisionStartluxOptions {
 export const DECISION_PROVIDER_DEFAULTS: Readonly<Record<DecisionProviderKind, { readonly endpoint: string; readonly model: string }>> = Object.freeze({
   'typesafe-jev': { endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-latest' },
   'openai-decisions': { endpoint: 'https://api.openai.com/v1/decisions', model: 'gpt-6-luna' },
+  'openai-compatible-fast': { endpoint: 'https://api.openai.com/v1/chat/completions', model: 'gpt-4o-mini' },
   'startlux-decision': { endpoint: 'https://api.bamboonode.dev/v1/systemone', model: 'startlux-decision-27b-autothink' },
   'microsoft-decision': { endpoint: 'https://models.inference.ai.azure.com/v1/systemone', model: 'microsoft-decision-1' },
   'perplexity-decider': { endpoint: 'https://api.perplexity.ai/v1/decisions', model: 'pplx-decider-v1.2' },
@@ -70,6 +117,7 @@ export const DECISION_PROVIDER_DEFAULTS: Readonly<Record<DecisionProviderKind, {
 export const DECISION_PROVIDER_API_KEY_ENV: Readonly<Record<DecisionProviderKind, readonly string[]>> = Object.freeze({
   'typesafe-jev': Object.freeze(['TYPESAFE_API_KEY']),
   'openai-decisions': Object.freeze(['OPENAI_API_KEY']),
+  'openai-compatible-fast': Object.freeze(['OPENAI_COMPATIBLE_FAST_API_KEY', 'OPENAI_API_KEY']),
   'startlux-decision': Object.freeze(['STARTLUX_API_KEY']),
   'microsoft-decision': Object.freeze(['MICROSOFT_DECISION_API_KEY', 'AZURE_API_KEY']),
   'perplexity-decider': Object.freeze(['PERPLEXITY_API_KEY']),
@@ -92,6 +140,11 @@ export interface DecisionPolicyConfig {
   readonly model: string;
   readonly startluxOptions: DecisionStartluxOptions | null;
   readonly allowImages: boolean;
+  readonly openAiCompatibleFastOptions?: DecisionOpenAiCompatibleFastOptions | null;
+  readonly calibrationEvidence?: DecisionCalibrationEvidence | null;
+  readonly calibrationEvidenceMalformedReason?: string | null;
+  readonly maxEce?: number;
+  readonly maxCalibrationAgeMs?: number;
 }
 
 export const DEFAULT_DECISION_POLICY: DecisionPolicyConfig = Object.freeze({
@@ -236,6 +289,7 @@ export type DecisionFallbackReason =
   | 'disclosure_violation'
   | 'invalid_response'
   | 'unsupported_primitive'
+  | 'uncalibrated_provider'
   | 'low_confidence'
   | null;
 
@@ -264,6 +318,7 @@ export interface DecisionEvaluation {
   readonly fallbackReason: DecisionFallbackReason;
   readonly transportCalls: number;
   readonly usage: DecisionUsage | null;
+  readonly calibration?: DecisionCalibrationCheckResult;
 }
 
 /** One speculative fan-out branch: a question plus its optional activation dependency. */
@@ -297,6 +352,13 @@ export interface DecisionTransportResponse {
 
 export interface DecisionTransport {
   send(request: DecisionTransportRequest): Promise<DecisionTransportResponse>;
+}
+
+/** Injectable Fetch signature compatible with global `fetch` for deterministic offline testing. */
+export type DecisionFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+export interface HttpDecisionTransportOptions {
+  readonly fetch?: DecisionFetch;
 }
 
 export interface DecisionClientOptions {
@@ -363,6 +425,20 @@ export const DECISION_ALLOWED_AUTHORITY_INTENTS: readonly string[] = Object.free
   'route_evolution_strategy',
   'advise_cascade_escalation',
 ]);
+
+/**
+ * Non-delegable authority invariant (AC-4.1): only the declared advisory intents are legal; any
+ * forbidden intent or unknown intent fails closed with `DECISION_AUTHORITY_VIOLATION` and
+ * `authorityViolation: true`.
+ */
+export function assertDecisionAuthorityBoundary(intent: unknown): void {
+  if (typeof intent === 'string' && DECISION_ALLOWED_AUTHORITY_INTENTS.includes(intent)) return;
+  const label = typeof intent === 'string' ? intent : String(intent);
+  const forbidden = typeof intent === 'string' && DECISION_FORBIDDEN_AUTHORITY_INTENTS.includes(intent)
+    ? `forbidden non-delegable authority intent "${label}"`
+    : `unknown decision intent "${label}"`;
+  throw new DecisionError('DECISION_AUTHORITY_VIOLATION', `${forbidden} must never be evaluated by the decision layer`, true);
+}
 
 export const DECISION_NOVELTY_DEFAULT_THRESHOLD = 0.85;
 export const DECISION_NOVELTY_DEFAULT_SHINGLE_SIZE = 3;

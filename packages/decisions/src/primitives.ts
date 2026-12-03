@@ -1,5 +1,6 @@
 import { DecisionError } from './types.js';
 import { isPlainObject } from './schema.js';
+import { formatOpenAiCompatibleFastRequest, parseOpenAiCompatibleFastResponse } from './openai-compatible-fast-wire.js';
 import type {
   DecisionBoxOutput, DecisionChoiceOutput, DecisionChoiceQuestion, DecisionImageAsset,
   DecisionNoulOutput, DecisionNoulQuestion, DecisionPolicyConfig, DecisionProviderUsage, DecisionQuestion,
@@ -73,6 +74,12 @@ function openaiQuestionWire(question: DecisionQuestion): unknown {
 export function formatProviderRequest(questions: readonly DecisionQuestion[], stateBody: string, policy: DecisionPolicyConfig, images: readonly DecisionImageAsset[] = []): string {
   if (images.length > 0 && (!policy.allowImages || policy.disclosurePolicy !== 'repo-approved-redacted-evidence')) {
     failDisclosure('image assets require policy.allowImages === true under the repo-approved-redacted-evidence disclosure policy');
+  }
+  if (policy.provider === 'openai-compatible-fast') {
+    if (images.length > 0) {
+      throw new DecisionError('DECISION_PRIMITIVE_UNSUPPORTED', 'image assets are not supported on the openai-compatible-fast provider');
+    }
+    return formatOpenAiCompatibleFastRequest(questions, stateBody, policy);
   }
   let state: unknown;
   try {
@@ -279,6 +286,9 @@ export interface ParsedProviderResponse {
  * violation fails closed with `DECISION_RESPONSE_INVALID`.
  */
 export function parseAndValidateProviderResponse(questions: readonly DecisionQuestion[], rawResponse: unknown, policy: DecisionPolicyConfig): ParsedProviderResponse {
+  if (policy.provider === 'openai-compatible-fast') {
+    return parseOpenAiCompatibleFastResponse(questions, rawResponse, policy);
+  }
   if (!isPlainObject(rawResponse)) failResponse('provider response must be a plain object');
   // Cloudflare Workers AI wraps payloads in `{ result: { answers|outputs, usage } }`; unwrap and merge usage.
   let effective: Record<string, unknown> = rawResponse;

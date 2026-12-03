@@ -49,5 +49,7 @@ export * from './sampler.js';
 export * from './scratchpad.js';
 export * from './bundle.js';
 export * from './snapshot.js';
+export * from './summary.js';
+export * from './host-evaluator.js';
 export * from './team-supervisor.js';
 export * from './campaign.js';
