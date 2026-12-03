@@ -100,7 +100,7 @@ async function makeCasTempDir(): Promise<string> {
   return mkdtemp(join(await realpath(baseTmp), 'lw-cas-'));
 }
 
-async function createRunHost(directory: string, input: PiOpenInput) {
+async function createRunHost(directory: string, input: PiOpenInput, leaseMs = 10_000) {
   const runtimeDir = join(directory, 'runtime');
   const artifactsDir = join(directory, 'artifacts');
   await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
@@ -110,7 +110,7 @@ async function createRunHost(directory: string, input: PiOpenInput) {
     directory: join(directory, 'state'),
     storeId: 'store-cas-1',
     lock: input.lock,
-    policy: { version: 1, leaseMs: 10_000, cost: 'observe_only' },
+    policy: { version: 1, leaseMs, cost: 'observe_only' },
     binding: {
       coreApiVersion: 'loopwright.dev/v1alpha1',
       hostVersion: 'test',
@@ -1436,7 +1436,7 @@ test('R2-9: wide flat directory checkpoint capture (512 sibling files) avoids O(
       restore: null,
     };
     const prepared = prepareInput(rawInput);
-    const { host, store, runtimeDir } = await createRunHost(dir, prepared);
+    const { host, store, runtimeDir } = await createRunHost(dir, prepared, task.spec.budgets.wallTimeMs);
     const candidateDir = join(runtimeDir, 'sdk-wide-1', 'candidate');
     await mkdir(join(runtimeDir, 'sdk-wide-1'), { recursive: true, mode: 0o700 });
     try {
