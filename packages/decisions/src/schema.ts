@@ -5,7 +5,12 @@ import { CST, isAlias, isMap, isScalar, isSeq, Lexer, parseDocument } from 'yaml
 import { DecisionError, DECISION_MAX_CRITERIA, DECISION_MAX_OPTIONS, DECISION_MAX_QUESTIONS, DECISION_MIN_CRITERIA,
   DECISION_POLICY_DOCUMENT_API_VERSION, DECISION_POLICY_MAX_BYTES,
   DECISION_PROVIDER_DEFAULTS, DEFAULT_DECISION_POLICY } from './types.js';
-import { evaluateCalibrationEvidence, resolveOpenAiChatCompletionsEndpoint } from './openai-compatible-fast-wire.js';
+import {
+  evaluateCalibrationEvidence,
+  isValidMaxEce,
+  resolveOpenAiChatCompletionsEndpoint,
+  validateOpenAiFastDirectEndpoint,
+} from './openai-compatible-fast-wire.js';
 import type {
   DecisionCalibrationEvidence, DecisionChoiceQuestion, DecisionDisclosurePolicy, DecisionFallbackUnavailableAction,
   DecisionNoulQuestion, DecisionOpenAiCompatibleFastOptions, DecisionPolicyConfig, DecisionProviderKind,
@@ -94,7 +99,7 @@ function validateOpenAiCompatibleFastOptions(raw: unknown): DecisionOpenAiCompat
   }
   const maxEce = raw['maxEce'];
   if (maxEce !== undefined) {
-    if (!isFiniteNumber(maxEce) || maxEce < 0 || maxEce > 1) {
+    if (!isValidMaxEce(maxEce)) {
       failInvalid('openAiCompatibleFastOptions.maxEce must be a finite number in [0.00, 1.00]');
     }
     out['maxEce'] = maxEce;
@@ -217,7 +222,7 @@ export function validateDecisionPolicy(input: unknown): DecisionPolicyConfig {
     ? sanitizeCalibrationEvidenceField(raw['calibrationEvidence'])
     : undefined;
   const maxEce = raw['maxEce'];
-  if (hasTopMaxEce && (!isFiniteNumber(maxEce) || maxEce < 0 || maxEce > 1)) {
+  if (hasTopMaxEce && !isValidMaxEce(maxEce)) {
     failInvalid('maxEce must be a finite number in [0.00, 1.00]');
   }
   const maxCalibrationAgeMs = raw['maxCalibrationAgeMs'];
@@ -228,10 +233,13 @@ export function validateDecisionPolicy(input: unknown): DecisionPolicyConfig {
   const defaultEndpoint = provider === 'openai-compatible-fast' && openAiCompatibleFastOptions?.baseUrl !== undefined
     ? resolveOpenAiChatCompletionsEndpoint(openAiCompatibleFastOptions.baseUrl)
     : providerDefaults.endpoint;
-  const endpoint = raw['endpoint'] === undefined ? defaultEndpoint : raw['endpoint'];
-  if (typeof endpoint !== 'string' || endpoint.trim().length === 0 || !/^https?:\/\//.test(endpoint)) {
+  const rawEndpoint = raw['endpoint'] === undefined ? defaultEndpoint : raw['endpoint'];
+  if (typeof rawEndpoint !== 'string' || rawEndpoint.trim().length === 0 || !/^https?:\/\//.test(rawEndpoint.trim())) {
     failInvalid('endpoint must be an http(s) URL string');
   }
+  const endpoint = provider === 'openai-compatible-fast'
+    ? validateOpenAiFastDirectEndpoint(rawEndpoint)
+    : rawEndpoint.trim();
   const model = raw['model'] === undefined ? providerDefaults.model : raw['model'];
   if (typeof model !== 'string' || model.trim().length === 0) failInvalid('model must be a non-empty string');
   const startluxOptions = raw['startluxOptions'] === undefined || raw['startluxOptions'] === null ? null : validateStartluxOptions(raw['startluxOptions']);

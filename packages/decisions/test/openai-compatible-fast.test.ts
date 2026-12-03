@@ -874,17 +874,39 @@ describe('openai-compatible-fast decision node and benchmark integration', () =>
     assert.equal(malformedPolicy.calibrationEvidence, null);
     assert.equal(typeof malformedPolicy.calibrationEvidenceMalformedReason, 'string');
 
-    // S1: optional maxCalibrationAgeMs enforces stale_evidence fail-closed
-    const staleAdapter = createOpenAiCompatibleFastAdapter({
-      baseUrl: 'http://127.0.0.1:8080/v1',
+    // S1: optional maxCalibrationAgeMs enforces stale_evidence fail-closed (both expired and future-dated) and updates dynamically via getter
+    let clockMs = Date.parse(VALID_CALIBRATION.evaluatedAt) + 10_000;
+    const dynamicAdapter = createOpenAiCompatibleFastAdapter({
+      endpoint: '  http://127.0.0.1:8080/v1/chat/completions  ',
       model: 'fast-advisory-model',
       apiKey: 'secret-token',
       calibrationEvidence: VALID_CALIBRATION,
       maxCalibrationAgeMs: 60_000,
-      now: () => Date.parse(VALID_CALIBRATION.evaluatedAt) + 120_000,
+      now: () => clockMs,
     });
-    assert.equal(staleAdapter.calibration.calibrated, false);
-    assert.equal(staleAdapter.calibration.status, 'stale_evidence');
+    assert.equal(dynamicAdapter.policy.endpoint, 'http://127.0.0.1:8080/v1/chat/completions');
+    assert.equal(dynamicAdapter.calibration.calibrated, true);
+    clockMs = Date.parse(VALID_CALIBRATION.evaluatedAt) + 120_000;
+    assert.equal(dynamicAdapter.calibration.calibrated, false);
+    assert.equal(dynamicAdapter.calibration.status, 'stale_evidence');
+    clockMs = Date.parse(VALID_CALIBRATION.evaluatedAt) - 10_000;
+    assert.equal(dynamicAdapter.calibration.calibrated, false);
+    assert.equal(dynamicAdapter.calibration.status, 'stale_evidence');
+
+    // R2-T1: direct endpoint rejects query parameters and embedded credentials
+    assert.throws(
+      () => createOpenAiCompatibleFastAdapter({
+        endpoint: 'https://gateway.example.com/v1/chat/completions?api_key=sk-secret',
+      }),
+      (error: unknown) => error instanceof DecisionError && error.code === 'DECISION_POLICY_INVALID',
+    );
+    assert.throws(
+      () => validateDecisionPolicy({
+        provider: 'openai-compatible-fast',
+        endpoint: 'https://user:pass@gateway.example.com/v1/chat/completions',
+      }),
+      (error: unknown) => error instanceof DecisionError && error.code === 'DECISION_POLICY_INVALID',
+    );
 
     // S9: parseOpenAiCompatibleFastResponse guards 1-criterion score questions against divide-by-zero
     const validPolicy = validateDecisionPolicy({

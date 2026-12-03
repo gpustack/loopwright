@@ -110,7 +110,6 @@ function describeFallbackReason(
  */
 export class OpenAiCompatibleFastDecisionAdapter {
   readonly #policy: DecisionPolicyConfig;
-  readonly #calibration: DecisionCalibrationCheckResult;
   readonly #transport: DecisionTransport;
   readonly #apiKey: string | undefined;
   readonly #now: (() => number) | undefined;
@@ -138,7 +137,7 @@ export class OpenAiCompatibleFastDecisionAdapter {
       }
       explicitEndpoint = config.endpoint.trim();
     } else if (config.endpoint !== undefined) {
-      explicitEndpoint = config.endpoint;
+      explicitEndpoint = config.endpoint.trim();
     }
     this.#policy = validateDecisionPolicy({
       enabled: config.enabled ?? true,
@@ -154,7 +153,6 @@ export class OpenAiCompatibleFastDecisionAdapter {
       onFallbackUnavailable: 'deterministic_default',
       openAiCompatibleFastOptions: fastOptions,
     });
-    this.#calibration = evaluatePolicyCalibrationGate(this.#policy, config.now);
     this.#transport = config.transport ?? new HttpDecisionTransport(
       config.fetch !== undefined ? { fetch: config.fetch } : {},
     );
@@ -167,7 +165,7 @@ export class OpenAiCompatibleFastDecisionAdapter {
   }
 
   get calibration(): DecisionCalibrationCheckResult {
-    return this.#calibration;
+    return evaluatePolicyCalibrationGate(this.#policy, this.#now);
   }
 
   async evaluate<T = unknown>(
@@ -187,7 +185,7 @@ export class OpenAiCompatibleFastDecisionAdapter {
       ...(this.#now !== undefined ? { now: this.#now } : {}),
       ...(request.fallback !== undefined ? { fallback: request.fallback } : {}),
     });
-    const calibration = evaluation.calibration ?? this.#calibration;
+    const calibration = evaluation.calibration ?? this.calibration;
     const usedModel = evaluation.source === 'jev' && evaluation.fallbackReason === null;
     const confidence: DecisionConfidenceZone = usedModel && evaluation.aggregateZone !== null
       ? evaluation.aggregateZone

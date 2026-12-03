@@ -74,6 +74,37 @@ function assertExactKeys(raw: Record<string, unknown>, expectedKeys: readonly st
   }
 }
 
+export function isValidMaxEce(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+/**
+ * Validate an explicit `http(s)` endpoint URL for `openai-compatible-fast`, rejecting embedded
+ * credentials and query parameters that could smuggle API keys into request URLs.
+ */
+export function validateOpenAiFastDirectEndpoint(endpoint: string): string {
+  if (typeof endpoint !== 'string' || endpoint.trim().length === 0) {
+    throw new DecisionError('DECISION_POLICY_INVALID', 'endpoint must be an http(s) URL string');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(endpoint.trim());
+  } catch {
+    throw new DecisionError('DECISION_POLICY_INVALID', 'endpoint must be a valid http(s) URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new DecisionError('DECISION_POLICY_INVALID', 'endpoint must use http or https protocol');
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new DecisionError('DECISION_POLICY_INVALID', 'endpoint must not embed credentials');
+  }
+  if (parsed.search.length > 0) {
+    throw new DecisionError('DECISION_POLICY_INVALID', 'endpoint must not carry query parameters; pass credentials via apiKey or apiKeyEnv');
+  }
+  parsed.hash = '';
+  return parsed.toString();
+}
+
 /**
  * Resolve an OpenAI-compatible `baseUrl` or full chat completions endpoint to a canonical
  * `http(s)://.../chat/completions` URL.
@@ -127,10 +158,8 @@ export function evaluateCalibrationEvidence(
   options: EvaluateCalibrationEvidenceOptions = {},
 ): DecisionCalibrationCheckResult {
   const rawMaxEce = options.maxEce ?? DECISION_DEFAULT_MAX_ECE;
-  const maxEce = typeof rawMaxEce === 'number' && Number.isFinite(rawMaxEce) && rawMaxEce >= 0 && rawMaxEce <= 1
-    ? rawMaxEce
-    : DECISION_DEFAULT_MAX_ECE;
-  if (typeof rawMaxEce !== 'number' || !Number.isFinite(rawMaxEce) || rawMaxEce < 0 || rawMaxEce > 1) {
+  const maxEce = isValidMaxEce(rawMaxEce) ? rawMaxEce : DECISION_DEFAULT_MAX_ECE;
+  if (!isValidMaxEce(rawMaxEce)) {
     return Object.freeze({
       calibrated: false,
       status: 'malformed_evidence',
@@ -229,11 +258,14 @@ export function evaluateCalibrationEvidence(
   const evaluatedAtMs = Date.parse(evaluatedAt);
   if (options.maxCalibrationAgeMs !== undefined) {
     const nowMs = (options.now ?? Date.now)();
-    if (!Number.isFinite(nowMs) || nowMs - evaluatedAtMs > options.maxCalibrationAgeMs) {
+    if (!Number.isFinite(nowMs) || evaluatedAtMs > nowMs || nowMs - evaluatedAtMs > options.maxCalibrationAgeMs) {
+      const detail = Number.isFinite(nowMs) && evaluatedAtMs > nowMs
+        ? `calibrationEvidence.evaluatedAt (${evaluatedAt}) is in the future relative to current clock`
+        : `calibrationEvidence.evaluatedAt (${evaluatedAt}) exceeds maxCalibrationAgeMs (${options.maxCalibrationAgeMs})`;
       return Object.freeze({
         calibrated: false,
         status: 'stale_evidence',
-        reason: `calibrationEvidence.evaluatedAt (${evaluatedAt}) exceeds maxCalibrationAgeMs (${options.maxCalibrationAgeMs})`,
+        reason: detail,
         ece,
         maxEce,
         sampleCount,
@@ -311,9 +343,7 @@ export function evaluatePolicyCalibrationGate(
   const minSampleCount = opts?.minSampleCount ?? 1;
   const maxCalibrationAgeMs = opts?.maxCalibrationAgeMs ?? policy.maxCalibrationAgeMs;
   if (malformedReason !== null) {
-    const normalizedMaxEce = typeof maxEce === 'number' && Number.isFinite(maxEce) && maxEce >= 0 && maxEce <= 1
-      ? maxEce
-      : DECISION_DEFAULT_MAX_ECE;
+    const normalizedMaxEce = isValidMaxEce(maxEce) ? maxEce : DECISION_DEFAULT_MAX_ECE;
     return Object.freeze({
       calibrated: false,
       status: 'malformed_evidence',
