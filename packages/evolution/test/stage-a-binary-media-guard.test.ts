@@ -47,6 +47,18 @@ function buildMinimalElfPayload(label = 'kernel_entry'): Buffer {
   return buf;
 }
 
+function buildMinimalPeCoffPayload(peOffset = 0x80): Buffer {
+  const buf = Buffer.alloc(peOffset + 24, 0);
+  buf[0] = 0x4d; // 'M'
+  buf[1] = 0x5a; // 'Z'
+  buf.writeUInt32LE(peOffset, 60); // e_lfanew
+  buf[peOffset] = 0x50; // 'P'
+  buf[peOffset + 1] = 0x45; // 'E'
+  buf[peOffset + 2] = 0x00;
+  buf[peOffset + 3] = 0x00;
+  return buf;
+}
+
 async function initGitRepo(root: string, files: Record<string, string>): Promise<string> {
   await mkdir(root, { recursive: true, mode: 0o700 });
   for (const [relPath, content] of Object.entries(files)) {
@@ -262,6 +274,70 @@ test('collectChildBenchmarkArtifacts rejects ELF magic unconditionally in host-e
     assert.equal(untypedRes.stageABlobs.length, 2);
     assert.equal(untypedRes.stageABlobs[0]!.name, 'kernel.cubin');
     assert.equal(untypedRes.stageABlobs[1]!.name, 'default-cubin.bin');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('collectChildBenchmarkArtifacts rejects Mach-O, Wasm, PE/COFF, CUDA fatbin, and Clang offload bundle magics in host-execution while allowing MZ plain text', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lw-stage-a-compiled-magic-')));
+  try {
+    const compiledPayloads: readonly { readonly name: string; readonly bytes: Buffer }[] = [
+      { name: 'macho32-be.bin', bytes: Buffer.from([0xfe, 0xed, 0xfa, 0xce, 0x00, 0x00]) },
+      { name: 'macho64-be.bin', bytes: Buffer.from([0xfe, 0xed, 0xfa, 0xcf, 0x00, 0x00]) },
+      { name: 'macho32-le.bin', bytes: Buffer.from([0xce, 0xfa, 0xed, 0xfe, 0x00, 0x00]) },
+      { name: 'macho64-le.bin', bytes: Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00]) },
+      { name: 'macho-fat.bin', bytes: Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00]) },
+      { name: 'kernel.wasm', bytes: Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]) },
+      { name: 'kernel.fatbin', bytes: Buffer.from([0x50, 0xed, 0x55, 0xba, 0x01, 0x00, 0x10, 0x00]) },
+      { name: 'offload.bundle', bytes: Buffer.concat([Buffer.from('__CLANG_OFFLOAD_BUNDLE__', 'ascii'), Buffer.alloc(16, 0)]) },
+      { name: 'kernel.dll', bytes: buildMinimalPeCoffPayload(0x80) },
+      { name: 'kernel-min.exe', bytes: buildMinimalPeCoffPayload(64) },
+    ];
+
+    for (let i = 0; i < compiledPayloads.length; i += 1) {
+      const payload = compiledPayloads[i]!;
+      for (const [mIdx, mediaType] of [undefined, 'text/plain'].entries()) {
+        const artDir = join(root, `compiled-${i}-${mIdx}`);
+        await writeBenchProofFixture(artDir, [
+          {
+            name: payload.name,
+            bytes: payload.bytes,
+            ...(mediaType !== undefined ? { mediaType } : {}),
+          },
+        ]);
+        await assert.rejects(
+          () => collectChildBenchmarkArtifacts(artDir, true, undefined, 'host-execution'),
+          (err: unknown) =>
+            err instanceof EvolutionError
+            && err.code === 'ARTIFACT_INVALID'
+            && err.path === `/verdict/outputArtifacts/${payload.name}`,
+          `expected ARTIFACT_INVALID for compiled magic "${payload.name}" (mediaType=${String(mediaType)})`,
+        );
+      }
+    }
+
+    // Plain text starting with "MZ" must NOT false-positive as PE/COFF (short text, >=64B text, and out-of-bounds e_lfanew)
+    const mzShortText = Buffer.from('MZ hello\n', 'utf8');
+    const mzLongText = Buffer.from(`MZ hello ${'x'.repeat(128)}\n`, 'utf8');
+    const mzOobLfanew = Buffer.alloc(64, 0x20);
+    mzOobLfanew[0] = 0x4d;
+    mzOobLfanew[1] = 0x5a;
+    mzOobLfanew.writeUInt32LE(0x0000_1000, 60);
+
+    const allowedDir = join(root, 'mz-plaintext-allowed');
+    await writeBenchProofFixture(allowedDir, [
+      { name: 'mz-short.txt', bytes: mzShortText, mediaType: 'text/plain' },
+      { name: 'mz-long.txt', bytes: mzLongText, mediaType: 'text/plain' },
+      { name: 'mz-oob.txt', bytes: mzOobLfanew, mediaType: 'text/plain' },
+    ]);
+    const allowedRes = await collectChildBenchmarkArtifacts(allowedDir, true, undefined, 'host-execution');
+    assert.equal(allowedRes.stageABlobs.length, 3);
+    assert.equal(allowedRes.outputArtifacts.length, 3);
+    assert.deepEqual(
+      allowedRes.stageABlobs.map(b => b.name),
+      ['mz-short.txt', 'mz-long.txt', 'mz-oob.txt'],
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

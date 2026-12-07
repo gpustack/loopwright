@@ -1486,12 +1486,48 @@ function normalizeStageAMediaType(mediaType: string): string {
   return base.trim().toLowerCase();
 }
 
-function hasElfMagic(bytes: Uint8Array): boolean {
-  return bytes.byteLength >= 4
-    && bytes[0] === 0x7f
-    && bytes[1] === 0x45
-    && bytes[2] === 0x4c
-    && bytes[3] === 0x46;
+const CLANG_OFFLOAD_BUNDLE_MAGIC: readonly number[] = Array.from(
+  Buffer.from('__CLANG_OFFLOAD_BUNDLE__', 'ascii'),
+);
+
+const COMPILED_BINARY_MAGIC_PREFIXES: readonly (readonly number[])[] = [
+  [0x7f, 0x45, 0x4c, 0x46], // ELF (\x7fELF)
+  [0x50, 0xed, 0x55, 0xba], // CUDA fatbin (0xba55ed50 LE)
+  [0xfe, 0xed, 0xfa, 0xce], // Mach-O 32-bit BE
+  [0xfe, 0xed, 0xfa, 0xcf], // Mach-O 64-bit BE
+  [0xce, 0xfa, 0xed, 0xfe], // Mach-O 32-bit LE
+  [0xcf, 0xfa, 0xed, 0xfe], // Mach-O 64-bit LE
+  [0xca, 0xfe, 0xba, 0xbe], // Mach-O universal / fat binary
+  [0x00, 0x61, 0x73, 0x6d], // WebAssembly (\0asm)
+  CLANG_OFFLOAD_BUNDLE_MAGIC,
+];
+
+function hasPrefixBytes(bytes: Uint8Array, prefix: readonly number[]): boolean {
+  if (bytes.byteLength < prefix.length) return false;
+  for (let i = 0; i < prefix.length; i += 1) {
+    if (bytes[i] !== prefix[i]) return false;
+  }
+  return true;
+}
+
+function hasPeCoffMagic(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 64 || bytes[0] !== 0x4d || bytes[1] !== 0x5a) {
+    return false;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const peOffset = view.getUint32(60, true);
+  if (peOffset > bytes.byteLength - 4) {
+    return false;
+  }
+  return bytes[peOffset] === 0x50
+    && bytes[peOffset + 1] === 0x45
+    && bytes[peOffset + 2] === 0x00
+    && bytes[peOffset + 3] === 0x00;
+}
+
+function hasCompiledBinaryMagic(bytes: Uint8Array): boolean {
+  return COMPILED_BINARY_MAGIC_PREFIXES.some(prefix => hasPrefixBytes(bytes, prefix))
+    || hasPeCoffMagic(bytes);
 }
 
 function assertStageAMediaTypeAllowed(name: string, mediaType: string | null | undefined): void {
@@ -1507,10 +1543,10 @@ function assertStageAMediaTypeAllowed(name: string, mediaType: string | null | u
 }
 
 function assertStageABytesAllowed(name: string, bytes: Uint8Array): void {
-  if (hasElfMagic(bytes)) {
+  if (hasCompiledBinaryMagic(bytes)) {
     throw new EvolutionError(
       'ARTIFACT_INVALID',
-      `Stage A CAS blob "${name}" contains raw ELF binary magic`,
+      `Stage A CAS blob "${name}" contains forbidden compiled binary magic`,
       `/verdict/outputArtifacts/${name}`,
     );
   }
