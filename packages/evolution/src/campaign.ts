@@ -1471,6 +1471,114 @@ async function readBoundedNullProtoJsonNoFollow(
   return parsed as Readonly<Record<string, NullProtoJson>>;
 }
 
+const FORBIDDEN_STAGE_A_BINARY_MEDIA_TYPES: ReadonlySet<string> = new Set([
+  'application/x-cubin',
+  'application/x-nvidia-cubin',
+  'application/x-hsaco',
+  'application/x-sharedlib',
+  'application/x-object',
+  'application/octet-stream',
+]);
+
+function normalizeStageAMediaType(mediaType: string): string {
+  const semiIdx = mediaType.indexOf(';');
+  const base = semiIdx === -1 ? mediaType : mediaType.slice(0, semiIdx);
+  return base.trim().toLowerCase();
+}
+
+const CLANG_OFFLOAD_BUNDLE_MAGIC: readonly number[] = Array.from(
+  Buffer.from('__CLANG_OFFLOAD_BUNDLE__', 'ascii'),
+);
+
+const COMPILED_BINARY_MAGIC_PREFIXES: readonly (readonly number[])[] = [
+  [0x7f, 0x45, 0x4c, 0x46], // ELF (\x7fELF)
+  [0x50, 0xed, 0x55, 0xba], // CUDA fatbin (0xba55ed50 LE)
+  [0xfe, 0xed, 0xfa, 0xce], // Mach-O 32-bit BE
+  [0xfe, 0xed, 0xfa, 0xcf], // Mach-O 64-bit BE
+  [0xce, 0xfa, 0xed, 0xfe], // Mach-O 32-bit LE
+  [0xcf, 0xfa, 0xed, 0xfe], // Mach-O 64-bit LE
+  [0xca, 0xfe, 0xba, 0xbe], // Mach-O universal / fat binary
+  [0x00, 0x61, 0x73, 0x6d], // WebAssembly (\0asm)
+  CLANG_OFFLOAD_BUNDLE_MAGIC,
+];
+
+function hasPrefixBytes(bytes: Uint8Array, prefix: readonly number[]): boolean {
+  if (bytes.byteLength < prefix.length) return false;
+  for (let i = 0; i < prefix.length; i += 1) {
+    if (bytes[i] !== prefix[i]) return false;
+  }
+  return true;
+}
+
+function hasPeCoffMagic(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 64 || bytes[0] !== 0x4d || bytes[1] !== 0x5a) {
+    return false;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const peOffset = view.getUint32(60, true);
+  if (peOffset > bytes.byteLength - 4) {
+    return false;
+  }
+  return bytes[peOffset] === 0x50
+    && bytes[peOffset + 1] === 0x45
+    && bytes[peOffset + 2] === 0x00
+    && bytes[peOffset + 3] === 0x00;
+}
+
+function hasCompiledBinaryMagic(bytes: Uint8Array): boolean {
+  return COMPILED_BINARY_MAGIC_PREFIXES.some(prefix => hasPrefixBytes(bytes, prefix))
+    || hasPeCoffMagic(bytes);
+}
+
+function assertStageAMediaTypeAllowed(name: string, mediaType: string | null | undefined): void {
+  if (typeof mediaType !== 'string') return;
+  const normalized = normalizeStageAMediaType(mediaType);
+  if (FORBIDDEN_STAGE_A_BINARY_MEDIA_TYPES.has(normalized)) {
+    throw new EvolutionError(
+      'ARTIFACT_INVALID',
+      `Stage A CAS blob "${name}" has forbidden binary media type "${normalized}"`,
+      `/verdict/outputArtifacts/${name}`,
+    );
+  }
+}
+
+function assertStageABytesAllowed(name: string, bytes: Uint8Array): void {
+  if (hasCompiledBinaryMagic(bytes)) {
+    throw new EvolutionError(
+      'ARTIFACT_INVALID',
+      `Stage A CAS blob "${name}" contains forbidden compiled binary magic`,
+      `/verdict/outputArtifacts/${name}`,
+    );
+  }
+}
+
+async function persistStageAOrOutputArtifacts(
+  store: EvolutionCampaignStore,
+  evaluationMode: EvolutionEvaluationMode,
+  stageABlobs: readonly StageABlobPayload[] | undefined,
+  outputArtifacts: readonly ArtifactRef[] | undefined,
+): Promise<ArtifactRef[]> {
+  const storedArtifacts: ArtifactRef[] = [];
+  if (stageABlobs !== undefined && stageABlobs.length > 0) {
+    for (const blob of stageABlobs) {
+      if (evaluationMode === 'host-execution') {
+        assertStageAMediaTypeAllowed(blob.name, blob.mediaType);
+        assertStageABytesAllowed(blob.name, blob.bytes);
+      }
+      const writtenBlob = await store.writeCasBlob(blob.bytes);
+      storedArtifacts.push({
+        name: blob.name,
+        digest: writtenBlob.digest,
+        byteLength: writtenBlob.byteLength,
+        ...(blob.mediaType !== undefined && blob.mediaType !== null ? { mediaType: blob.mediaType } : {}),
+      });
+    }
+  } else if (outputArtifacts !== undefined) {
+    storedArtifacts.push(...outputArtifacts);
+  }
+  return storedArtifacts;
+}
+
 /**
  * Safely collect and validate benchmark proof JSON, signed `responseBytes`, hardware telemetry,
  * and Stage A CAS blobs from a child controller run's `artifacts/` directory (`O_NOFOLLOW`, `nlink === 1`,
@@ -1480,6 +1588,7 @@ export async function collectChildBenchmarkArtifacts(
   artifactsDir: string,
   runSucceeded: boolean,
   scrubber: SecretScrubber = DEFAULT_CAMPAIGN_SCRUBBER,
+  evaluationMode: EvolutionEvaluationMode = 'benchmark-gate',
 ): Promise<CollectedChildBenchmarkArtifacts> {
   const dirStat = await lstat(artifactsDir).catch((err: NodeJS.ErrnoException) => {
     if (err.code === 'ENOENT') return null;
@@ -1628,12 +1737,18 @@ export async function collectChildBenchmarkArtifacts(
     if (verdictObj['outputArtifacts'] !== undefined && verdictObj['outputArtifacts'] !== null && runSucceeded) {
       const validatedRefs = parseArtifactRefsJson(verdictObj['outputArtifacts'] as unknown as readonly ArtifactRef[], '/verdict/outputArtifacts');
       for (const artRef of validatedRefs) {
+        if (evaluationMode === 'host-execution') {
+          assertStageAMediaTypeAllowed(artRef.name, artRef.mediaType);
+        }
         const casPath = await resolveCanonicalCasBlobPath(artifactsDir, artRef.digest.hex);
         const blobBytes = await readBoundedRegularBytesNoFollow(
           casPath,
           DEFAULT_MAX_CHILD_BLOB_BYTES,
           `/verdict/outputArtifacts/${artRef.name}`,
         );
+        if (evaluationMode === 'host-execution') {
+          assertStageABytesAllowed(artRef.name, blobBytes);
+        }
         if (blobBytes.byteLength !== artRef.byteLength) {
           throw new EvolutionError(
             'ARTIFACT_INVALID',
@@ -2065,7 +2180,12 @@ export function createControllerChildRunEvaluator(
       const terminalStatusLabel = tick.kind === 'result' ? tick.result.spec.status : 'incident';
 
       const artifactsDir = join(controllerRunRoot, runId, 'artifacts');
-      const collected = await collectChildBenchmarkArtifacts(artifactsDir, runSucceeded, scrubber);
+      const collected = await collectChildBenchmarkArtifacts(
+        artifactsDir,
+        runSucceeded,
+        scrubber,
+        proposal.manifest.spec.evaluationMode ?? 'benchmark-gate',
+      );
 
       let finalStatus: IndividualStatus;
       let failureReason: string | null = null;
@@ -2656,20 +2776,12 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
             if (evaluationMode !== 'host-execution' && evalOutcome.rawVerdictReceiptBytes !== undefined) {
               seedVrDigest = (await store.writeCasBlob(evalOutcome.rawVerdictReceiptBytes)).digest;
             }
-            const storedArtifacts: ArtifactRef[] = [];
-            if (evalOutcome.stageABlobs !== undefined && evalOutcome.stageABlobs.length > 0) {
-              for (const blob of evalOutcome.stageABlobs) {
-                const wb = await store.writeCasBlob(blob.bytes);
-                storedArtifacts.push({
-                  name: blob.name,
-                  digest: wb.digest,
-                  byteLength: wb.byteLength,
-                  ...(blob.mediaType !== undefined && blob.mediaType !== null ? { mediaType: blob.mediaType } : {}),
-                });
-              }
-            } else if (evalOutcome.outputArtifacts !== undefined) {
-              storedArtifacts.push(...evalOutcome.outputArtifacts);
-            }
+            const storedArtifacts = await persistStageAOrOutputArtifacts(
+              store,
+              evaluationMode,
+              evalOutcome.stageABlobs,
+              evalOutcome.outputArtifacts,
+            );
 
             const retainsInArchive = evalOutcome.status === 'passed' || evalOutcome.status === 'soft_passed';
             const nicheKey = retainsInArchive
@@ -3148,20 +3260,12 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
             verdictReceiptCasDigest = vrCas.digest;
           }
 
-          const storedArtifacts: ArtifactRef[] = [];
-          if (evalOutcome.stageABlobs !== undefined && evalOutcome.stageABlobs.length > 0) {
-            for (const blob of evalOutcome.stageABlobs) {
-              const writtenBlob = await store.writeCasBlob(blob.bytes);
-              storedArtifacts.push({
-                name: blob.name,
-                digest: writtenBlob.digest,
-                byteLength: writtenBlob.byteLength,
-                ...(blob.mediaType !== undefined && blob.mediaType !== null ? { mediaType: blob.mediaType } : {}),
-              });
-            }
-          } else if (evalOutcome.outputArtifacts !== undefined) {
-            storedArtifacts.push(...evalOutcome.outputArtifacts);
-          }
+          const storedArtifacts = await persistStageAOrOutputArtifacts(
+            store,
+            evaluationMode,
+            evalOutcome.stageABlobs,
+            evalOutcome.outputArtifacts,
+          );
 
           const retainsInArchive = finalStatus === 'passed' || finalStatus === 'soft_passed';
           const nicheKey = retainsInArchive
@@ -3610,20 +3714,12 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
         if (evaluationMode !== 'host-execution' && portfolioOutcome.rawVerdictReceiptBytes !== undefined) {
           vrDigest = (await store.writeCasBlob(portfolioOutcome.rawVerdictReceiptBytes)).digest;
         }
-        const storedPortfolioArts: ArtifactRef[] = [];
-        if (portfolioOutcome.stageABlobs !== undefined && portfolioOutcome.stageABlobs.length > 0) {
-          for (const blob of portfolioOutcome.stageABlobs) {
-            const wb = await store.writeCasBlob(blob.bytes);
-            storedPortfolioArts.push({
-              name: blob.name,
-              digest: wb.digest,
-              byteLength: wb.byteLength,
-              ...(blob.mediaType !== undefined && blob.mediaType !== null ? { mediaType: blob.mediaType } : {}),
-            });
-          }
-        } else if (portfolioOutcome.outputArtifacts !== undefined) {
-          storedPortfolioArts.push(...portfolioOutcome.outputArtifacts);
-        }
+        const storedPortfolioArts = await persistStageAOrOutputArtifacts(
+          store,
+          evaluationMode,
+          portfolioOutcome.stageABlobs,
+          portfolioOutcome.outputArtifacts,
+        );
 
         const portfolioNiche = portfolioOutcome.status === 'passed'
           ? computeNicheKey(population.nicheAxes, portfolioOutcome.metrics, portfolioOutcome.hardwareDiagnostics)

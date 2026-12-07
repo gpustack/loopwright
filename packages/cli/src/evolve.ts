@@ -958,7 +958,12 @@ export function createCliEvolutionEvaluator(options: {
 
       const runSucceeded = cycleStatus === 'completed';
       const artifactsDir = join(runRoot, attemptRunId, 'artifacts');
-      const collected = await evolution.collectChildBenchmarkArtifacts(artifactsDir, runSucceeded, coreScrubber);
+      const collected = await evolution.collectChildBenchmarkArtifacts(
+        artifactsDir,
+        runSucceeded,
+        coreScrubber,
+        proposal.manifest.spec.evaluationMode ?? 'benchmark-gate',
+      );
 
       let finalStatus: IndividualStatus;
       let failureReason: string | null = null;
