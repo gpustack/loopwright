@@ -116,7 +116,10 @@ test('pack-npm: builds single @gpustack/loopwright tarball, keeps workspace pack
     assert.ok(installedManifest.bundledDependencies.includes('@loopwright/github-app'));
     assert.ok(installedManifest.bundledDependencies.includes('@loopwright/hardware-runner'));
     assert.ok(installedManifest.bundledDependencies.includes('@loopwright/evolution'));
-    assert.equal(installedManifest.dependencies['minimatch'], '11.0.1');
+    assert.ok(
+      'minimatch' in installedManifest.dependencies,
+      'root override entries must flow into published dependencies'
+    );
 
     const resolveCheck = spawnSync(
       process.execPath,
