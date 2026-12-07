@@ -1473,8 +1473,10 @@ async function readBoundedNullProtoJsonNoFollow(
 
 const FORBIDDEN_STAGE_A_BINARY_MEDIA_TYPES: ReadonlySet<string> = new Set([
   'application/x-cubin',
+  'application/x-nvidia-cubin',
   'application/x-hsaco',
   'application/x-sharedlib',
+  'application/x-object',
   'application/octet-stream',
 ]);
 
@@ -1504,14 +1506,8 @@ function assertStageAMediaTypeAllowed(name: string, mediaType: string | null | u
   }
 }
 
-function assertStageABytesAllowed(
-  name: string,
-  bytes: Uint8Array,
-  mediaType: string | null | undefined,
-  rejectUntypedElf: boolean,
-): void {
-  const hasExplicitMediaType = mediaType !== undefined && mediaType !== null;
-  if ((rejectUntypedElf || hasExplicitMediaType) && hasElfMagic(bytes)) {
+function assertStageABytesAllowed(name: string, bytes: Uint8Array): void {
+  if (hasElfMagic(bytes)) {
     throw new EvolutionError(
       'ARTIFACT_INVALID',
       `Stage A CAS blob "${name}" contains raw ELF binary magic`,
@@ -1531,7 +1527,7 @@ async function persistStageAOrOutputArtifacts(
     for (const blob of stageABlobs) {
       if (evaluationMode === 'host-execution') {
         assertStageAMediaTypeAllowed(blob.name, blob.mediaType);
-        assertStageABytesAllowed(blob.name, blob.bytes, blob.mediaType, true);
+        assertStageABytesAllowed(blob.name, blob.bytes);
       }
       const writtenBlob = await store.writeCasBlob(blob.bytes);
       storedArtifacts.push({
@@ -1556,6 +1552,7 @@ export async function collectChildBenchmarkArtifacts(
   artifactsDir: string,
   runSucceeded: boolean,
   scrubber: SecretScrubber = DEFAULT_CAMPAIGN_SCRUBBER,
+  evaluationMode: EvolutionEvaluationMode = 'benchmark-gate',
 ): Promise<CollectedChildBenchmarkArtifacts> {
   const dirStat = await lstat(artifactsDir).catch((err: NodeJS.ErrnoException) => {
     if (err.code === 'ENOENT') return null;
@@ -1704,14 +1701,18 @@ export async function collectChildBenchmarkArtifacts(
     if (verdictObj['outputArtifacts'] !== undefined && verdictObj['outputArtifacts'] !== null && runSucceeded) {
       const validatedRefs = parseArtifactRefsJson(verdictObj['outputArtifacts'] as unknown as readonly ArtifactRef[], '/verdict/outputArtifacts');
       for (const artRef of validatedRefs) {
-        assertStageAMediaTypeAllowed(artRef.name, artRef.mediaType);
+        if (evaluationMode === 'host-execution') {
+          assertStageAMediaTypeAllowed(artRef.name, artRef.mediaType);
+        }
         const casPath = await resolveCanonicalCasBlobPath(artifactsDir, artRef.digest.hex);
         const blobBytes = await readBoundedRegularBytesNoFollow(
           casPath,
           DEFAULT_MAX_CHILD_BLOB_BYTES,
           `/verdict/outputArtifacts/${artRef.name}`,
         );
-        assertStageABytesAllowed(artRef.name, blobBytes, artRef.mediaType, false);
+        if (evaluationMode === 'host-execution') {
+          assertStageABytesAllowed(artRef.name, blobBytes);
+        }
         if (blobBytes.byteLength !== artRef.byteLength) {
           throw new EvolutionError(
             'ARTIFACT_INVALID',
@@ -2143,7 +2144,12 @@ export function createControllerChildRunEvaluator(
       const terminalStatusLabel = tick.kind === 'result' ? tick.result.spec.status : 'incident';
 
       const artifactsDir = join(controllerRunRoot, runId, 'artifacts');
-      const collected = await collectChildBenchmarkArtifacts(artifactsDir, runSucceeded, scrubber);
+      const collected = await collectChildBenchmarkArtifacts(
+        artifactsDir,
+        runSucceeded,
+        scrubber,
+        proposal.manifest.spec.evaluationMode ?? 'benchmark-gate',
+      );
 
       let finalStatus: IndividualStatus;
       let failureReason: string | null = null;

@@ -122,10 +122,12 @@ async function writeBenchProofFixture(
 ): Promise<void> {
   await mkdir(join(artifactsDir, 'blobs', 'sha256'), { recursive: true, mode: 0o700 });
   const refs: ArtifactRef[] = [];
+  const writtenDigests = new Set<string>();
   for (const item of outputArtifacts) {
     const digest = sha256Digest(item.bytes);
-    if (item.writeCasBlob !== false) {
+    if (item.writeCasBlob !== false && !writtenDigests.has(digest.hex)) {
       await writeFile(join(artifactsDir, 'blobs', 'sha256', digest.hex), item.bytes, { mode: 0o400 });
+      writtenDigests.add(digest.hex);
     }
     refs.push({
       name: item.name,
@@ -151,17 +153,21 @@ async function writeBenchProofFixture(
   );
 }
 
-test('collectChildBenchmarkArtifacts rejects forbidden binary media types (including normalized variants) BEFORE reading CAS blobs', async () => {
+test('collectChildBenchmarkArtifacts rejects all 6 forbidden binary media types in host-execution BEFORE CAS read, while allowing application/octet-stream in benchmark-gate mode', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'lw-stage-a-media-guard-')));
   try {
     const cases: readonly { readonly name: string; readonly mediaType: string }[] = [
       { name: 'kernel.cubin', mediaType: 'application/x-cubin' },
+      { name: 'nv-kernel.cubin', mediaType: 'application/x-nvidia-cubin' },
       { name: 'kernel.hsaco', mediaType: 'application/x-hsaco' },
       { name: 'plugin.so', mediaType: 'application/x-sharedlib' },
+      { name: 'kernel.o', mediaType: 'application/x-object' },
       { name: 'blob.bin', mediaType: 'application/octet-stream' },
       { name: 'upper_cubin.bin', mediaType: '  APPLICATION/X-CUBIN ; charset=binary ' },
+      { name: 'upper_nv_cubin.bin', mediaType: '  Application/X-Nvidia-Cubin ; arch=sm_90 ' },
       { name: 'upper_hsaco.bin', mediaType: 'Application/X-Hsaco;version=5' },
       { name: 'param_so.bin', mediaType: 'APPLICATION/X-SHAREDLIB; foo=bar' },
+      { name: 'param_obj.bin', mediaType: ' Application/X-Object ; abi=elf64 ' },
       { name: 'param_octet.bin', mediaType: ' application/octet-stream;charset=utf-8' },
     ];
 
@@ -178,7 +184,7 @@ test('collectChildBenchmarkArtifacts rejects forbidden binary media types (inclu
         },
       ]);
       await assert.rejects(
-        () => collectChildBenchmarkArtifacts(artDir, true),
+        () => collectChildBenchmarkArtifacts(artDir, true, undefined, 'host-execution'),
         (err: unknown) =>
           err instanceof EvolutionError
           && err.code === 'ARTIFACT_INVALID'
@@ -186,35 +192,53 @@ test('collectChildBenchmarkArtifacts rejects forbidden binary media types (inclu
         `expected ARTIFACT_INVALID for mediaType "${c.mediaType}"`,
       );
     }
+
+    // Generic benchmark-gate.v1 consumers emitting application/octet-stream (Loopwright's default) must work
+    const bgDir = join(root, 'benchmark-gate-octet');
+    const elfBytes = buildMinimalElfPayload('benchmark_gate_cubin');
+    const rawBytes = Buffer.from([0x01, 0x02, 0x03, 0x04]);
+    await writeBenchProofFixture(bgDir, [
+      { name: 'kernel.cubin', bytes: elfBytes, mediaType: 'application/octet-stream' },
+      { name: 'telemetry.bin', bytes: rawBytes, mediaType: 'application/octet-stream' },
+      { name: 'nv.cubin', bytes: elfBytes, mediaType: 'application/x-nvidia-cubin' },
+      { name: 'module.o', bytes: elfBytes, mediaType: 'application/x-object' },
+    ]);
+    for (const bgMode of [undefined, 'benchmark-gate'] as const) {
+      const bgRes = await collectChildBenchmarkArtifacts(bgDir, true, undefined, bgMode);
+      assert.equal(bgRes.stageABlobs.length, 4);
+      assert.equal(bgRes.outputArtifacts.length, 4);
+      assert.equal(bgRes.stageABlobs[0]!.mediaType, 'application/octet-stream');
+      assert.equal(bgRes.stageABlobs[1]!.mediaType, 'application/octet-stream');
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('collectChildBenchmarkArtifacts rejects ELF magic disguised with text/json media types while allowing valid text/json and untyped benchmark-gate blobs', async () => {
+test('collectChildBenchmarkArtifacts rejects ELF magic unconditionally in host-execution while allowing valid text/json and benchmark-gate blobs', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'lw-stage-a-elf-guard-')));
   try {
     const elfBytes = buildMinimalElfPayload('disguised_kernel');
-    for (const [idx, disguisedType] of ['text/plain', 'application/json', 'text/plain; charset=utf-8'].entries()) {
-      const artDir = join(root, `disguised-${idx}`);
+    for (const [idx, mediaType] of [undefined, null, 'text/plain', 'application/json', 'text/plain; charset=utf-8'].entries()) {
+      const artDir = join(root, `host-elf-${idx}`);
       await writeBenchProofFixture(artDir, [
         {
-          name: `disguised-${idx}.json`,
+          name: `elf-${idx}.json`,
           bytes: elfBytes,
-          mediaType: disguisedType,
+          ...(mediaType !== undefined ? { mediaType } : {}),
         },
       ]);
       await assert.rejects(
-        () => collectChildBenchmarkArtifacts(artDir, true),
+        () => collectChildBenchmarkArtifacts(artDir, true, undefined, 'host-execution'),
         (err: unknown) =>
           err instanceof EvolutionError
           && err.code === 'ARTIFACT_INVALID'
-          && err.path === `/verdict/outputArtifacts/disguised-${idx}.json`,
-        `expected ARTIFACT_INVALID for ELF disguised as "${disguisedType}"`,
+          && err.path === `/verdict/outputArtifacts/elf-${idx}.json`,
+        `expected ARTIFACT_INVALID for ELF in host-execution with mediaType "${String(mediaType)}"`,
       );
     }
 
-    // Valid text/JSON artifacts continue to pass into stageABlobs
+    // Valid text/JSON artifacts continue to pass into stageABlobs in host-execution mode
     const validDir = join(root, 'valid-text-json');
     const jsonBytes = Buffer.from('{"audit":"ok","registers":32}\n', 'utf8');
     const txtBytes = Buffer.from('ptxas info: 0 bytes spill\n', 'utf8');
@@ -222,20 +246,22 @@ test('collectChildBenchmarkArtifacts rejects ELF magic disguised with text/json 
       { name: 'audit-report.json', bytes: jsonBytes, mediaType: 'application/json; charset=utf-8' },
       { name: 'compile.log', bytes: txtBytes, mediaType: 'text/plain' },
     ]);
-    const validRes = await collectChildBenchmarkArtifacts(validDir, true);
+    const validRes = await collectChildBenchmarkArtifacts(validDir, true, undefined, 'host-execution');
     assert.equal(validRes.stageABlobs.length, 2);
     assert.equal(validRes.outputArtifacts.length, 2);
     assert.equal(validRes.stageABlobs[0]!.name, 'audit-report.json');
     assert.equal(validRes.stageABlobs[1]!.name, 'compile.log');
 
-    // Existing benchmark-gate.v1 path: untyped (mediaType undefined) ELF blob remains allowed
+    // Existing benchmark-gate.v1 path: untyped and octet-stream ELF blobs remain allowed
     const untypedDir = join(root, 'untyped-benchmark-gate');
     await writeBenchProofFixture(untypedDir, [
       { name: 'kernel.cubin', bytes: elfBytes },
+      { name: 'default-cubin.bin', bytes: elfBytes, mediaType: 'application/octet-stream' },
     ]);
     const untypedRes = await collectChildBenchmarkArtifacts(untypedDir, true);
-    assert.equal(untypedRes.stageABlobs.length, 1);
+    assert.equal(untypedRes.stageABlobs.length, 2);
     assert.equal(untypedRes.stageABlobs[0]!.name, 'kernel.cubin');
+    assert.equal(untypedRes.stageABlobs[1]!.name, 'default-cubin.bin');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -281,10 +307,21 @@ test('host-execution mode rejects binary or ELF stageABlobs unconditionally whil
     });
 
     const elfBytes = buildMinimalElfPayload('host_cubin');
-    const elfDigest = sha256Digest(elfBytes);
 
-    // 1. Seed path: host-execution rejects stageABlobs carrying untyped ELF magic or forbidden binary mediaType
-    for (const [idx, mediaType] of [undefined, 'application/x-cubin', 'text/plain'].entries()) {
+    // 1. Seed path: host-execution rejects stageABlobs carrying untyped ELF magic or any of the 6 forbidden binary mediaTypes
+    for (const [idx, mediaType] of [
+      undefined,
+      'application/x-cubin',
+      'application/x-nvidia-cubin',
+      'application/x-hsaco',
+      'application/x-sharedlib',
+      'application/x-object',
+      'application/octet-stream',
+      'text/plain',
+    ].entries()) {
+      const badBytes = mediaType === undefined || mediaType === 'text/plain'
+        ? elfBytes
+        : Buffer.from('not-elf', 'utf8');
       const badEvaluator = async (proposal: CandidateEvaluationProposal): Promise<CandidateEvaluationResult> => ({
         status: 'passed',
         codeSlice: proposal.proposedCodeSlice ?? 'def op(x):\n    return x\n',
@@ -294,9 +331,9 @@ test('host-execution mode rejects binary or ELF stageABlobs unconditionally whil
         childRunRelPath: `runs/${proposal.individualId}`,
         stageABlobs: [{
           name: 'bad.cubin',
-          bytes: elfBytes,
-          digest: elfDigest,
-          byteLength: elfBytes.byteLength,
+          bytes: badBytes,
+          digest: sha256Digest(badBytes),
+          byteLength: badBytes.byteLength,
           ...(mediaType !== undefined ? { mediaType } : {}),
         }],
       });
@@ -313,7 +350,7 @@ test('host-execution mode rejects binary or ELF stageABlobs unconditionally whil
       );
     }
 
-    // 2. Generation path (no warmStartSeeds): host-execution rejects untyped ELF in stageABlobs
+    // 2. Generation path (no warmStartSeeds): host-execution rejects normalized forbidden binary mediaType and untyped ELF in stageABlobs
     const noSeedManifest = parseEvolutionCampaignDocument({
       ...manifest,
       spec: {
@@ -321,36 +358,45 @@ test('host-execution mode rejects binary or ELF stageABlobs unconditionally whil
         warmStartSeeds: [],
       },
     });
-    await assert.rejects(
-      () => runEvolutionCampaign({
-        campaignRoot: join(root, 'camp-bad-gen'),
-        campaignId: 'camp-bad-gen',
-        manifest: noSeedManifest,
-        repositoryRoot: repoDir,
-        baseRevision: revision,
-        evaluator: async (proposal): Promise<CandidateEvaluationResult> => ({
-          status: 'passed',
-          codeSlice: 'def op(x):\n    return x + 1\n',
-          metrics: { latency_us: 10 },
-          bucketMetrics: [{ bucketId: 'b0', dimensions: {}, metrics: { latency_us: 10, parity_ok: 1 } }],
-          evidenceDigest: sha256Digest(`ev-gen-${proposal.individualId}`),
-          childRunRelPath: `runs/${proposal.individualId}`,
-          stageABlobs: [{
-            name: 'gen.hsaco',
-            bytes: Buffer.from('not-elf', 'utf8'),
-            digest: sha256Digest('not-elf'),
-            byteLength: 7,
-            mediaType: 'APPLICATION/X-HSACO; abi=5',
-          }],
+    for (const [idx, genBlob] of [
+      { name: 'gen.hsaco', bytes: Buffer.from('not-elf', 'utf8'), mediaType: 'APPLICATION/X-HSACO; abi=5' },
+      { name: 'gen.cubin', bytes: Buffer.from('not-elf', 'utf8'), mediaType: ' Application/X-Nvidia-Cubin ; sm=90 ' },
+      { name: 'gen.o', bytes: Buffer.from('not-elf', 'utf8'), mediaType: 'APPLICATION/X-OBJECT' },
+      { name: 'gen.elf', bytes: elfBytes },
+    ].entries()) {
+      await assert.rejects(
+        () => runEvolutionCampaign({
+          campaignRoot: join(root, `camp-bad-gen-${idx}`),
+          campaignId: `camp-bad-gen-${idx}`,
+          manifest: noSeedManifest,
+          repositoryRoot: repoDir,
+          baseRevision: revision,
+          evaluator: async (proposal): Promise<CandidateEvaluationResult> => ({
+            status: 'passed',
+            codeSlice: 'def op(x):\n    return x + 1\n',
+            metrics: { latency_us: 10 },
+            bucketMetrics: [{ bucketId: 'b0', dimensions: {}, metrics: { latency_us: 10, parity_ok: 1 } }],
+            evidenceDigest: sha256Digest(`ev-gen-${proposal.individualId}`),
+            childRunRelPath: `runs/${proposal.individualId}`,
+            stageABlobs: [{
+              name: genBlob.name,
+              bytes: genBlob.bytes,
+              digest: sha256Digest(genBlob.bytes),
+              byteLength: genBlob.bytes.byteLength,
+              ...(genBlob.mediaType !== undefined ? { mediaType: genBlob.mediaType } : {}),
+            }],
+          }),
         }),
-      }),
-      (err: unknown) => err instanceof EvolutionError && err.code === 'ARTIFACT_INVALID',
-    );
+        (err: unknown) => err instanceof EvolutionError && err.code === 'ARTIFACT_INVALID',
+      );
+    }
 
     // 3. Digest-only HostExecutionDispatchOutcome.outputArtifacts continues to work cleanly without copying binary blobs
     const cubinDigest = sha256Digest(elfBytes);
     const hsacoBytes = buildMinimalElfPayload('host_hsaco');
     const hsacoDigest = sha256Digest(hsacoBytes);
+    const objBytes = buildMinimalElfPayload('host_obj');
+    const objDigest = sha256Digest(objBytes);
     const hostEval = new HostExecutionEvaluator({
       metricBounds: { latency_us: { minExclusive: 0, max: 10_000 } },
       requireParityPass: true,
@@ -373,8 +419,9 @@ test('host-execution mode rejects binary or ELF stageABlobs unconditionally whil
           metrics: { latency_us: 11.2, parity_ok: 1 },
         }],
         outputArtifacts: [
-          { name: 'kernel.cubin', digest: cubinDigest, byteLength: elfBytes.byteLength, mediaType: 'application/x-cubin' },
+          { name: 'kernel.cubin', digest: cubinDigest, byteLength: elfBytes.byteLength, mediaType: 'application/x-nvidia-cubin' },
           { name: 'kernel.hsaco', digest: hsacoDigest, byteLength: hsacoBytes.byteLength, mediaType: 'application/x-hsaco' },
+          { name: 'kernel.o', digest: objDigest, byteLength: objBytes.byteLength, mediaType: 'application/x-object' },
         ],
       }),
     });
@@ -392,14 +439,16 @@ test('host-execution mode rejects binary or ELF stageABlobs unconditionally whil
       const individuals = await goodRes.store.listIndividuals('camp-good-digest-only');
       assert.ok(individuals.length >= 1);
       for (const ind of individuals) {
-        assert.equal(ind.outputArtifacts.length, 2);
+        assert.equal(ind.outputArtifacts.length, 3);
         assert.equal(ind.outputArtifacts[0]!.digest.hex, cubinDigest.hex);
         assert.equal(ind.outputArtifacts[1]!.digest.hex, hsacoDigest.hex);
+        assert.equal(ind.outputArtifacts[2]!.digest.hex, objDigest.hex);
       }
 
       // Confirm binary blobs were NOT copied into campaign CAS
       await assert.rejects(() => goodRes.store.readCasBlob(cubinDigest.hex));
       await assert.rejects(() => goodRes.store.readCasBlob(hsacoDigest.hex));
+      await assert.rejects(() => goodRes.store.readCasBlob(objDigest.hex));
 
       // Snapshot export & verification succeeds without copying binary blobs into snapshot members
       const snapDir = join(root, 'snapshot-digest-only');
