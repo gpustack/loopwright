@@ -18,6 +18,7 @@ import {
   runGitHubActionEntrypoint,
   startLocalCommandGateServer,
   startNativePullRequestPublisherServer,
+  type TurnkeyActionEntrypointResult,
 } from '../src/index.js';
 import {
   applyCarryDeltaToEffectiveBaseline,
@@ -4651,6 +4652,274 @@ spec:
       assert.equal(invalidRefRes.kind, 'blocked');
       assert.equal(invalidRefRes.reason, 'ACTION_INPUT_INVALID');
       assert.equal((invalidRefRes.detail ?? '').includes(secretVal), false, 'invalid base-revision error must scrub secrets');
+    } finally {
+      await openAiServer?.close();
+      await githubServer?.close();
+      await rm(work, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks stale replayed trigger events at intake with TARGET_MISMATCH before GitHub API, preflight, or model calls while preserving source-revision === HEAD parity and comment/non-git paths', async () => {
+    const work = await realpath(await mkdtemp(join(tmpdir(), 'lw-trigger-head-guard-')));
+    let githubHits = 0;
+    let llmHits = 0;
+    let openAiServer: Awaited<ReturnType<typeof startHttpServer>> | undefined;
+    let githubServer: Awaited<ReturnType<typeof startHttpServer>> | undefined;
+
+    try {
+      const repo = join(work, 'repo');
+      const runRoot = join(work, 'runs');
+      const preflightMarker = join(work, 'preflight-ran.txt');
+      await mkdir(runRoot, { recursive: true, mode: 0o700 });
+      await chmod(runRoot, 0o700);
+      await mkdir(join(repo, '.auto-sync', 'prompts'), { recursive: true });
+      await mkdir(join(repo, '.auto-sync', 'scripts'), { recursive: true });
+      await mkdir(join(repo, 'pack'), { recursive: true });
+      await git(repo, ['init', '-b', 'main']);
+
+      openAiServer = await startHttpServer(async (_req, res) => {
+        llmHits += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'gpt-4.1-mini' }] }));
+      });
+
+      githubServer = await startHttpServer(async (_req, res) => {
+        githubHits += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 9202, full_name: 'acme/repo' }));
+      });
+
+      await writeFile(join(repo, '.auto-sync', 'prompts', 'instructions.md'), 'Guard trigger HEAD.\n');
+      await writeFile(
+        join(repo, '.auto-sync', 'scripts', 'preflight.sh'),
+        `#!/usr/bin/env bash\nset -euo pipefail\necho ran > ${JSON.stringify(preflightMarker)}\nprintf '{"disposition":"candidate"}' > "$LOOPWRIGHT_PREFLIGHT_OUT"\n`,
+      );
+      await chmod(join(repo, '.auto-sync', 'scripts', 'preflight.sh'), 0o755);
+      await writeFile(join(repo, 'pack', 'proposal.json'), `${JSON.stringify({ schema_version: 1, version: '1.0.0' })}\n`);
+      await writeFile(join(repo, '.auto-sync', 'taskpack.yaml'), `apiVersion: loopwright.dev/v1alpha1
+kind: Taskpack
+metadata:
+  name: trigger-head-guard
+spec:
+  goal:
+    candidate: Guard stale trigger replays
+    noChange: No update
+  scope:
+    writable:
+      - 'pack/**'
+  instructions:
+    - .auto-sync/prompts/instructions.md
+  upstreams:
+    - id: engine
+      kind: github-release
+      source: acme/engine
+      watchedPaths: [pack]
+  preflight:
+    script: .auto-sync/scripts/preflight.sh
+    timeoutSeconds: 15
+  proposal:
+    path: pack/proposal.json
+    requiredFields: [schema_version, version]
+    schemaVersion: 1
+  verification:
+    externalGates: []
+    localChecks:
+      - id: json
+        implementation: json-artifact.v1
+  publication:
+    mode: disabled
+    targetBranch: main
+    headBranchPrefix: loopwright/
+    titleTemplate: "chore: guard"
+  memory:
+    directory: .auto-sync/memory
+    apply: separate-pull-request
+    onNoModelBudget: deterministic-observations-only
+  triggers:
+    schedule: true
+    workflowDispatch: true
+    releasePublished: true
+    commentCommands: [retry]
+  models:
+    - provider: openai
+      id: gpt-4.1-mini
+      api: openai-completions
+      baseUrl: ${openAiServer.url}/v1
+      apiKeyEnv: LLM_TOKEN
+  output:
+    formats: [json]
+`);
+      await git(repo, ['add', '.']);
+      await git(repo, ['commit', '-m', 'old commit (stale GITHUB_SHA)']);
+      const oldSha = await git(repo, ['rev-parse', 'HEAD']);
+
+      await writeFile(join(repo, 'pack', 'proposal.json'), `${JSON.stringify({ schema_version: 1, version: '1.1.0' })}\n`);
+      await git(repo, ['add', 'pack/proposal.json']);
+      await git(repo, ['commit', '-m', 'advance main to headSha']);
+      const headSha = await git(repo, ['rev-parse', 'HEAD']);
+      assert.notEqual(oldSha, headSha);
+
+      // 1) Enabled trigger events block with TARGET_MISMATCH before GitHub API, preflight, or LLM calls.
+      const triggerCases: Array<{ eventName: string; eventPayload?: Record<string, unknown> }> = [
+        { eventName: 'schedule' },
+        { eventName: 'workflow_dispatch' },
+        { eventName: 'release', eventPayload: { action: 'published' } },
+      ];
+      for (const tc of triggerCases) {
+        let reportedReason: string | null = null;
+        const onTurnkeyReport = (info: { readonly report: { readonly reasonCode?: string | null | undefined } }): void => {
+          reportedReason = info.report.reasonCode ?? null;
+        };
+        const triggerRes: TurnkeyActionEntrypointResult = await runGitHubActionEntrypoint({
+          repositoryRoot: repo,
+          taskpackPath: '.auto-sync/taskpack.yaml',
+          repositoryFullName: 'acme/repo',
+          baseRevision: oldSha,
+          mode: 'candidate',
+          eventName: tc.eventName,
+          eventPayload: tc.eventPayload,
+          runRoot,
+          runId: `run-stale-${tc.eventName}`,
+          turnkey: true,
+          dryRun: false,
+          allowManifestCustomBaseUrl: true,
+          githubApiBaseUrl: githubServer.url,
+          githubToken: 'ghp_stale_guard_token_1234',
+          env: {
+            PATH: process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin',
+            LLM_TOKEN: 'sk-stale-guard-token-1234',
+          },
+          onTurnkeyReport,
+        });
+        assert.equal(triggerRes.kind, 'blocked', `${tc.eventName} stale replay must block`);
+        if (triggerRes.kind === 'blocked') {
+          assert.equal(triggerRes.reason, 'TARGET_MISMATCH');
+          assert.ok((triggerRes.detail ?? '').includes(oldSha), `${tc.eventName} detail must include baseRevision SHA`);
+          assert.ok((triggerRes.detail ?? '').includes(headSha), `${tc.eventName} detail must include workspace HEAD SHA`);
+          assert.ok((triggerRes.detail ?? '').includes('base-revision'), `${tc.eventName} detail must guide caller to pass base-revision`);
+        }
+        assert.equal(reportedReason, 'TARGET_MISMATCH', `${tc.eventName} must emit onTurnkeyReport for manifest sinks`);
+      }
+      assert.equal(githubHits, 0, 'stale trigger replays must make zero GitHub API calls');
+      assert.equal(llmHits, 0, 'stale trigger replays must make zero LLM calls');
+      assert.equal(existsSync(preflightMarker), false, 'stale trigger replays must not execute preflight');
+
+      // 2) runActionCli exits 1 with TARGET_MISMATCH and writes result to GITHUB_OUTPUT without hitting APIs.
+      const outputFile = join(work, 'stale-output.txt');
+      const staleCliExit = await runActionCli({
+        PATH: process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin',
+        GITHUB_ACTIONS: 'true',
+        RUNNER_ENVIRONMENT: 'github-hosted',
+        GITHUB_WORKSPACE: repo,
+        LOOPWRIGHT_REPOSITORY: 'acme/repo',
+        GITHUB_SHA: oldSha,
+        GITHUB_API_URL: githubServer.url,
+        GITHUB_OUTPUT: outputFile,
+        'INPUT_TASKPACK-PATH': '.auto-sync/taskpack.yaml',
+        'INPUT_MODE': 'candidate',
+        'INPUT_EVENT-NAME': 'schedule',
+        'INPUT_RUN-ROOT': runRoot,
+        'INPUT_RUN-ID': 'run-cli-stale-schedule',
+        'INPUT_DRY-RUN': 'false',
+        'INPUT_ALLOW-CUSTOM-BASE-URL': 'true',
+        'INPUT_GITHUB-TOKEN': 'ghp_stale_cli_secret_1234',
+        LLM_TOKEN: 'sk-stale-cli-token-1234',
+      });
+      assert.equal(staleCliExit, 1);
+      const outputText = await readFile(outputFile, 'utf8');
+      assert.ok(outputText.includes('TARGET_MISMATCH'));
+      assert.ok(outputText.includes(oldSha));
+      assert.ok(outputText.includes(headSha));
+      assert.equal(githubHits, 0);
+      assert.equal(llmHits, 0);
+
+      // 3) Shallow-clone / missing 40-hex GITHUB_SHA without source-revision also reports TARGET_MISMATCH.
+      const shallowMissingSha = 'e'.repeat(40);
+      const shallowRes = await runGitHubActionEntrypoint({
+        repositoryRoot: repo,
+        taskpackPath: '.auto-sync/taskpack.yaml',
+        repositoryFullName: 'acme/repo',
+        baseRevision: shallowMissingSha,
+        mode: 'candidate',
+        eventName: 'schedule',
+        runRoot,
+        runId: 'run-stale-shallow',
+        dryRun: true,
+        turnkey: false,
+        allowManifestCustomBaseUrl: true,
+        upstreamRecords: [{ upstreamId: 'engine', status: 'available', version: '2.0.0' }],
+      });
+      assert.equal(shallowRes.kind, 'blocked');
+      assert.equal(shallowRes.reason, 'TARGET_MISMATCH');
+      assert.ok((shallowRes.detail ?? '').includes(shallowMissingSha));
+      assert.ok((shallowRes.detail ?? '').includes(headSha));
+
+      // 4) Parity with publishBoundary: baseRevision !== HEAD but explicit sourceRevision === HEAD succeeds.
+      const sourceMatchesHeadRes = await runGitHubActionEntrypoint({
+        repositoryRoot: repo,
+        taskpackPath: '.auto-sync/taskpack.yaml',
+        repositoryFullName: 'acme/repo',
+        baseRevision: oldSha,
+        sourceRevision: headSha,
+        mode: 'candidate',
+        eventName: 'workflow_dispatch',
+        runRoot,
+        runId: 'run-source-matches-head',
+        dryRun: true,
+        turnkey: false,
+        allowManifestCustomBaseUrl: true,
+        upstreamRecords: [{ upstreamId: 'engine', status: 'available', version: '2.0.0' }],
+      });
+      assert.equal(sourceMatchesHeadRes.kind, 'compiled', 'sourceRevision === HEAD must pass intake parity check');
+
+      // 5) issue_comment events with GITHUB_SHA !== HEAD are NOT blocked by the trigger-only HEAD guard.
+      const commentRes = await runGitHubActionEntrypoint({
+        repositoryRoot: repo,
+        taskpackPath: '.auto-sync/taskpack.yaml',
+        repositoryFullName: 'acme/repo',
+        baseRevision: oldSha,
+        mode: 'candidate',
+        eventName: 'issue_comment',
+        eventPayload: {
+          action: 'created',
+          issue: { number: 7, pull_request: { head: { sha: headSha } } },
+          comment: {
+            id: 77,
+            body: '/loopwright retry',
+            author_association: 'OWNER',
+            user: { login: 'maintainer', type: 'User' },
+          },
+        },
+        runRoot,
+        runId: 'run-comment-unaffected',
+        dryRun: true,
+        turnkey: false,
+        allowManifestCustomBaseUrl: true,
+        upstreamRecords: [{ upstreamId: 'engine', status: 'available', version: '2.0.0' }],
+      });
+      assert.equal(commentRes.kind, 'compiled', 'issue_comment must not be blocked by trigger-only HEAD guard');
+
+      // 6) Non-git synthetic directory keeps compiling cleanly without HEAD guard interference.
+      const nonGitRepo = join(work, 'non-git');
+      await cp(repo, nonGitRepo, {
+        recursive: true,
+        filter: src => !src.endsWith('/.git') && !src.includes('/.git/'),
+      });
+      const nonGitRes = await runGitHubActionEntrypoint({
+        repositoryRoot: nonGitRepo,
+        taskpackPath: '.auto-sync/taskpack.yaml',
+        repositoryFullName: 'acme/repo',
+        baseRevision: oldSha,
+        mode: 'candidate',
+        eventName: 'schedule',
+        runRoot,
+        runId: 'run-nongit-trigger',
+        dryRun: true,
+        turnkey: false,
+        allowManifestCustomBaseUrl: true,
+        upstreamRecords: [{ upstreamId: 'engine', status: 'available', version: '2.0.0' }],
+      });
+      assert.equal(nonGitRes.kind, 'compiled', 'non-git synthetic directory must keep compiling cleanly');
     } finally {
       await openAiServer?.close();
       await githubServer?.close();

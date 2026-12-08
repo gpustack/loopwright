@@ -517,6 +517,8 @@ describe('turnkey @loopwright/memory integration (pre-run selection and separate
       await git(repo, ['commit', '-m', 'docs: unrelated main advance while memory PR #11 is open']);
       mainSha = await git(repo, ['rev-parse', 'HEAD']);
       await git(repo, ['push', 'origin', 'HEAD:refs/heads/main']);
+      // Simulate a runner checked out at phase1BaseSha while origin/main has advanced to mainSha.
+      await git(repo, ['checkout', '--detach', phase1BaseSha]);
 
       runMode = 'fail_check';
       turn = 0;
@@ -579,6 +581,7 @@ describe('turnkey @loopwright/memory integration (pre-run selection and separate
       );
 
       // --- Phase 3: Squash-merge memory PR #11 into `main` (leaving remote memory branch intact!), then verify Run 2b ---
+      await git(repo, ['checkout', 'main']);
       await git(repo, ['fetch', 'origin', 'refs/heads/loopwright/memory/auto-sync/main']);
       await git(repo, ['merge', '--squash', 'FETCH_HEAD']);
       await git(repo, ['commit', '-m', 'chore(memory): squash merge memory PR #11']);
