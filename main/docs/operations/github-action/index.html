@@ -490,7 +490,9 @@
 			</tr>
 	</tbody>
 </table>
-<p>Pass <code>source-revision</code> when preflight stages writable files onto a commit separate from <code>GITHUB_SHA</code>. Uncertain external outcomes stay <code>unknown</code> and are never retried silently.</p>
+<p>Pass <code>base-revision</code> (for example <code>HEAD</code> or a resolved branch SHA) when re-running older scheduled or dispatched events against current <code>main</code>. Workflows adopting <code>base-revision</code> can drop local stale-event guards so re-runs succeed against current <code>main</code>.</p>
+<p>On trigger events (<code>schedule</code>, <code>workflow_dispatch</code>, <code>repository_dispatch</code>, <code>release</code>), intake verifies workspace <code>HEAD</code> matches <code>base-revision</code> (or <code>source-revision</code>) before API, preflight, or model calls. Mismatches fail fast with <code>TARGET_MISMATCH</code>.</p>
+<p>Pass <code>source-revision</code> when preflight stages writable files onto a commit separate from <code>base-revision</code> (or <code>GITHUB_SHA</code> when unset). Uncertain external outcomes stay <code>unknown</code> and are never retried silently.</p>
 <p>Memory finalization follows <code>spec.memory.apply</code> (<code>separate-pull-request</code>, <code>inline-with-candidate</code>, <code>local-only</code>, or <code>disabled</code>) without blocking primary task completion. On GitHub-hosted runners (<code>RUNNER_ENVIRONMENT=github-hosted</code>), an omitted <code>spec.sandbox</code> selects <code>direct-dedicated</code>; self-hosted runners negotiate host OS sandboxes instead (see <a href="/loopwright/main/docs/configuration/sandbox-backends/">Sandbox Backends</a>
 ).</p>
 <p>Protected paths override writable paths. <code>.github/workflows/**</code> stays write-protected unless both <code>allowWorkflowWrites: true</code> and <code>allow-workflow-writes: 'true'</code> are set.</p>
@@ -564,9 +566,14 @@
 					<td>Pass <code>github.event_name</code> and <code>github.event_path</code> for trigger checks</td>
 			</tr>
 			<tr>
-					<td><code>source-revision</code> / <code>upstream-records</code></td>
-					<td><code>GITHUB_SHA</code> / unset</td>
-					<td>Detached candidate base ref or precomputed upstream JSON</td>
+					<td><code>base-revision</code> / <code>source-revision</code></td>
+					<td><code>GITHUB_SHA</code> / <code>base-revision</code></td>
+					<td>Target base SHA/ref override or detached candidate source ref</td>
+			</tr>
+			<tr>
+					<td><code>upstream-records</code></td>
+					<td>Unset</td>
+					<td>Precomputed upstream JSON array</td>
 			</tr>
 			<tr>
 					<td><code>allow-privileged-execution</code></td>
