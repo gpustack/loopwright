@@ -2420,4 +2420,111 @@ describe('@loopwright/github-app suite Action routing, PR ownership lookup, mult
       await rm(work, { recursive: true, force: true });
     }
   });
+
+  it('blocks stale trigger replays in suite resolve-suite-only with TARGET_MISMATCH and empty matrix, and unblocks with base-revision', async () => {
+    const work = await realpath(await mkdtemp(join(tmpdir(), 'lw-suite-head-guard-')));
+    try {
+      const repo = join(work, 'repo');
+      const runRoot = join(work, 'runs');
+      await mkdir(runRoot, { recursive: true, mode: 0o700 });
+      await chmod(runRoot, 0o700);
+      await mkdir(join(repo, '.auto-sync', 'prompts'), { recursive: true });
+      await mkdir(join(repo, 'alpha'), { recursive: true });
+      await git(repo, ['init', '-b', 'main']);
+      await git(repo, ['config', 'user.name', 'Test User']);
+      await git(repo, ['config', 'user.email', 'test@example.com']);
+
+      await writeFile(join(repo, '.auto-sync', 'prompts', 'alpha.md'), 'Alpha suite instructions.\n');
+      await writeFile(join(repo, 'alpha', 'proposal.json'), `${JSON.stringify({ schema_version: 1, version: '1.0.0' })}\n`);
+      await writeFile(
+        join(repo, '.auto-sync', 'alpha-taskpack.yaml'),
+        makeDomainTaskpackYaml({
+          name: 'alpha-domain',
+          controlDir: '.auto-sync',
+          writable: ['alpha/**'],
+          headBranchPrefix: 'auto-sync-alpha/',
+          instructions: ['.auto-sync/prompts/alpha.md'],
+          proposalPath: 'alpha/proposal.json',
+        }),
+        'utf8',
+      );
+      await writeFile(
+        join(repo, '.auto-sync', 'suite.yaml'),
+        serializePrettyYaml({
+          apiVersion: 'loopwright.dev/v1alpha1',
+          kind: 'TaskpackSuite',
+          metadata: { name: 'head-guard-suite' },
+          spec: {
+            domains: [
+              { id: 'alpha', taskpack: '.auto-sync/alpha-taskpack.yaml', schedules: ['0 2 * * 1'] },
+            ],
+          },
+        }),
+        'utf8',
+      );
+
+      await git(repo, ['add', '.']);
+      await git(repo, ['commit', '-m', 'chore: init suite (stale sha)']);
+      const oldSha = await git(repo, ['rev-parse', 'HEAD']);
+
+      await writeFile(join(repo, 'alpha', 'proposal.json'), `${JSON.stringify({ schema_version: 1, version: '1.0.1' })}\n`);
+      await git(repo, ['add', 'alpha/proposal.json']);
+      await git(repo, ['commit', '-m', 'chore: advance suite main']);
+      const headSha = await git(repo, ['rev-parse', 'HEAD']);
+      assert.notEqual(oldSha, headSha);
+
+      let fetchCalls = 0;
+      const staleOutputPath = join(work, 'suite-stale-output.txt');
+      const staleRes = await runGitHubActionEntrypoint({
+        mode: 'auto',
+        repositoryRoot: repo,
+        suitePath: '.auto-sync/suite.yaml',
+        resolveSuiteOnly: true,
+        eventName: 'schedule',
+        schedule: '0 2 * * 1',
+        baseRevision: oldSha,
+        repositoryFullName: 'acme/mono',
+        runRoot,
+        runId: 'suite-stale-replay',
+        githubOutputPath: staleOutputPath,
+        githubApiBaseUrl: 'https://api.github.invalid',
+        probeFetch: async () => {
+          fetchCalls += 1;
+          throw new Error('must not call GitHub API on stale suite replay');
+        },
+      });
+      assert.equal(staleRes.kind, 'blocked');
+      assert.equal(staleRes.reason, 'TARGET_MISMATCH');
+      assert.ok((staleRes.detail ?? '').includes(oldSha));
+      assert.ok((staleRes.detail ?? '').includes(headSha));
+      assert.equal(fetchCalls, 0, 'stale suite replay must fail before GitHub token/API calls');
+      const staleOut = await readFile(staleOutputPath, 'utf8');
+      assert.match(staleOut, /matrix<<LOOPWRIGHT_EOF\n\{"include":\[\]\}\nLOOPWRIGHT_EOF/);
+
+      // Unblocked when INPUT_BASE-REVISION matches HEAD (via empty baseRevision + env fallback or HEAD ref).
+      const validOutputPath = join(work, 'suite-valid-output.txt');
+      const validRes = await runGitHubActionEntrypoint({
+        mode: 'auto',
+        repositoryRoot: repo,
+        suitePath: '.auto-sync/suite.yaml',
+        resolveSuiteOnly: true,
+        eventName: 'schedule',
+        schedule: '0 2 * * 1',
+        baseRevision: '',
+        repositoryFullName: 'acme/mono',
+        runRoot,
+        runId: 'suite-valid-override',
+        githubOutputPath: validOutputPath,
+        env: {
+          PATH: process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin',
+          'INPUT_BASE-REVISION': 'HEAD',
+        },
+      });
+      assert.equal(validRes.kind, 'eligible');
+      assert.equal(validRes.matrix.include.length, 1);
+      assert.equal(validRes.matrix.include[0]?.baseRevision, headSha);
+    } finally {
+      await rm(work, { recursive: true, force: true });
+    }
+  });
 });

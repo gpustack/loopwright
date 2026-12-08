@@ -584,9 +584,13 @@ describe('reusable Action entrypoint (AC-6)', () => {
     assert.match(actionYml, /INPUT_GIT-AUTHOR-NAME: \$\{\{ inputs\.git-author-name \}\}/);
     assert.match(actionYml, /INPUT_GIT-AUTHOR-EMAIL: \$\{\{ inputs\.git-author-email \}\}/);
     assert.match(actionYml, /INPUT_UPSTREAM-RECORDS: \$\{\{ inputs\.upstream-records \}\}/);
+    assert.match(actionYml, /INPUT_BASE-REVISION: \$\{\{ inputs\.base-revision \}\}/);
+    assert.match(actionYml, /INPUT_SOURCE-REVISION: \$\{\{ inputs\.source-revision \}\}/);
     assert.match(actionYml, /INPUT_FORCE: \$\{\{ inputs\.force \}\}/);
-    const actionInputs = parsedAction['inputs'] as Record<string, { default?: unknown }>;
+    const actionInputs = parsedAction['inputs'] as Record<string, { default?: unknown; required?: unknown; description?: string }>;
     assert.equal(actionInputs['force']?.default, 'false');
+    assert.equal(actionInputs['base-revision']?.required, false);
+    assert.match(actionInputs['source-revision']?.description ?? '', /base-revision/);
 
     withEnv('LOOPWRIGHT_PROVIDER_TOKEN', 'provider-token-value');
     withEnv('LOOPWRIGHT_PUBLICATION_SIGNING_SECRET', 'publication-signing-value');

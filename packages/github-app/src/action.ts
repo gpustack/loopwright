@@ -575,7 +575,11 @@ export async function runGitHubActionEntrypoint(
   const decisionApiKeyEnvs = Object.values(DECISION_PROVIDER_API_KEY_ENV).flat();
 
   let effectiveTaskpackPath = input.taskpackPath;
-  let effectiveBaseRevision = input.baseRevision;
+  let effectiveBaseRevision = input.baseRevision.trim()
+    || runtimeEnv['INPUT_BASE-REVISION']?.trim()
+    || runtimeEnv['GITHUB_SHA']?.trim()
+    || 'HEAD';
+  const explicitSourceRevision = (input.sourceRevision ?? runtimeEnv['INPUT_SOURCE-REVISION'])?.trim() || undefined;
   let effectiveEventPayload: unknown = input.eventPayload;
   let effectiveTargetMatrix: readonly TargetMatrixCell[] | null | undefined = input.targetMatrix;
   let suiteExtraProtectedPaths: readonly string[] | undefined;
@@ -642,6 +646,32 @@ export async function runGitHubActionEntrypoint(
       turnkeyScrubber.register(input.githubAppPrivateKey.trim());
     }
 
+    const suiteHeadCheck = await verifyTriggerEventHeadConsistency({
+      repositoryRoot: input.repositoryRoot,
+      eventName: input.eventName,
+      baseRevision: effectiveBaseRevision,
+      explicitSourceRevision,
+      scrubber: turnkeyScrubber,
+    });
+    if (!suiteHeadCheck.ok) {
+      try {
+        await writeSuiteMatrixGithubOutput(
+          effectiveGithubOutputPath,
+          { include: Object.freeze([]) },
+          turnkeyScrubber,
+        );
+      } catch (outErr) {
+        if (outErr instanceof GitHubAppError) {
+          return blocked(outErr.code, turnkeyScrubber.scrub(outErr.message));
+        }
+        throw outErr;
+      }
+      return blocked(suiteHeadCheck.reason, suiteHeadCheck.detail);
+    }
+    if (suiteHeadCheck.resolvedBaseRevision !== undefined) {
+      effectiveBaseRevision = suiteHeadCheck.resolvedBaseRevision;
+    }
+
     let suiteGithubToken: string | undefined;
     try {
       suiteGithubToken = await resolveGitHubToken({
@@ -704,7 +734,7 @@ export async function runGitHubActionEntrypoint(
       && input.probeFetch === undefined
       && suiteGithubToken === undefined;
 
-    const resolvedSuiteBaseRevision = verifiedSuiteCommentMeta?.prBaseSha ?? input.baseRevision;
+    const resolvedSuiteBaseRevision = verifiedSuiteCommentMeta?.prBaseSha ?? effectiveBaseRevision;
     suiteResolution = await resolveTaskpackSuite({
       repositoryRoot: input.repositoryRoot,
       loadedSuite,
@@ -1070,7 +1100,6 @@ export async function runGitHubActionEntrypoint(
   const turnkeyEnabled = input.turnkey === true && input.dryRun !== true;
   let effectiveRepositoryId = input.repositoryId ?? 0;
   let effectiveInstallationId = input.installationId ?? 0;
-  const explicitSourceRevision = (input.sourceRevision ?? runtimeEnv['INPUT_SOURCE-REVISION'])?.trim() || undefined;
   let effectiveSourceRevision = explicitSourceRevision
     ?? verifiedSuiteCommentMeta?.prHeadSha
     ?? effectiveBaseRevision;
@@ -1179,7 +1208,38 @@ export async function runGitHubActionEntrypoint(
         }
         throw error;
       }
+    }
 
+    const triggerHeadCheck = await verifyTriggerEventHeadConsistency({
+      repositoryRoot: input.repositoryRoot,
+      eventName: input.eventName,
+      baseRevision: effectiveBaseRevision,
+      explicitSourceRevision,
+      scrubber: turnkeyScrubber,
+    });
+    if (!triggerHeadCheck.ok) {
+      input.onTurnkeyReport?.({
+        manifest,
+        scrubber: turnkeyScrubber,
+        report: {
+          runId: normalizeControllerRunId(input.runId),
+          status: 'blocked',
+          reasonCode: triggerHeadCheck.reason,
+          detail: triggerHeadCheck.detail,
+          discovery: null,
+          scrub: text => turnkeyScrubber.scrub(text),
+        },
+      });
+      return blocked(triggerHeadCheck.reason, triggerHeadCheck.detail);
+    }
+    if (triggerHeadCheck.resolvedBaseRevision !== undefined) {
+      effectiveBaseRevision = triggerHeadCheck.resolvedBaseRevision;
+    }
+    if (triggerHeadCheck.resolvedSourceRevision !== undefined) {
+      effectiveSourceRevision = triggerHeadCheck.resolvedSourceRevision;
+    }
+
+    if (turnkeyEnabled) {
       try {
         const resolvedAuth = await resolveGitHubAuth({
           apiBaseUrl: effectiveApiBaseUrl,
@@ -1235,18 +1295,18 @@ export async function runGitHubActionEntrypoint(
         }
         throw error;
       }
-    } else if (
-      (explicitSourceRevision !== undefined || verifiedSuiteCommentMeta !== undefined)
-      && existsSync(join(input.repositoryRoot, '.git'))
-    ) {
+    } else if (triggerHeadCheck.resolvedBaseRevision === undefined && existsSync(join(input.repositoryRoot, '.git'))) {
+      const rawBaseRevision = effectiveBaseRevision;
       try {
-        effectiveBaseRevision = await resolveGitCommitSha(input.repositoryRoot, effectiveBaseRevision);
+        effectiveBaseRevision = await resolveGitCommitSha(input.repositoryRoot, rawBaseRevision);
         if (explicitSourceRevision !== undefined) {
-          effectiveSourceRevision = explicitSourceRevision === input.baseRevision
+          effectiveSourceRevision = explicitSourceRevision === rawBaseRevision
             ? effectiveBaseRevision
             : await resolveGitCommitSha(input.repositoryRoot, explicitSourceRevision);
         } else if (verifiedSuiteCommentMeta !== undefined) {
           effectiveSourceRevision = verifiedSuiteCommentMeta.prHeadSha;
+        } else {
+          effectiveSourceRevision = effectiveBaseRevision;
         }
       } catch (error) {
         if (error instanceof GitHubAppError) {
@@ -2533,6 +2593,75 @@ function eventNameIsTrigger(eventName: string): boolean {
   return eventName === 'schedule' || eventName === 'workflow_dispatch' || eventName === 'repository_dispatch' || eventName === 'release';
 }
 
+function formatTriggerTargetMismatchDetail(options: {
+  readonly eventName: string;
+  readonly baseRevision: string;
+  readonly sourceRevision?: string | undefined;
+  readonly headSha: string;
+}): string {
+  const revisionPart = options.sourceRevision !== undefined && options.sourceRevision !== options.baseRevision
+    ? `base revision ${options.baseRevision} and source revision ${options.sourceRevision} do not match`
+    : `base revision ${options.baseRevision} does not match`;
+  return `trigger event "${options.eventName}" ${revisionPart} checked-out workspace HEAD ${options.headSha}; pass base-revision (for example base-revision: ${options.headSha} or HEAD) or check out ${options.baseRevision}`;
+}
+
+async function verifyTriggerEventHeadConsistency(options: {
+  readonly repositoryRoot: string;
+  readonly eventName: string;
+  readonly baseRevision: string;
+  readonly explicitSourceRevision?: string | undefined;
+  readonly scrubber: SecretScrubber;
+}): Promise<
+  | { readonly ok: true; readonly resolvedBaseRevision?: string; readonly resolvedSourceRevision?: string }
+  | { readonly ok: false; readonly reason: string; readonly detail: string }
+> {
+  if (!eventNameIsTrigger(options.eventName) || !existsSync(join(options.repositoryRoot, '.git'))) {
+    return { ok: true };
+  }
+  try {
+    const headSha = await resolveGitCommitSha(options.repositoryRoot, 'HEAD');
+    const isBaseHex = COMMIT_SHA_PATTERN.test(options.baseRevision);
+    const resolvedBase = isBaseHex
+      ? options.baseRevision.toLowerCase()
+      : await resolveGitCommitSha(options.repositoryRoot, options.baseRevision);
+    const resolvedSource = options.explicitSourceRevision === undefined
+      ? undefined
+      : (options.explicitSourceRevision.toLowerCase() === resolvedBase && resolvedBase === headSha
+        ? headSha
+        : await resolveGitCommitSha(options.repositoryRoot, options.explicitSourceRevision));
+
+    if (headSha !== resolvedBase && headSha !== resolvedSource) {
+      return {
+        ok: false,
+        reason: 'TARGET_MISMATCH',
+        detail: options.scrubber.scrub(formatTriggerTargetMismatchDetail({
+          eventName: options.eventName,
+          baseRevision: resolvedBase,
+          sourceRevision: resolvedSource,
+          headSha,
+        })),
+      };
+    }
+    if (isBaseHex && resolvedBase !== headSha) {
+      await resolveGitCommitSha(options.repositoryRoot, resolvedBase);
+    }
+    return {
+      ok: true,
+      resolvedBaseRevision: resolvedBase,
+      resolvedSourceRevision: resolvedSource ?? resolvedBase,
+    };
+  } catch (error) {
+    if (error instanceof GitHubAppError) {
+      return {
+        ok: false,
+        reason: error.code,
+        detail: options.scrubber.scrub(error.message),
+      };
+    }
+    throw error;
+  }
+}
+
 /** Minimal GitHub Actions CLI shim: map INPUT_* environment variables and run the entrypoint. */
 export async function runActionCli(
   env: NodeJS.ProcessEnv = process.env,
@@ -2577,6 +2706,7 @@ export async function runActionCli(
   const force = env['INPUT_FORCE'] === 'true';
   const inputRunId = env['INPUT_RUN-ID']?.trim() || env['GITHUB_RUN_ID'] || 'local';
   const inputOutput = env['INPUT_OUTPUT']?.trim() || undefined;
+  const baseRevision = env['INPUT_BASE-REVISION']?.trim() || env['GITHUB_SHA']?.trim() || 'HEAD';
   const sourceRevision = env['INPUT_SOURCE-REVISION']?.trim() || undefined;
   const prevalidatedInputFormats = inputOutput !== undefined
     ? resolveActionOutputFormats(inputOutput, undefined)
@@ -2590,7 +2720,7 @@ export async function runActionCli(
     domain: env['INPUT_DOMAIN']?.trim() || undefined,
     taskpackPath: env['INPUT_TASKPACK-PATH']?.trim() || undefined,
     repositoryFullName: env['LOOPWRIGHT_REPOSITORY'] ?? env['GITHUB_REPOSITORY'] ?? basename(repositoryRoot),
-    baseRevision: env['GITHUB_SHA'] ?? 'HEAD',
+    baseRevision,
     sourceRevision,
     mode: mode === 'no-change' ? 'no-change' : mode === 'auto' ? 'auto' : 'candidate',
     eventName: env['INPUT_EVENT-NAME']?.trim() || env['GITHUB_EVENT_NAME'] || 'workflow_dispatch',
