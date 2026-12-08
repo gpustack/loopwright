@@ -4303,4 +4303,358 @@ spec:
       await rm(work, { recursive: true, force: true });
     }
   });
+
+  it('exposes optional base-revision in action.yml, overrides stale GITHUB_SHA in turnkey and dry-run modes, trims whitespace fallback, and fails closed with scrubbed diagnostics on invalid refs', async () => {
+    let repoRoot = dirname(fileURLToPath(import.meta.url));
+    for (let depth = 0; depth < 8; depth += 1) {
+      if (existsSync(join(repoRoot, 'action.yml')) && existsSync(join(repoRoot, 'package.json'))) break;
+      const parent = resolve(repoRoot, '..');
+      if (parent === repoRoot) break;
+      repoRoot = parent;
+    }
+    const actionYmlRaw = await readFile(join(repoRoot, 'action.yml'), 'utf8');
+    const actionDoc = parseYaml(actionYmlRaw, { uniqueKeys: true }) as {
+      inputs?: Record<string, { required?: boolean; description?: string }>;
+      runs?: { steps?: Array<{ id?: string; env?: Record<string, string> }> };
+    };
+    const baseRevInput = actionDoc.inputs?.['base-revision'];
+    assert.ok(baseRevInput, 'action.yml must declare inputs.base-revision');
+    assert.equal(baseRevInput.required, false);
+    assert.equal(typeof baseRevInput.description, 'string');
+    assert.ok((baseRevInput.description ?? '').trim().length > 0);
+    const entrypointStep = actionDoc.runs?.steps?.find(step => step.id === 'loopwright-entrypoint');
+    assert.equal(
+      entrypointStep?.env?.['INPUT_BASE-REVISION'],
+      '${{ inputs.base-revision }}',
+      'action.yml must wire INPUT_BASE-REVISION: ${{ inputs.base-revision }}',
+    );
+
+    const work = await realpath(await mkdtemp(join(tmpdir(), 'lw-cli-base-rev-')));
+    let openAiServer: Awaited<ReturnType<typeof startHttpServer>> | undefined;
+    let githubServer: Awaited<ReturnType<typeof startHttpServer>> | undefined;
+
+    try {
+      const repo = join(work, 'repo');
+      const bareRemote = join(work, 'remote.git');
+      const runRoot = join(work, 'runs');
+      await mkdir(runRoot, { recursive: true, mode: 0o700 });
+      await chmod(runRoot, 0o700);
+      await mkdir(join(repo, '.auto-sync', 'prompts'), { recursive: true });
+      await mkdir(join(repo, 'pack'), { recursive: true });
+      await git(repo, ['init', '-b', 'main']);
+
+      let llmMode: 'update' | 'no_change' = 'update';
+      let llmCallIndex = 0;
+      const candidatePrHeads: string[] = [];
+
+      openAiServer = await startHttpServer(async (req, res) => {
+        if (req.url === '/v1/models') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ data: [{ id: 'gpt-4.1-mini' }] }));
+          return;
+        }
+        await readJsonBody(req);
+        llmCallIndex += 1;
+        let sseBody: string;
+        if (llmMode === 'no_change') {
+          sseBody = sseStop('gpt-4.1-mini', JSON.stringify({
+            version: 1,
+            status: 'no_change',
+            checks: [],
+            reason: 'whitespace base-revision fallback',
+          }));
+        } else if (llmCallIndex === 1) {
+          sseBody = sseToolCall('gpt-4.1-mini', 'call_write_base_rev', 'write', {
+            path: 'pack/proposal.json',
+            content: `${JSON.stringify({ schema_version: 1, version: '2.0.0' }, null, 2)}\n`,
+          });
+        } else {
+          sseBody = sseStop('gpt-4.1-mini', JSON.stringify({
+            version: 1,
+            status: 'completed',
+            checks: [],
+            reason: null,
+          }));
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(sseBody);
+      });
+
+      githubServer = await startHttpServer(async (req, res) => {
+        const url = req.url ?? '';
+        if (url === '/repos/acme/repo') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ id: 9101, full_name: 'acme/repo' }));
+          return;
+        }
+        if (url === '/repos/acme/engine/releases/latest') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            tag_name: 'v2.0.0',
+            html_url: 'https://github.com/acme/engine/releases/tag/v2.0.0',
+            published_at: '2026-12-08T00:00:00Z',
+          }));
+          return;
+        }
+        if (url.startsWith('/repos/acme/repo/pulls') && req.method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([]));
+          return;
+        }
+        if (url === '/repos/acme/repo/pulls' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const head = String(body['head'] ?? '');
+          const isMemoryPr = head.startsWith('loopwright/memory/');
+          if (!isMemoryPr) {
+            candidatePrHeads.push(head);
+          }
+          const prNum = candidatePrHeads.length + (isMemoryPr ? 100 : 0);
+          res.writeHead(201, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            number: prNum,
+            state: 'open',
+            html_url: `https://github.com/acme/repo/pull/${prNum}`,
+            head: { ref: head, sha: '0'.repeat(40) },
+            base: { ref: 'main' },
+          }));
+          return;
+        }
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ message: `unexpected ${req.method} ${url}` }));
+      });
+
+      await writeFile(join(repo, '.auto-sync', 'prompts', 'instructions.md'), 'Update pack/proposal.json to 2.0.0.\n');
+      await writeFile(join(repo, 'pack', 'proposal.json'), `${JSON.stringify({ schema_version: 1, version: '1.0.0' })}\n`);
+      await writeFile(join(repo, '.auto-sync', 'taskpack.yaml'), `apiVersion: loopwright.dev/v1alpha1
+kind: Taskpack
+metadata:
+  name: cli-base-revision
+spec:
+  goal:
+    candidate: Update pack/proposal.json to match acme/engine 2.0.0
+    noChange: No update required
+  scope:
+    writable:
+      - 'pack/**'
+  instructions:
+    - .auto-sync/prompts/instructions.md
+  upstreams:
+    - id: engine
+      kind: github-release
+      source: acme/engine
+      watchedPaths: [pack]
+  proposal:
+    path: pack/proposal.json
+    requiredFields: [schema_version, version]
+    schemaVersion: 1
+  verification:
+    externalGates: []
+    localChecks:
+      - id: json
+        implementation: json-artifact.v1
+  publication:
+    mode: pull_request
+    targetBranch: main
+    headBranchPrefix: loopwright/
+    titleTemplate: "chore: sync base-revision"
+  memory:
+    directory: .auto-sync/memory
+    apply: separate-pull-request
+    onNoModelBudget: deterministic-observations-only
+  triggers:
+    schedule: true
+    workflowDispatch: true
+    releasePublished: false
+    commentCommands: []
+  models:
+    - provider: openai
+      id: gpt-4.1-mini
+      api: openai-completions
+      baseUrl: ${openAiServer.url}/v1
+      apiKeyEnv: LLM_TOKEN
+  output:
+    formats: [json]
+`);
+      await git(repo, ['add', '.']);
+      await git(repo, ['commit', '-m', 'initial commit (stale GITHUB_SHA)']);
+      const oldSha = await git(repo, ['rev-parse', 'HEAD']);
+
+      await writeFile(join(repo, 'pack', 'proposal.json'), `${JSON.stringify({ schema_version: 1, version: '1.1.0' })}\n`);
+      await git(repo, ['add', 'pack/proposal.json']);
+      await git(repo, ['commit', '-m', 'advance main to headSha']);
+      const headSha = await git(repo, ['rev-parse', 'HEAD']);
+      assert.notEqual(oldSha, headSha);
+
+      await git(work, ['init', '--bare', bareRemote]);
+      await git(repo, ['remote', 'add', 'origin', bareRemote]);
+      await git(repo, ['push', '-u', 'origin', 'main']);
+
+      // 1) Stale GITHUB_SHA overridden by explicit INPUT_BASE-REVISION=headSha publishes PR parented on headSha.
+      const exitSha = await runActionCli(
+        {
+          PATH: process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin',
+          GITHUB_ACTIONS: 'true',
+          RUNNER_ENVIRONMENT: 'github-hosted',
+          GITHUB_WORKSPACE: repo,
+          LOOPWRIGHT_REPOSITORY: 'acme/repo',
+          GITHUB_SHA: oldSha,
+          GITHUB_API_URL: githubServer.url,
+          'INPUT_TASKPACK-PATH': '.auto-sync/taskpack.yaml',
+          'INPUT_MODE': 'candidate',
+          'INPUT_EVENT-NAME': 'schedule',
+          'INPUT_RUN-ROOT': runRoot,
+          'INPUT_RUN-ID': 'run-cli-base-rev-sha',
+          'INPUT_DRY-RUN': 'false',
+          'INPUT_ALLOW-CUSTOM-BASE-URL': 'true',
+          'INPUT_GITHUB-TOKEN': 'ghp_cli_base_rev_secret_1234',
+          'INPUT_REMOTE-URL': bareRemote,
+          'INPUT_BASE-REVISION': headSha,
+          LLM_TOKEN: 'sk-cli-base-rev-token-1234',
+        },
+        { openHostSessionAdapter: fastAdapter },
+      );
+      assert.equal(exitSha, 0, 'runActionCli with INPUT_BASE-REVISION=headSha must exit 0');
+      assert.equal(candidatePrHeads.length, 1);
+      const publishedParent = await git(bareRemote, ['rev-parse', `refs/heads/${candidatePrHeads[0]!}^`]);
+      assert.equal(publishedParent, headSha, 'published PR commit must have headSha as its sole parent');
+      await git(bareRemote, ['branch', '-D', candidatePrHeads[0]!]);
+
+      // 2) Symbolic ref INPUT_BASE-REVISION=HEAD also resolves to headSha on a replayed schedule event.
+      llmCallIndex = 0;
+      const exitHeadRef = await runActionCli(
+        {
+          PATH: process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin',
+          GITHUB_ACTIONS: 'true',
+          RUNNER_ENVIRONMENT: 'github-hosted',
+          GITHUB_WORKSPACE: repo,
+          LOOPWRIGHT_REPOSITORY: 'acme/repo',
+          GITHUB_SHA: oldSha,
+          GITHUB_API_URL: githubServer.url,
+          'INPUT_TASKPACK-PATH': '.auto-sync/taskpack.yaml',
+          'INPUT_MODE': 'candidate',
+          'INPUT_EVENT-NAME': 'schedule',
+          'INPUT_RUN-ROOT': runRoot,
+          'INPUT_RUN-ID': 'run-cli-base-rev-head-ref',
+          'INPUT_DRY-RUN': 'false',
+          'INPUT_ALLOW-CUSTOM-BASE-URL': 'true',
+          'INPUT_GITHUB-TOKEN': 'ghp_cli_base_rev_secret_1234',
+          'INPUT_REMOTE-URL': bareRemote,
+          'INPUT_BASE-REVISION': 'HEAD',
+          LLM_TOKEN: 'sk-cli-base-rev-token-1234',
+        },
+        { openHostSessionAdapter: fastAdapter },
+      );
+      assert.equal(exitHeadRef, 0, 'runActionCli with INPUT_BASE-REVISION=HEAD must resolve and exit 0');
+      assert.equal(candidatePrHeads.length, 2);
+      const publishedHeadRefParent = await git(bareRemote, ['rev-parse', `refs/heads/${candidatePrHeads[1]!}^`]);
+      assert.equal(publishedHeadRefParent, headSha, 'published PR from INPUT_BASE-REVISION=HEAD must have headSha as sole parent');
+
+      // 3) Whitespace-only INPUT_BASE-REVISION trims to empty and falls back cleanly to GITHUB_SHA.
+      llmMode = 'no_change';
+      llmCallIndex = 0;
+      const exitBlank = await runActionCli(
+        {
+          PATH: process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin',
+          GITHUB_ACTIONS: 'true',
+          RUNNER_ENVIRONMENT: 'github-hosted',
+          GITHUB_WORKSPACE: repo,
+          LOOPWRIGHT_REPOSITORY: 'acme/repo',
+          GITHUB_SHA: headSha,
+          GITHUB_API_URL: githubServer.url,
+          'INPUT_TASKPACK-PATH': '.auto-sync/taskpack.yaml',
+          'INPUT_MODE': 'candidate',
+          'INPUT_EVENT-NAME': 'schedule',
+          'INPUT_RUN-ROOT': runRoot,
+          'INPUT_RUN-ID': 'run-cli-base-rev-blank',
+          'INPUT_DRY-RUN': 'false',
+          'INPUT_ALLOW-CUSTOM-BASE-URL': 'true',
+          'INPUT_GITHUB-TOKEN': 'ghp_cli_base_rev_secret_1234',
+          'INPUT_REMOTE-URL': bareRemote,
+          'INPUT_BASE-REVISION': '   ',
+          LLM_TOKEN: 'sk-cli-base-rev-token-1234',
+        },
+        { openHostSessionAdapter: fastAdapter },
+      );
+      assert.equal(exitBlank, 0, 'whitespace-only INPUT_BASE-REVISION must fall back cleanly to GITHUB_SHA');
+
+      // 4) Direct entrypoint dry-run: resolves symbolic base-revision refs (keeping sourceRevision synced),
+      //    preserves explicit non-empty input.baseRevision precedence over INPUT_BASE-REVISION, and scrubs invalid ref errors.
+      const dryHeadRes = await runGitHubActionEntrypoint({
+        repositoryRoot: repo,
+        taskpackPath: '.auto-sync/taskpack.yaml',
+        repositoryFullName: 'acme/repo',
+        baseRevision: '',
+        mode: 'candidate',
+        eventName: 'workflow_dispatch',
+        runRoot,
+        runId: 'run-dry-base-head',
+        dryRun: true,
+        turnkey: false,
+        allowManifestCustomBaseUrl: true,
+        upstreamRecords: [{ upstreamId: 'engine', status: 'available', version: '2.0.0' }],
+        env: {
+          PATH: process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin',
+          'INPUT_BASE-REVISION': '  HEAD  ',
+        },
+      });
+      assert.equal(dryHeadRes.kind, 'compiled');
+      const dryHeadConfig = parseYaml(await readFile(dryHeadRes.taskpack.configPath, 'utf8')) as {
+        spec: { task: { spec: { target: { baseRevision: string; sourceRevision: string } } } };
+      };
+      assert.equal(dryHeadConfig.spec.task.spec.target.baseRevision, headSha);
+      assert.equal(dryHeadConfig.spec.task.spec.target.sourceRevision, headSha);
+
+      const explicitPrecedenceRes = await runGitHubActionEntrypoint({
+        repositoryRoot: repo,
+        taskpackPath: '.auto-sync/taskpack.yaml',
+        repositoryFullName: 'acme/repo',
+        baseRevision: headSha,
+        mode: 'candidate',
+        eventName: 'workflow_dispatch',
+        runRoot,
+        runId: 'run-dry-base-precedence',
+        dryRun: true,
+        turnkey: false,
+        allowManifestCustomBaseUrl: true,
+        upstreamRecords: [{ upstreamId: 'engine', status: 'available', version: '2.0.0' }],
+        env: {
+          PATH: process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin',
+          'INPUT_BASE-REVISION': oldSha,
+        },
+      });
+      assert.equal(explicitPrecedenceRes.kind, 'compiled');
+      const explicitPrecedenceConfig = parseYaml(await readFile(explicitPrecedenceRes.taskpack.configPath, 'utf8')) as {
+        spec: { task: { spec: { target: { baseRevision: string; sourceRevision: string } } } };
+      };
+      assert.equal(explicitPrecedenceConfig.spec.task.spec.target.baseRevision, headSha);
+
+      const secretVal = 'ghp_super_secret_base_rev_token_987654';
+      const invalidRefRes = await runGitHubActionEntrypoint({
+        repositoryRoot: repo,
+        taskpackPath: '.auto-sync/taskpack.yaml',
+        repositoryFullName: 'acme/repo',
+        baseRevision: '',
+        mode: 'candidate',
+        eventName: 'workflow_dispatch',
+        runRoot,
+        runId: 'run-dry-base-invalid',
+        dryRun: true,
+        turnkey: false,
+        allowManifestCustomBaseUrl: true,
+        upstreamRecords: [{ upstreamId: 'engine', status: 'available', version: '2.0.0' }],
+        env: {
+          PATH: process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin',
+          'INPUT_GITHUB-TOKEN': secretVal,
+          'INPUT_BASE-REVISION': `refs/heads/missing-${secretVal}`,
+        },
+      });
+      assert.equal(invalidRefRes.kind, 'blocked');
+      assert.equal(invalidRefRes.reason, 'ACTION_INPUT_INVALID');
+      assert.equal((invalidRefRes.detail ?? '').includes(secretVal), false, 'invalid base-revision error must scrub secrets');
+    } finally {
+      await openAiServer?.close();
+      await githubServer?.close();
+      await rm(work, { recursive: true, force: true });
+    }
+  });
 });

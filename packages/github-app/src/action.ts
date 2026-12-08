@@ -575,7 +575,10 @@ export async function runGitHubActionEntrypoint(
   const decisionApiKeyEnvs = Object.values(DECISION_PROVIDER_API_KEY_ENV).flat();
 
   let effectiveTaskpackPath = input.taskpackPath;
-  let effectiveBaseRevision = input.baseRevision;
+  let effectiveBaseRevision = input.baseRevision.trim()
+    || runtimeEnv['INPUT_BASE-REVISION']?.trim()
+    || runtimeEnv['GITHUB_SHA']?.trim()
+    || 'HEAD';
   let effectiveEventPayload: unknown = input.eventPayload;
   let effectiveTargetMatrix: readonly TargetMatrixCell[] | null | undefined = input.targetMatrix;
   let suiteExtraProtectedPaths: readonly string[] | undefined;
@@ -704,7 +707,7 @@ export async function runGitHubActionEntrypoint(
       && input.probeFetch === undefined
       && suiteGithubToken === undefined;
 
-    const resolvedSuiteBaseRevision = verifiedSuiteCommentMeta?.prBaseSha ?? input.baseRevision;
+    const resolvedSuiteBaseRevision = verifiedSuiteCommentMeta?.prBaseSha ?? effectiveBaseRevision;
     suiteResolution = await resolveTaskpackSuite({
       repositoryRoot: input.repositoryRoot,
       loadedSuite,
@@ -1235,18 +1238,18 @@ export async function runGitHubActionEntrypoint(
         }
         throw error;
       }
-    } else if (
-      (explicitSourceRevision !== undefined || verifiedSuiteCommentMeta !== undefined)
-      && existsSync(join(input.repositoryRoot, '.git'))
-    ) {
+    } else if (existsSync(join(input.repositoryRoot, '.git'))) {
+      const rawBaseRevision = effectiveBaseRevision;
       try {
-        effectiveBaseRevision = await resolveGitCommitSha(input.repositoryRoot, effectiveBaseRevision);
+        effectiveBaseRevision = await resolveGitCommitSha(input.repositoryRoot, rawBaseRevision);
         if (explicitSourceRevision !== undefined) {
-          effectiveSourceRevision = explicitSourceRevision === input.baseRevision
+          effectiveSourceRevision = explicitSourceRevision === rawBaseRevision
             ? effectiveBaseRevision
             : await resolveGitCommitSha(input.repositoryRoot, explicitSourceRevision);
         } else if (verifiedSuiteCommentMeta !== undefined) {
           effectiveSourceRevision = verifiedSuiteCommentMeta.prHeadSha;
+        } else {
+          effectiveSourceRevision = effectiveBaseRevision;
         }
       } catch (error) {
         if (error instanceof GitHubAppError) {
@@ -2577,6 +2580,7 @@ export async function runActionCli(
   const force = env['INPUT_FORCE'] === 'true';
   const inputRunId = env['INPUT_RUN-ID']?.trim() || env['GITHUB_RUN_ID'] || 'local';
   const inputOutput = env['INPUT_OUTPUT']?.trim() || undefined;
+  const baseRevision = env['INPUT_BASE-REVISION']?.trim() || env['GITHUB_SHA']?.trim() || 'HEAD';
   const sourceRevision = env['INPUT_SOURCE-REVISION']?.trim() || undefined;
   const prevalidatedInputFormats = inputOutput !== undefined
     ? resolveActionOutputFormats(inputOutput, undefined)
@@ -2590,7 +2594,7 @@ export async function runActionCli(
     domain: env['INPUT_DOMAIN']?.trim() || undefined,
     taskpackPath: env['INPUT_TASKPACK-PATH']?.trim() || undefined,
     repositoryFullName: env['LOOPWRIGHT_REPOSITORY'] ?? env['GITHUB_REPOSITORY'] ?? basename(repositoryRoot),
-    baseRevision: env['GITHUB_SHA'] ?? 'HEAD',
+    baseRevision,
     sourceRevision,
     mode: mode === 'no-change' ? 'no-change' : mode === 'auto' ? 'auto' : 'candidate',
     eventName: env['INPUT_EVENT-NAME']?.trim() || env['GITHUB_EVENT_NAME'] || 'workflow_dispatch',
