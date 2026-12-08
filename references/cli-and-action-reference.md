@@ -14,7 +14,9 @@ Complete parameter, flag, output, exit-code, and configuration dictionary for Lo
 
 ## GitHub Action inputs
 
-All 44 `action.yml` inputs are optional. Precedence order is `Action with:` inputs > `taskpack.yaml` `spec.limits` > `LOOPWRIGHT_*` environment variables > compiler defaults. Explicit `github-token` overrides App credentials, which override ambient `GITHUB_TOKEN` (`GH_TOKEN` is not the Action fallback).
+All 45 `action.yml` inputs are optional. Precedence order is `Action with:` inputs > `taskpack.yaml` `spec.limits` > `LOOPWRIGHT_*` environment variables > compiler defaults. Explicit `github-token` overrides App credentials, which override ambient `GITHUB_TOKEN` (`GH_TOKEN` is not the Action fallback).
+
+On trigger events (`schedule`, `workflow_dispatch`, `repository_dispatch`, `release`), intake checks that workspace `HEAD` matches resolved `base-revision` (or `source-revision`) before GitHub API, preflight, or model calls. Mismatches fail fast with `TARGET_MISMATCH`; workflows adopting `base-revision` can drop local stale-event guards.
 
 | Input | Default | Purpose |
 | --- | --- | --- |
@@ -49,7 +51,8 @@ All 44 `action.yml` inputs are optional. Precedence order is `Action with:` inpu
 | `git-author-name` | Dynamic or `github-actions[bot]` | Optional commit author, committer, and DCO `Signed-off-by` name override |
 | `git-author-email` | Dynamic noreply email | Optional commit author, committer, and DCO `Signed-off-by` email override |
 | `upstream-records` | Unset | JSON array of precomputed upstream records (`github-release`, `git-tag`, `git-commit`, `http-json`, `custom-table`) |
-| `source-revision` | `GITHUB_SHA` | Git commit SHA or ref materialized as candidate source tree while keeping `GITHUB_SHA` as base |
+| `base-revision` | `GITHUB_SHA` | Git commit SHA or ref overriding `GITHUB_SHA` as target base revision (for replayed events) |
+| `source-revision` | `base-revision` or `GITHUB_SHA` | Git commit SHA or ref materialized as candidate source tree while keeping base revision |
 | `mcp-servers` | Taskpack `spec.mcp.servers` | JSON or YAML MCP server declarations merged by `id` (`LOOPWRIGHT_MCP_SERVERS` fallback) |
 | `wall-time-seconds` | `3600` | Run wall-time limit override (`60..21600`; `LOOPWRIGHT_WALL_TIME_SECONDS`) |
 | `total-tokens` | `20000000` | Total token ceiling (`1000..1000000000`; `LOOPWRIGHT_TOTAL_TOKENS`) |

@@ -71,7 +71,11 @@ Live runs enforce `policyProfile: github`, validate `spec.triggers` before `spec
 | Execute | Authors candidates in sandboxes with CAS pointers and runs local or external checks with bounded repair |
 | Publish | Streams verified CAS blobs into a head-pinned managed PR with DCO sign-off and `--force-with-lease` |
 
-Pass `source-revision` when preflight stages writable files onto a commit separate from `GITHUB_SHA`. Uncertain external outcomes stay `unknown` and are never retried silently.
+Pass `base-revision` (for example `HEAD` or a resolved branch SHA) when re-running older scheduled or dispatched events against current `main`. Workflows adopting `base-revision` can drop local stale-event guards so re-runs succeed against current `main`.
+
+On trigger events (`schedule`, `workflow_dispatch`, `repository_dispatch`, `release`), intake verifies workspace `HEAD` matches `base-revision` (or `source-revision`) before API, preflight, or model calls. Mismatches fail fast with `TARGET_MISMATCH`.
+
+Pass `source-revision` when preflight stages writable files onto a commit separate from `base-revision` (or `GITHUB_SHA` when unset). Uncertain external outcomes stay `unknown` and are never retried silently.
 
 Memory finalization follows `spec.memory.apply` (`separate-pull-request`, `inline-with-candidate`, `local-only`, or `disabled`) without blocking primary task completion. On GitHub-hosted runners (`RUNNER_ENVIRONMENT=github-hosted`), an omitted `spec.sandbox` selects `direct-dedicated`; self-hosted runners negotiate host OS sandboxes instead (see [Sandbox Backends](/loopwright/latest/docs/configuration/sandbox-backends/index.md)).
 
@@ -102,7 +106,8 @@ All Action inputs are optional. Precedence is `Action with:` inputs > `taskpack.
 | `mode` / `baseline-alignment` | `candidate` / `off` | `auto\|candidate\|no-change` and 3-way conflict policy |
 | `dry-run` / `force` | `false` / `false` | Compile statically without execution, or bypass `no_change`/dedupe |
 | `event-name` / `event-path` | `workflow_dispatch` / unset | Pass `github.event_name` and `github.event_path` for trigger checks |
-| `source-revision` / `upstream-records` | `GITHUB_SHA` / unset | Detached candidate base ref or precomputed upstream JSON |
+| `base-revision` / `source-revision` | `GITHUB_SHA` / `base-revision` | Target base SHA/ref override or detached candidate source ref |
+| `upstream-records` | Unset | Precomputed upstream JSON array |
 | `allow-privileged-execution` | `false` | Dual-key unlock for privileged execution capabilities |
 | `allow-workflow-writes` / `allow-host-mounts` | `false` / unset | Dual-key `.github/workflows/**` write unlock and host mount allowlist |
 | `provider`, `model`, `thinking`, `api`, `base-url` | Taskpack model pool | Model, reasoning level, wire API, and gateway overrides |
