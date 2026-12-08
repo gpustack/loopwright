@@ -171,6 +171,7 @@ jobs:
           allow-privileged-execution: 'true'
           event-name: ${{ github.event_name }}
           event-path: ${{ github.event_path }}
+          base-revision: ${{ steps.main_ref.outputs.sha }}
           run-root: ${{ runner.temp }}/loopwright-auto-sync
           run-id: auto-sync-${{ github.run_id }}-${{ github.run_attempt }}
           storage-profile: actions-basic
@@ -180,7 +181,6 @@ jobs:
           github-app-private-key: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_APP_PRIVATE_KEY || secrets.LOOPWRIGHT_APP_PRIVATE_KEY }}
           output: json,github-step-summary
         env:
-          GITHUB_SHA: ${{ steps.main_ref.outputs.sha }}
           GITHUB_REF: refs/heads/main
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LOOPWRIGHT_PROVIDER_TOKEN: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_LLM_AUTH_TOKEN || secrets.CI_GPUSTACK_CODEREVIEW_LLM_AUTH_TOKEN }}

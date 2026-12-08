@@ -749,6 +749,11 @@ with tarfile.open(sys.argv[1], "w:gz") as tf:
       workflowRaw.includes('taskpack-path: .auto-sync/taskpack.yaml'),
       true,
     );
+    assert.equal(
+      workflowRaw.includes('base-revision: ${{ steps.main_ref.outputs.sha }}'),
+      true,
+    );
+    assert.equal(workflowRaw.includes('GITHUB_SHA:'), false);
     assert.equal(workflowRaw.includes('mode: auto'), true);
     assert.equal(workflowRaw.includes("allow-privileged-execution: 'true'"), true);
     assert.equal(workflowRaw.includes('allow-workflow-writes'), false);
