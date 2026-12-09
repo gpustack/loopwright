@@ -75,6 +75,33 @@ test('digest mismatch still refuses RECOVERY_REQUIRED instead of a soft error', 
   }
 });
 
+test('a vanished target refuses RECOVERY_REQUIRED as state drift, not a soft error', async () => {
+  const { root, meta, cleanup } = await createWorkspace();
+  try {
+    await rm(join(root, 'proposal.json'));
+    await assert.rejects(executeOwnedRead(meta, { offset: 1 }, new AbortController().signal, root), refusal('RECOVERY_REQUIRED'));
+  } finally {
+    await cleanup();
+  }
+});
+
+test('non-UTF-8 content refuses RECOVERY_REQUIRED instead of a soft error', async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'loopwright-read-domain-'));
+  try {
+    const bytes = Buffer.from([0xff, 0xfe, 0x00, 0x81]);
+    await writeFile(join(root, 'blob.bin'), bytes);
+    const meta: OwnedReadInput = {
+      path: 'blob.bin',
+      fileDigest: digest(bytes).hex,
+      fileBytes: bytes.byteLength,
+      resultBytes: 1_000_000,
+    };
+    await assert.rejects(executeOwnedRead(meta, { offset: 1 }, new AbortController().signal, root), refusal('RECOVERY_REQUIRED'));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('an aborted read rethrows instead of returning a soft error', async () => {
   const { root, meta, cleanup } = await createWorkspace();
   try {

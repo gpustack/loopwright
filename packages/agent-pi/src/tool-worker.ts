@@ -18,20 +18,26 @@ export interface OwnedReadInput { readonly path: string | null; readonly fileDig
 /**
  * Run the mediated read tool against a candidate root (the sandbox container path by default).
  * Traversal, .git segments, malformed paths, digest mismatches, and size limit breaches stay hard
- * refusals; a benign model-correctable failure (an offset past end of file) returns a soft error
- * result carrying the tool message so the model can retry, leaving the worker reply code null.
+ * refusals; sandbox fs and decode failures refuse RECOVERY_REQUIRED as state drift against the
+ * host-pinned digest; a benign model-correctable failure (an offset past end of file) returns a soft
+ * error result carrying the tool message so the model can retry, leaving the worker reply code null.
  */
 export async function executeOwnedRead(meta: OwnedReadInput, args: Record<string, unknown>, signal: AbortSignal, candidateRoot = '/workspace/candidate'): Promise<ToolResult> {
   if (typeof meta.path !== 'string' || !meta.path || !/^(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/.test(meta.path) || meta.path.split('/').some(part => part === '.' || part === '..' || part.toLowerCase() === '.git')) refuse('TOOL_DENIED');
   const expected = candidateRoot + '/' + meta.path, readFileMaxBytes = Math.min(meta.fileBytes, LIMITS.artifactBytes);
   const check = async (path: string) => { if (path !== expected) refuse('TOOL_DENIED'); const info = await lstat(path); if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > readFileMaxBytes) refuse('TOOL_DENIED'); };
-  const read = createReadTool(candidateRoot, { autoResizeImages: false, operations: { access: check, detectImageMimeType: async () => null, readFile: async path => {
+  // Fs and decode failures inside the sandboxed operations are state drift against the host-pinned
+  // digest, not model input errors; refuse instead of letting them reach the soft-error catch.
+  const drift = async <T>(run: () => Promise<T>): Promise<T> => {
+    try { return await run(); } catch (error) { if (error instanceof PiFailure) throw error; refuse('RECOVERY_REQUIRED'); }
+  };
+  const read = createReadTool(candidateRoot, { autoResizeImages: false, operations: { access: async path => { await drift(() => check(path)); }, detectImageMimeType: async () => null, readFile: async path => drift(async () => {
     await check(path); const fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     try { const info = await fd.stat(); if (!info.isFile() || info.nlink !== 1 || info.size > readFileMaxBytes) refuse('TOOL_DENIED'); const bytes = Buffer.alloc(info.size + 1); let offset = 0;
       while (offset < bytes.length) { const next = await fd.read(bytes, offset, bytes.length - offset, offset); if (!next.bytesRead) break; offset += next.bytesRead; }
       const data = bytes.subarray(0, offset); if (offset !== info.size || digest(data).hex !== meta.fileDigest) refuse('RECOVERY_REQUIRED'); new TextDecoder('utf-8', { fatal: true }).decode(data); return data;
     } finally { await fd.close(); }
-  } } });
+  }) } });
   try {
     return clampToolResultBytes(
       textResult(await read.execute('owned-read', { ...args, path: meta.path } as Parameters<typeof read.execute>[1], signal)),
