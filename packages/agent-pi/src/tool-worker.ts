@@ -13,6 +13,36 @@ function textResult(value: AgentToolResult<unknown>): ToolResult {
   return { content: value.content.map(block => { if (block.type !== 'text') refuse('TOOL_DENIED'); return { type: 'text', text: block.text }; }),
     details: value.details ?? null, ...(value.isError ? { isError: true } : {}), ...(value.structuredContent === undefined ? {} : { structuredContent: value.structuredContent }) };
 }
+/** Read metadata from the execute-tool envelope: candidate-relative path, content digest, and byte budgets. */
+export interface OwnedReadInput { readonly path: string | null; readonly fileDigest: string | null; readonly fileBytes: number; readonly resultBytes: number }
+/**
+ * Run the mediated read tool against a candidate root (the sandbox container path by default).
+ * Traversal, .git segments, malformed paths, digest mismatches, and size limit breaches stay hard
+ * refusals; a benign model-correctable failure (an offset past end of file) returns a soft error
+ * result carrying the tool message so the model can retry, leaving the worker reply code null.
+ */
+export async function executeOwnedRead(meta: OwnedReadInput, args: Record<string, unknown>, signal: AbortSignal, candidateRoot = '/workspace/candidate'): Promise<ToolResult> {
+  if (typeof meta.path !== 'string' || !meta.path || !/^(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/.test(meta.path) || meta.path.split('/').some(part => part === '.' || part === '..' || part.toLowerCase() === '.git')) refuse('TOOL_DENIED');
+  const expected = candidateRoot + '/' + meta.path, readFileMaxBytes = Math.min(meta.fileBytes, LIMITS.artifactBytes);
+  const check = async (path: string) => { if (path !== expected) refuse('TOOL_DENIED'); const info = await lstat(path); if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > readFileMaxBytes) refuse('TOOL_DENIED'); };
+  const read = createReadTool(candidateRoot, { autoResizeImages: false, operations: { access: check, detectImageMimeType: async () => null, readFile: async path => {
+    await check(path); const fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try { const info = await fd.stat(); if (!info.isFile() || info.nlink !== 1 || info.size > readFileMaxBytes) refuse('TOOL_DENIED'); const bytes = Buffer.alloc(info.size + 1); let offset = 0;
+      while (offset < bytes.length) { const next = await fd.read(bytes, offset, bytes.length - offset, offset); if (!next.bytesRead) break; offset += next.bytesRead; }
+      const data = bytes.subarray(0, offset); if (offset !== info.size || digest(data).hex !== meta.fileDigest) refuse('RECOVERY_REQUIRED'); new TextDecoder('utf-8', { fatal: true }).decode(data); return data;
+    } finally { await fd.close(); }
+  } } });
+  try {
+    return clampToolResultBytes(
+      textResult(await read.execute('owned-read', { ...args, path: meta.path } as Parameters<typeof read.execute>[1], signal)),
+      meta.resultBytes,
+      { tool: 'read', offset: args.offset },
+    );
+  } catch (error) {
+    if (error instanceof PiFailure || signal.aborted) throw error;
+    return { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }], isError: true, details: null };
+  }
+}
 /** Separate Linux role. It can return tool data, never ask for model sends or host candidate commits. */
 export function runToolWorker(nonce: string): void {
   const channel = new Channel(nonce, process.stdin, process.stdout), cancel = new AbortController(); let used = false, complete = false;
@@ -23,27 +53,12 @@ export function runToolWorker(nonce: string): void {
     if (message.kind !== 'execute-tool' || used) throw new Error('Unsupported tool command'); used = true;
     const envelope = message.body as { metadata: { name: string; path: string | null; fileDigest: string | null; fileBytes: number; resultBytes: number; wallMs: number }; bytes: Uint8Array }, meta = envelope.metadata;
     integer(meta.fileBytes, 1, OVERLAY_LIMITS.maxMaxBytes); integer(meta.resultBytes, 1, 4194304); integer(meta.wallMs, 1, 1800000);
-    const readFileMaxBytes = Math.min(meta.fileBytes, LIMITS.artifactBytes);
     if (envelope.bytes.length > 4194304) refuse('OUTPUT_LIMIT');
     const args = parseBoundedJson(new TextDecoder('utf-8', { fatal: true }).decode(envelope.bytes), { nodes: 262144, array: 4096 }) as Record<string, unknown>;
     let result: ToolResult, produced = 0, overflow = false, code: string | null = null;
     try {
       if (meta.name === 'read') {
-        if (typeof meta.path !== 'string' || !meta.path || !/^(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/.test(meta.path) || meta.path.split('/').some(part => part === '.' || part === '..')) refuse('TOOL_DENIED');
-        const expected = '/workspace/candidate/' + meta.path;
-        const check = async (path: string) => { if (path !== expected) refuse('TOOL_DENIED'); const info = await lstat(path); if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > readFileMaxBytes) refuse('TOOL_DENIED'); };
-        const read = createReadTool('/workspace/candidate', { autoResizeImages: false, operations: { access: check, detectImageMimeType: async () => null, readFile: async path => {
-          await check(path); const fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-          try { const info = await fd.stat(); if (!info.isFile() || info.nlink !== 1 || info.size > readFileMaxBytes) refuse('TOOL_DENIED'); const bytes = Buffer.alloc(info.size + 1); let offset = 0;
-            while (offset < bytes.length) { const next = await fd.read(bytes, offset, bytes.length - offset, offset); if (!next.bytesRead) break; offset += next.bytesRead; }
-            const data = bytes.subarray(0, offset); if (offset !== info.size || digest(data).hex !== meta.fileDigest) refuse('RECOVERY_REQUIRED'); new TextDecoder('utf-8', { fatal: true }).decode(data); return data;
-          } finally { await fd.close(); }
-        } } });
-        result = clampToolResultBytes(
-          textResult(await read.execute('owned-read', { ...args, path: meta.path } as Parameters<typeof read.execute>[1], cancel.signal)),
-          meta.resultBytes,
-          { tool: 'read', offset: args.offset },
-        );
+        result = await executeOwnedRead({ path: meta.path, fileDigest: meta.fileDigest, fileBytes: meta.fileBytes, resultBytes: meta.resultBytes }, args, cancel.signal);
       } else if (meta.name === 'bash') {
         const native = createLocalBashOperations({ shellPath: '/bin/bash' }), output = new AbortController();
         const bash = createBashTool('/scratch', { exposeSessionEnvironment: false, shellPath: '/bin/bash', operations: { exec: async (command, cwd, options) => {
