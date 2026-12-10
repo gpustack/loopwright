@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /* global console, process */
-import { spawn } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -34,8 +34,9 @@ const EXTRA_TESTS = [
   { pkg: 'controller', path: 'packages/controller/qualification/schedule.test.mjs' },
 ];
 
-// Calibrated LPT weights (approximate relative cost in seconds) so both multi-core worker queues
-// and CI shards schedule heavy integration suites first without tail stragglers.
+// Calibrated LPT weights (approximate relative cost in seconds) so CI shards schedule heavy
+// integration suites first without tail stragglers. Unsharded no-arg runs ignore this order:
+// they sequence whole packages, each pool keeping its discovery (alphabetical) order.
 const PRIORITY_WEIGHTS = new Map([
   ['evolve-cli.test.js', 85],
   ['self-upgrade-taskpack.test.js', 75],
@@ -157,18 +158,23 @@ const selectedPackages = parsed.pkgs.size > 0
 const selectedPkgSet = new Set(selectedPackages);
 
 const discovered = [];
+const filesByPkg = new Map(selectedPackages.map(pkg => [pkg, []]));
 for (const pkg of selectedPackages) {
   const dir = join(REPO_ROOT, '.test-build', 'packages', pkg, 'test');
   const entries = readdirSync(dir)
     .filter(name => name.endsWith('.test.js'))
     .sort((a, b) => a.localeCompare(b, 'en'));
+  const pkgFiles = filesByPkg.get(pkg) ?? [];
   for (const entry of entries) {
-    discovered.push(`.test-build/packages/${pkg}/test/${entry}`);
+    const rel = `.test-build/packages/${pkg}/test/${entry}`;
+    discovered.push(rel);
+    pkgFiles.push(rel);
   }
 }
 for (const extra of EXTRA_TESTS) {
   if (selectedPkgSet.has(extra.pkg)) {
     discovered.push(extra.path);
+    (filesByPkg.get(extra.pkg) ?? []).push(extra.path);
   }
 }
 
@@ -213,16 +219,26 @@ if (parsed.listOnly) {
       ? Math.min(4, Math.max(2, availableParallelism()))
       : Math.min(6, Math.max(2, Math.floor(availableParallelism() / 3)));
 
-  const child = spawn(process.execPath, ['--test', `--test-concurrency=${String(concurrency)}`, ...targetFiles], {
-    cwd: REPO_ROOT,
-    stdio: 'inherit',
-  });
-
-  child.on('exit', (code, signal) => {
-    if (signal !== null) {
-      process.kill(process.pid, signal);
-      return;
+  // A no-arg run sequences one node --test per package: a single all-package pool lets
+  // timer-bound tests (benchmark gates, child-process supervision) starve under slot
+  // contention and stretch wall time far past the per-package sum. Explicit --pkg and
+  // --shard selections keep the single-pool behavior. The first failing package aborts the
+  // run; later packages' failures surface on the next run.
+  const groups = parsed.pkgs.size > 0 || parsed.shard !== null
+    ? [targetFiles]
+    : selectedPackages.map(pkg => filesByPkg.get(pkg) ?? []).filter(files => files.length > 0);
+  for (const files of groups) {
+    const child = spawnSync(process.execPath, ['--test', `--test-concurrency=${String(concurrency)}`, ...files], {
+      cwd: REPO_ROOT,
+      stdio: 'inherit',
+    });
+    if (child.signal !== null) {
+      process.kill(process.pid, child.signal);
     }
-    process.exit(code ?? 1);
-  });
+    const code = child.status ?? 1;
+    if (code !== 0) {
+      process.exit(code);
+    }
+  }
+  process.exit(0);
 }
