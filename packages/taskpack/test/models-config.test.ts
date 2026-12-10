@@ -128,7 +128,7 @@ describe('models-config.ts: validation, token pools, and health selection', () =
         scope: { writable: ['docs/**'], protected: [] },
         models: [
           { provider: 'openai', id: 'gpt-5', apiKeyEnv: 'OPENAI_API_KEY' },
-          { provider: 'anthropic', id: 'claude-sonnet-4-5', apiKeyEnv: 'ANTHROPIC_API_KEY' },
+          { provider: 'anthropic', id: 'claude-sonnet-4-6', apiKeyEnv: 'ANTHROPIC_API_KEY' },
         ],
         verification: { localChecks: [], externalGates: [] },
       },
@@ -138,7 +138,7 @@ describe('models-config.ts: validation, token pools, and health selection', () =
       repository: 'local/repo',
       baseRevision: 'a'.repeat(40),
       sourceRevision: 'a'.repeat(40),
-      roleSelection: { model: 'claude-sonnet-4-5' },
+      roleSelection: { model: 'claude-sonnet-4-6' },
       budgets: {
         wallTimeMs: 60_000,
         totalTokens: 100_000,
@@ -164,6 +164,6 @@ describe('models-config.ts: validation, token pools, and health selection', () =
     });
     assert.equal(modelPinned.length, 1);
     assert.equal(modelPinned[0]?.selection.provider, 'anthropic');
-    assert.equal(modelPinned[0]?.selection.model, 'claude-sonnet-4-5');
+    assert.equal(modelPinned[0]?.selection.model, 'claude-sonnet-4-6');
   });
 });
