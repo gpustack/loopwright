@@ -636,7 +636,7 @@ describe('github-app turnkey-memory hardware TargetMatrixCell projection', () =>
           ...baseManifestObj.spec,
           models: [
             { provider: 'openai', id: 'gpt-4.1-mini' },
-            { provider: 'anthropic', id: 'claude-sonnet-4-5' },
+            { provider: 'anthropic', id: 'claude-sonnet-4-6' },
           ],
         },
       };
@@ -1074,7 +1074,7 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({ disposition
           ...baseManifestObj.spec,
           models: [
             { provider: 'openai', id: 'gpt-5', apiKeyEnv: 'MANIFEST_KEY' },
-            { provider: 'anthropic', id: 'claude-sonnet-4-5', apiKeyEnv: 'BACKUP_KEY' },
+            { provider: 'anthropic', id: 'claude-sonnet-4-6', apiKeyEnv: 'BACKUP_KEY' },
           ],
         },
       };

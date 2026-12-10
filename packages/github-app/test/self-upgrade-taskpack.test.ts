@@ -109,6 +109,7 @@ describe('Self-upgrade dogfooding Taskpack, preflight stager, and OS-contained c
       'package-lock.json',
       'packages/agent-pi/package.json',
       'packages/taskpack/package.json',
+      'packages/taskpack/test/models-config.test.ts',
       'docs/development.md',
     ]) {
       const check = isWritablePath(contract, rel);

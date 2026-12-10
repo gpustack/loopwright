@@ -51,18 +51,18 @@ test('built-in token Pi providers (zai/glm-5.3, zai-coding-cn/glm-5.3, anthropic
     api: 'openai-completions',
   }), (err: { detail?: { code?: string }; message?: string }) => (err.detail?.code ?? err.message) === 'THINKING_UNSUPPORTED');
 
-  // anthropic uses x-api-key unless customProvider.authHeader === true
-  const anthropicModel = resolveBuiltInPiCatalogModel('anthropic', 'claude-sonnet-4-5');
-  if (anthropicModel) {
-    const sel = validateSelection({
-      provider: 'anthropic',
-      model: anthropicModel.id,
-      thinking: 'high',
-      api: 'anthropic-messages',
-    });
-    assert.equal(resolveProviderAuthHeaderName(sel), 'x-api-key');
-    assert.equal(resolveProviderDestination(sel), 'https://api.anthropic.com/v1/messages?beta=true');
-  }
+  // anthropic uses x-api-key unless customProvider.authHeader === true.
+  // Derived from the shipped catalog so an upstream prune cannot void the probe.
+  const [anthropicEntry] = builtInCatalogEntries('anthropic', 'anthropic-messages');
+  assert.ok(anthropicEntry, 'anthropic: built-in catalog declares no anthropic-messages models');
+  const anthropicSel = validateSelection({
+    provider: 'anthropic',
+    model: anthropicEntry.id,
+    thinking: 'high',
+    api: 'anthropic-messages',
+  });
+  assert.equal(resolveProviderAuthHeaderName(anthropicSel), 'x-api-key');
+  assert.equal(resolveProviderDestination(anthropicSel), 'https://api.anthropic.com/v1/messages?beta=true');
 });
 
 test('custom compatible Pi provider validates samplingParams and zai thinkingFormat while refusing OAuth and !command', () => {

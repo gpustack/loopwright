@@ -475,7 +475,7 @@ test('adapter: pi role with roleModelOverrides validates against @loopwright/age
     const mismatchedProviderLoaded = good(await loadConfiguration(
       {
         ...f.input,
-        roleModelOverrides: [{ roleId: 'builder', provider: 'anthropic', model: 'claude-sonnet-4-5', thinking: 'medium' }],
+        roleModelOverrides: [{ roleId: 'builder', provider: 'anthropic', model: 'claude-sonnet-4-6', thinking: 'medium' }],
       },
       { environment: name => f.environment[name] },
     ));
