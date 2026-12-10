@@ -37,6 +37,7 @@ spec:
       - packages/decisions/**
       - packages/github-app/**
       - packages/taskpack/package.json
+      - packages/taskpack/test/**
       - docs/**
     protected:
       - .claude/**
