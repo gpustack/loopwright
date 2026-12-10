@@ -184,7 +184,7 @@ spec:
         implementation: command.v1
         parameters:
           script: .auto-sync/checks/verify.sh
-          timeoutSeconds: 2100
+          timeoutSeconds: 2520
           allowReadOnlyGitHubToken: false
           networkMode: loopback-only
           env:
@@ -229,7 +229,7 @@ spec:
     contextWindow: 1000000
     maxOutputTokens: 65536
     maxModelCalls: 128
-    commandTimeoutSeconds: 2100
+    commandTimeoutSeconds: 2520
     toolTimeoutSeconds: 300
     maxAttempts: 3
     overlay:
