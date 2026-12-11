@@ -117,14 +117,14 @@ export async function validateRequestResources(bytes: Uint8Array, input: PiOpenI
       if (prompt !== await frozenSummarizationPrompt() || Array.isArray(body.tools) && body.tools.length) refuse('RESOURCE_MISMATCH', '/request/system');
     } else {
       if (prompt !== expectedExecutePrompt) {
-        process.stderr.write(`[lw-refusal-dump /request/system] actual(${prompt.length})=${refusalExcerpt(prompt, 360)} expected(${expectedExecutePrompt.length})=${refusalExcerpt(expectedExecutePrompt, 360)}\n`);
-        refuse('RESOURCE_MISMATCH', `/request/system?dumpActual=${refusalExcerpt(prompt, 240)}`);
+        process.stderr.write(`[lw-refusal-dump site=anth-system] actual(${prompt.length})=${refusalExcerpt(prompt, 360)} expected(${expectedExecutePrompt.length})=${refusalExcerpt(expectedExecutePrompt, 360)}\n`);
+        refuse('RESOURCE_MISMATCH', '/request/system?site=anth-system');
       }
       for (const message of body.messages as { role: string; content: unknown }[]) if (message.role === 'system') {
         const update = extractTextContent(message.content);
         if (!allowedUpdates.includes(update)) {
-          process.stderr.write(`[lw-refusal-dump /request/messages] actual(${update.length})=${refusalExcerpt(update, 360)} allowed0(${allowedUpdates[0]?.length ?? 0})=${refusalExcerpt(allowedUpdates[0] ?? '', 200)}\n`);
-          refuse('RESOURCE_MISMATCH', `/request/messages?dumpActual=${refusalExcerpt(update, 240)}`);
+          process.stderr.write(`[lw-refusal-dump site=anth-mid] actual(${update.length})=${refusalExcerpt(update, 360)} allowed0(${allowedUpdates[0]?.length ?? 0})=${refusalExcerpt(allowedUpdates[0] ?? '', 200)}\n`);
+          refuse('RESOURCE_MISMATCH', '/request/messages?site=anth-mid');
         }
       }
     }
@@ -133,33 +133,34 @@ export async function validateRequestResources(bytes: Uint8Array, input: PiOpenI
 
   if (api === 'openai-completions') {
     if (!Array.isArray(body.messages) || body.messages.length === 0) {
-      process.stderr.write(`[lw-refusal-dump openai-completions shape] messages=${JSON.stringify(body.messages === undefined ? 'undefined' : Array.isArray(body.messages) ? `array(${body.messages.length})` : typeof body.messages)} keys=${JSON.stringify(Object.keys(body))}\n`);
-      refuse('RESOURCE_MISMATCH', `/request/messages?dumpShape=empty`);
+      process.stderr.write(`[lw-refusal-dump site=oc-shape] messages=${JSON.stringify(body.messages === undefined ? 'undefined' : Array.isArray(body.messages) ? `array(${body.messages.length})` : typeof body.messages)} keys=${JSON.stringify(Object.keys(body))}\n`);
+      refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-shape');
     }
     const messages = body.messages as { role?: unknown; content?: unknown }[];
     const first = messages[0];
     if (!first || (first.role !== 'system' && first.role !== 'developer')) {
-      process.stderr.write(`[lw-refusal-dump openai-completions first] role=${JSON.stringify(first?.role)} keys=${JSON.stringify(Object.keys(body))} msg0=${JSON.stringify(first).slice(0, 300)}\n`);
-      refuse('RESOURCE_MISMATCH', `/request/messages?dumpFirst=${JSON.stringify(first?.role)}`);
+      process.stderr.write(`[lw-refusal-dump site=oc-first] role=${JSON.stringify(first?.role)} contentType=${typeof first?.content} keys=${JSON.stringify(Object.keys(body))}\n`);
+      refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-first');
     }
     const prompt = extractTextContent(first.content);
     if (kind === 'compact') {
-      if (prompt !== await frozenSummarizationPrompt() || Array.isArray(body.tools) && body.tools.length) {
-        const expectedCompact = await frozenSummarizationPrompt();
-        process.stderr.write(`[lw-refusal-dump openai-completions compact] prompt(${prompt.length})=${refusalExcerpt(prompt, 360)} expected(${expectedCompact.length})=${refusalExcerpt(expectedCompact, 200)} tools=${JSON.stringify(Array.isArray(body.tools) ? body.tools.map((t: { type?: string; function?: { name?: string } }) => t.function?.name ?? t.type) : null)}\n`);
-        refuse('RESOURCE_MISMATCH', `/request/messages?dumpCompact=${refusalExcerpt(prompt, 240)}`);
+      const expectedCompact = await frozenSummarizationPrompt();
+      const toolCount = Array.isArray(body.tools) ? body.tools.length : 0;
+      if (prompt !== expectedCompact || toolCount > 0) {
+        process.stderr.write(`[lw-refusal-dump site=oc-compact] prompt(${prompt.length})=${refusalExcerpt(prompt, 360)} expected(${expectedCompact.length})=${refusalExcerpt(expectedCompact, 200)} tools=${toolCount}\n`);
+        refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-compact');
       }
     } else {
       if (prompt !== expectedExecutePrompt) {
-        process.stderr.write(`[lw-refusal-dump openai-completions /request/messages] actual(${prompt.length})=${refusalExcerpt(prompt, 360)}\n`);
-        refuse('RESOURCE_MISMATCH', `/request/messages?dumpActual=${refusalExcerpt(prompt, 240)}`);
+        process.stderr.write(`[lw-refusal-dump site=oc-prompt] actual(${prompt.length})=${refusalExcerpt(prompt, 360)}\n`);
+        refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-prompt');
       }
       for (const message of messages.slice(1)) {
         if (message.role === 'system' || message.role === 'developer') {
           const update = extractTextContent(message.content);
           if (!allowedUpdates.includes(update)) {
-            process.stderr.write(`[lw-refusal-dump openai-completions /request/messages] mid(${update.length})=${refusalExcerpt(update, 360)}\n`);
-            refuse('RESOURCE_MISMATCH', `/request/messages?dumpMid=${refusalExcerpt(update, 240)}`);
+            process.stderr.write(`[lw-refusal-dump site=oc-mid] mid(${update.length})=${refusalExcerpt(update, 360)}\n`);
+            refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-mid');
           }
         }
       }
