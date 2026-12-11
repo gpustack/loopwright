@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global console, process */
+/* global console, process, setTimeout */
 import { spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
@@ -233,7 +233,11 @@ if (parsed.listOnly) {
       stdio: 'inherit',
     });
     if (child.signal !== null) {
+      // Forward the child's signal: SIGKILL terminates immediately; a catchable signal's
+      // default handler delivers asynchronously, so hold the loop briefly before the
+      // fail-closed exit below — otherwise process.exit would preempt the delivery.
       process.kill(process.pid, child.signal);
+      await new Promise(resolve => setTimeout(resolve, 250));
     }
     const code = child.status ?? 1;
     if (code !== 0) {
