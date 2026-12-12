@@ -99,6 +99,16 @@ function refusalExcerpt(text: string, bytes: number): string {
   const head = text.slice(0, bytes);
   return JSON.stringify(head.length === text.length ? head : `${head}…(+${text.length - head.length})`);
 }
+/** First divergence descriptor between two strings; metadata only, no content. */
+function firstDivergence(actual: string, expected: string): string {
+  if (actual === expected) return 'eq';
+  const min = Math.min(actual.length, expected.length);
+  let index = 0;
+  while (index < min && actual[index] === expected[index]) index += 1;
+  if (index === min) return actual.length > expected.length ? `suffix+${actual.length - expected.length}` : `short-${expected.length - actual.length}`;
+  return `div@${index}`;
+}
+
 /** Checks runtime-owned prompt text as well as resource identity; caller content cannot select this branch. */
 export async function validateRequestResources(bytes: Uint8Array, input: PiOpenInput, kind: 'execute' | 'compact'): Promise<void> {
   const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as Record<string, unknown>;
@@ -118,7 +128,7 @@ export async function validateRequestResources(bytes: Uint8Array, input: PiOpenI
     } else {
       if (prompt !== expectedExecutePrompt) {
         process.stderr.write(`[lw-refusal-dump site=anth-system] actual(${prompt.length})=${refusalExcerpt(prompt, 360)} expected(${expectedExecutePrompt.length})=${refusalExcerpt(expectedExecutePrompt, 360)}\n`);
-        refuse('RESOURCE_MISMATCH', '/request/system?site=anth-system');
+        refuse('RESOURCE_MISMATCH', `/request/system?site=anth-system&len=${prompt.length}&exp=${expectedExecutePrompt.length}&diff=${firstDivergence(prompt, expectedExecutePrompt)}`);
       }
       for (const message of body.messages as { role: string; content: unknown }[]) if (message.role === 'system') {
         const update = extractTextContent(message.content);
@@ -153,7 +163,7 @@ export async function validateRequestResources(bytes: Uint8Array, input: PiOpenI
     } else {
       if (prompt !== expectedExecutePrompt) {
         process.stderr.write(`[lw-refusal-dump site=oc-prompt] actual(${prompt.length})=${refusalExcerpt(prompt, 360)}\n`);
-        refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-prompt');
+        refuse('RESOURCE_MISMATCH', `/request/messages?site=oc-prompt&len=${prompt.length}&exp=${expectedExecutePrompt.length}&diff=${firstDivergence(prompt, expectedExecutePrompt)}`);
       }
       for (const message of messages.slice(1)) {
         if (message.role === 'system' || message.role === 'developer') {
