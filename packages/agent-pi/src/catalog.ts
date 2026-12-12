@@ -208,6 +208,32 @@ export function resolveBuiltInPiCatalogModel(provider: string, modelId: string, 
   return null;
 }
 
+const builtInCatalogNamesByProvider = new Map<string, Map<string, string> | null>();
+/** Display name of a built-in catalog model (the pi-ai record's `name`), or null for custom or unknown models. */
+export function resolveBuiltInPiCatalogModelName(provider: string, modelId: string): string | null {
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(provider)) return null;
+  let names = builtInCatalogNamesByProvider.get(provider);
+  if (names === undefined) {
+    const filePath = fileURLToPath(new URL(`./providers/data/${provider}.json`, import.meta.resolve('@earendil-works/pi-ai')));
+    if (!existsSync(filePath)) {
+      builtInCatalogNamesByProvider.set(provider, null);
+      return null;
+    }
+    const data = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, Record<string, { id?: string; name?: string }>>;
+    names = new Map();
+    for (const section of Object.values(data)) {
+      for (const [id, entry] of Object.entries(section ?? {})) {
+        if (!id.startsWith('chat:')) continue;
+        if (typeof entry.id === 'string' && typeof entry.name === 'string' && entry.name.length > 0) {
+          names.set(entry.id, entry.name);
+        }
+      }
+    }
+    builtInCatalogNamesByProvider.set(provider, names);
+  }
+  return names?.get(modelId) ?? null;
+}
+
 export function resolveCatalogModel(selection: PiModelSelection): { readonly record: CatalogModelRecord; readonly rawForDigest: unknown } {
   if (DISALLOWED_ADAPTER_OAUTH_PROVIDERS.has(selection.provider)) {
     refuse('SEND_PATH_UNSUPPORTED', '/policy/selection');
