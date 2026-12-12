@@ -94,6 +94,11 @@ function extractTextContent(value: unknown): string {
   return value.map(item => text((item as { text?: unknown }).text)).join('\n\n');
 }
 
+/** Bounded excerpt of a request string for refusal diagnostics; never dumps full prompts. */
+function refusalExcerpt(text: string, bytes: number): string {
+  const head = text.slice(0, bytes);
+  return JSON.stringify(head.length === text.length ? head : `${head}…(+${text.length - head.length})`);
+}
 /** Checks runtime-owned prompt text as well as resource identity; caller content cannot select this branch. */
 export async function validateRequestResources(bytes: Uint8Array, input: PiOpenInput, kind: 'execute' | 'compact'): Promise<void> {
   const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as Record<string, unknown>;
@@ -111,29 +116,52 @@ export async function validateRequestResources(bytes: Uint8Array, input: PiOpenI
     if (kind === 'compact') {
       if (prompt !== await frozenSummarizationPrompt() || Array.isArray(body.tools) && body.tools.length) refuse('RESOURCE_MISMATCH', '/request/system');
     } else {
-      if (prompt !== expectedExecutePrompt) refuse('RESOURCE_MISMATCH', '/request/system');
+      if (prompt !== expectedExecutePrompt) {
+        process.stderr.write(`[lw-refusal-dump site=anth-system] actual(${prompt.length})=${refusalExcerpt(prompt, 360)} expected(${expectedExecutePrompt.length})=${refusalExcerpt(expectedExecutePrompt, 360)}\n`);
+        refuse('RESOURCE_MISMATCH', '/request/system?site=anth-system');
+      }
       for (const message of body.messages as { role: string; content: unknown }[]) if (message.role === 'system') {
         const update = extractTextContent(message.content);
-        if (!allowedUpdates.includes(update)) refuse('RESOURCE_MISMATCH', '/request/messages');
+        if (!allowedUpdates.includes(update)) {
+          process.stderr.write(`[lw-refusal-dump site=anth-mid] actual(${update.length})=${refusalExcerpt(update, 360)} allowed0(${allowedUpdates[0]?.length ?? 0})=${refusalExcerpt(allowedUpdates[0] ?? '', 200)}\n`);
+          refuse('RESOURCE_MISMATCH', '/request/messages?site=anth-mid');
+        }
       }
     }
     return;
   }
 
   if (api === 'openai-completions') {
-    if (!Array.isArray(body.messages) || body.messages.length === 0) refuse('RESOURCE_MISMATCH', '/request/messages');
+    if (!Array.isArray(body.messages) || body.messages.length === 0) {
+      process.stderr.write(`[lw-refusal-dump site=oc-shape] messages=${JSON.stringify(body.messages === undefined ? 'undefined' : Array.isArray(body.messages) ? `array(${body.messages.length})` : typeof body.messages)} keys=${JSON.stringify(Object.keys(body))}\n`);
+      refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-shape');
+    }
     const messages = body.messages as { role?: unknown; content?: unknown }[];
     const first = messages[0];
-    if (!first || (first.role !== 'system' && first.role !== 'developer')) refuse('RESOURCE_MISMATCH', '/request/messages');
+    if (!first || (first.role !== 'system' && first.role !== 'developer')) {
+      process.stderr.write(`[lw-refusal-dump site=oc-first] role=${JSON.stringify(first?.role)} contentType=${typeof first?.content} keys=${JSON.stringify(Object.keys(body))}\n`);
+      refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-first');
+    }
     const prompt = extractTextContent(first.content);
     if (kind === 'compact') {
-      if (prompt !== await frozenSummarizationPrompt() || Array.isArray(body.tools) && body.tools.length) refuse('RESOURCE_MISMATCH', '/request/messages');
+      const expectedCompact = await frozenSummarizationPrompt();
+      const toolCount = Array.isArray(body.tools) ? body.tools.length : 0;
+      if (prompt !== expectedCompact || toolCount > 0) {
+        process.stderr.write(`[lw-refusal-dump site=oc-compact] prompt(${prompt.length})=${refusalExcerpt(prompt, 360)} expected(${expectedCompact.length})=${refusalExcerpt(expectedCompact, 200)} tools=${toolCount}\n`);
+        refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-compact');
+      }
     } else {
-      if (prompt !== expectedExecutePrompt) refuse('RESOURCE_MISMATCH', '/request/messages');
+      if (prompt !== expectedExecutePrompt) {
+        process.stderr.write(`[lw-refusal-dump site=oc-prompt] actual(${prompt.length})=${refusalExcerpt(prompt, 360)}\n`);
+        refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-prompt');
+      }
       for (const message of messages.slice(1)) {
         if (message.role === 'system' || message.role === 'developer') {
           const update = extractTextContent(message.content);
-          if (!allowedUpdates.includes(update)) refuse('RESOURCE_MISMATCH', '/request/messages');
+          if (!allowedUpdates.includes(update)) {
+            process.stderr.write(`[lw-refusal-dump site=oc-mid] mid(${update.length})=${refusalExcerpt(update, 360)}\n`);
+            refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-mid');
+          }
         }
       }
     }
