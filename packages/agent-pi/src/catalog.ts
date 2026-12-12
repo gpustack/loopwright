@@ -168,21 +168,38 @@ function validateThinkingAgainstModel(thinking: string, model: CatalogModelRecor
   }
 }
 
-export function resolveBuiltInPiCatalogModel(provider: string, modelId: string, api?: string): CatalogModelRecord | null {
+type BuiltInCatalogEntry = {
+  id?: string;
+  name?: string;
+  api?: string;
+  provider?: string;
+  baseUrl?: string;
+  reasoning?: boolean;
+  contextWindow?: number;
+  maxTokens?: number;
+  thinkingLevelMap?: Record<string, string | null>;
+  cost?: unknown;
+};
+
+const builtInProviderCatalogCache = new Map<string, Record<string, Record<string, BuiltInCatalogEntry>> | null>();
+
+/** Raw pi-ai provider catalog entries, loaded once per provider per process; null when the provider is not built in. */
+function loadBuiltInProviderCatalog(provider: string): Record<string, Record<string, BuiltInCatalogEntry>> | null {
   if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(provider)) return null;
-  const filePath = fileURLToPath(new URL(`./providers/data/${provider}.json`, import.meta.resolve('@earendil-works/pi-ai')));
-  if (!existsSync(filePath)) return null;
-  const data = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, Record<string, {
-    id?: string;
-    api?: string;
-    provider?: string;
-    baseUrl?: string;
-    reasoning?: boolean;
-    contextWindow?: number;
-    maxTokens?: number;
-    thinkingLevelMap?: Record<string, string | null>;
-    cost?: unknown;
-  }>>;
+  let data = builtInProviderCatalogCache.get(provider);
+  if (data === undefined) {
+    const filePath = fileURLToPath(new URL(`./providers/data/${provider}.json`, import.meta.resolve('@earendil-works/pi-ai')));
+    data = existsSync(filePath)
+      ? JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, Record<string, BuiltInCatalogEntry>>
+      : null;
+    builtInProviderCatalogCache.set(provider, data);
+  }
+  return data;
+}
+
+export function resolveBuiltInPiCatalogModel(provider: string, modelId: string, api?: string): CatalogModelRecord | null {
+  const data = loadBuiltInProviderCatalog(provider);
+  if (data === null) return null;
   const apis = api !== undefined ? [api] : PI_WIRE_APIS;
   for (const candidateApi of apis) {
     const entry = data[candidateApi]?.['chat:' + modelId];
@@ -204,6 +221,20 @@ export function resolveBuiltInPiCatalogModel(provider: string, modelId: string, 
       ...(entry.thinkingLevelMap ? { thinkingLevelMap: entry.thinkingLevelMap } : {}),
       ...(cost ? { cost } : {}),
     };
+  }
+  return null;
+}
+
+/** Display name of a built-in catalog model (the pi-ai record's `name`), or null for custom or unknown models. */
+export function resolveBuiltInPiCatalogModelName(provider: string, modelId: string): string | null {
+  const data = loadBuiltInProviderCatalog(provider);
+  if (data === null) return null;
+  for (const section of Object.values(data)) {
+    for (const [id, entry] of Object.entries(section ?? {})) {
+      if (id.startsWith('chat:') && entry.id === modelId && typeof entry.name === 'string' && entry.name.length > 0) {
+        return entry.name;
+      }
+    }
   }
   return null;
 }

@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { object, text, canonical } from './boundary.js';
-import { LEGACY_COPILOT_DESTINATION, resolveProviderDestination } from './catalog.js';
+import { LEGACY_COPILOT_DESTINATION, resolveBuiltInPiCatalogModelName, resolveProviderDestination } from './catalog.js';
 import { refuse } from './errors.js';
 import { systemPrompt } from './resources.js';
 import type { PiModelSelection, PiOpenInput } from './types.js';
@@ -94,29 +94,27 @@ function extractTextContent(value: unknown): string {
   return value.map(item => text((item as { text?: unknown }).text)).join('\n\n');
 }
 
-/** Bounded excerpt of a request string for refusal diagnostics; never dumps full prompts. */
-function refusalExcerpt(text: string, bytes: number): string {
-  const head = text.slice(0, bytes);
-  return JSON.stringify(head.length === text.length ? head : `${head}…(+${text.length - head.length})`);
-}
-/** First divergence descriptor between two strings; metadata only, no content. */
-function firstDivergence(actual: string, expected: string): string {
-  if (actual === expected) return 'eq';
-  const min = Math.min(actual.length, expected.length);
-  let index = 0;
-  while (index < min && actual[index] === expected[index]) index += 1;
-  if (index === min) return actual.length > expected.length ? `suffix+${actual.length - expected.length}` : `short-${expected.length - actual.length}`;
-  return `div@${index}`;
-}
-
 /** Checks runtime-owned prompt text as well as resource identity; caller content cannot select this branch. */
 export async function validateRequestResources(bytes: Uint8Array, input: PiOpenInput, kind: 'execute' | 'compact'): Promise<void> {
   const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as Record<string, unknown>;
   const api = input.policy.selection.api;
   const preamble = systemPrompt(input);
-  const expectedExecutePrompt = preamble + '\n\n<cwd>\n/workspace/candidate\n</cwd>';
+  // pi-coding-agent renders a leading <model> section (1.10.0+) naming the selected model;
+  // older runtimes omit it. Both forms are runtime-owned and derived from the input's own
+  // selection, so both are accepted; every other byte must match exactly.
+  const modelDisplayName = (input.policy.selection.customProvider === undefined
+    ? resolveBuiltInPiCatalogModelName(input.policy.selection.provider, input.policy.selection.model)
+    : null) ?? input.policy.selection.model;
+  const modelDetails = modelDisplayName === input.policy.selection.model
+    ? `provider: ${input.policy.selection.provider}`
+    : `id: ${input.policy.selection.model}, provider: ${input.policy.selection.provider}`;
+  const modelSection = `<model>\nYou are powered by the model ${modelDisplayName} (${modelDetails}).\n</model>`;
+  const cwdSection = '<cwd>\n/workspace/candidate\n</cwd>';
+  const expectedExecutePrompt = preamble + '\n\n' + cwdSection;
+  const expectedExecutePromptWithModel = preamble + '\n\n' + modelSection + '\n\n' + cwdSection;
   const allowedUpdates = [
     expectedExecutePrompt,
+    expectedExecutePromptWithModel,
     `Updated system prompt section "preamble":\n\n${preamble}`,
     'Updated system prompt section "cwd":\n\n<cwd>\n/workspace/candidate\n</cwd>',
   ];
@@ -126,52 +124,29 @@ export async function validateRequestResources(bytes: Uint8Array, input: PiOpenI
     if (kind === 'compact') {
       if (prompt !== await frozenSummarizationPrompt() || Array.isArray(body.tools) && body.tools.length) refuse('RESOURCE_MISMATCH', '/request/system');
     } else {
-      if (prompt !== expectedExecutePrompt) {
-        process.stderr.write(`[lw-refusal-dump site=anth-system] actual(${prompt.length})=${refusalExcerpt(prompt, 360)} expected(${expectedExecutePrompt.length})=${refusalExcerpt(expectedExecutePrompt, 360)}\n`);
-        refuse('RESOURCE_MISMATCH', `/request/system?site=anth-system&len=${prompt.length}&exp=${expectedExecutePrompt.length}&diff=${firstDivergence(prompt, expectedExecutePrompt)}`);
-      }
+      if (prompt !== expectedExecutePrompt && prompt !== expectedExecutePromptWithModel) refuse('RESOURCE_MISMATCH', '/request/system');
       for (const message of body.messages as { role: string; content: unknown }[]) if (message.role === 'system') {
         const update = extractTextContent(message.content);
-        if (!allowedUpdates.includes(update)) {
-          process.stderr.write(`[lw-refusal-dump site=anth-mid] actual(${update.length})=${refusalExcerpt(update, 360)} allowed0(${allowedUpdates[0]?.length ?? 0})=${refusalExcerpt(allowedUpdates[0] ?? '', 200)}\n`);
-          refuse('RESOURCE_MISMATCH', '/request/messages?site=anth-mid');
-        }
+        if (!allowedUpdates.includes(update)) refuse('RESOURCE_MISMATCH', '/request/messages');
       }
     }
     return;
   }
 
   if (api === 'openai-completions') {
-    if (!Array.isArray(body.messages) || body.messages.length === 0) {
-      process.stderr.write(`[lw-refusal-dump site=oc-shape] messages=${JSON.stringify(body.messages === undefined ? 'undefined' : Array.isArray(body.messages) ? `array(${body.messages.length})` : typeof body.messages)} keys=${JSON.stringify(Object.keys(body))}\n`);
-      refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-shape');
-    }
+    if (!Array.isArray(body.messages) || body.messages.length === 0) refuse('RESOURCE_MISMATCH', '/request/messages');
     const messages = body.messages as { role?: unknown; content?: unknown }[];
     const first = messages[0];
-    if (!first || (first.role !== 'system' && first.role !== 'developer')) {
-      process.stderr.write(`[lw-refusal-dump site=oc-first] role=${JSON.stringify(first?.role)} contentType=${typeof first?.content} keys=${JSON.stringify(Object.keys(body))}\n`);
-      refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-first');
-    }
+    if (!first || (first.role !== 'system' && first.role !== 'developer')) refuse('RESOURCE_MISMATCH', '/request/messages');
     const prompt = extractTextContent(first.content);
     if (kind === 'compact') {
-      const expectedCompact = await frozenSummarizationPrompt();
-      const toolCount = Array.isArray(body.tools) ? body.tools.length : 0;
-      if (prompt !== expectedCompact || toolCount > 0) {
-        process.stderr.write(`[lw-refusal-dump site=oc-compact] prompt(${prompt.length})=${refusalExcerpt(prompt, 360)} expected(${expectedCompact.length})=${refusalExcerpt(expectedCompact, 200)} tools=${toolCount}\n`);
-        refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-compact');
-      }
+      if (prompt !== await frozenSummarizationPrompt() || Array.isArray(body.tools) && body.tools.length) refuse('RESOURCE_MISMATCH', '/request/messages');
     } else {
-      if (prompt !== expectedExecutePrompt) {
-        process.stderr.write(`[lw-refusal-dump site=oc-prompt] actual(${prompt.length})=${refusalExcerpt(prompt, 360)}\n`);
-        refuse('RESOURCE_MISMATCH', `/request/messages?site=oc-prompt&len=${prompt.length}&exp=${expectedExecutePrompt.length}&diff=${firstDivergence(prompt, expectedExecutePrompt)}`);
-      }
+      if (prompt !== expectedExecutePrompt && prompt !== expectedExecutePromptWithModel) refuse('RESOURCE_MISMATCH', '/request/messages');
       for (const message of messages.slice(1)) {
         if (message.role === 'system' || message.role === 'developer') {
           const update = extractTextContent(message.content);
-          if (!allowedUpdates.includes(update)) {
-            process.stderr.write(`[lw-refusal-dump site=oc-mid] mid(${update.length})=${refusalExcerpt(update, 360)}\n`);
-            refuse('RESOURCE_MISMATCH', '/request/messages?site=oc-mid');
-          }
+          if (!allowedUpdates.includes(update)) refuse('RESOURCE_MISMATCH', '/request/messages');
         }
       }
     }
@@ -187,7 +162,7 @@ export async function validateRequestResources(bytes: Uint8Array, input: PiOpenI
     if (prompt === null) refuse('RESOURCE_MISMATCH', '/request/instructions');
     if (kind === 'compact') {
       if (prompt !== await frozenSummarizationPrompt() || Array.isArray(body.tools) && body.tools.length) refuse('RESOURCE_MISMATCH', '/request/instructions');
-    } else if (prompt !== expectedExecutePrompt) {
+    } else if (prompt !== expectedExecutePrompt && prompt !== expectedExecutePromptWithModel) {
       refuse('RESOURCE_MISMATCH', '/request/instructions');
     }
     return;

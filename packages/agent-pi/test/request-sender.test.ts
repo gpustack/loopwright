@@ -4,7 +4,8 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Sender } from '../src/sender.js';
 import { systemPrompt } from '../src/resources.js';
-import { PROVIDER_DESTINATION, type FetchIdentity, type ParsedCandidate } from '../src/provider.js';
+import { PROVIDER_DESTINATION, validateRequestResources, type FetchIdentity, type ParsedCandidate } from '../src/provider.js';
+import { resolveBuiltInPiCatalogModelName } from '../src/catalog.js';
 import { PiFailure } from '../src/errors.js';
 import { requestFixture, stateGood } from './request-fixtures.js';
 function stream(reason = 'end_turn'): string {
@@ -24,6 +25,51 @@ async function setup(plan: Parameters<typeof requestFixture>[0] = () => ({ statu
   const parsed: ParsedCandidate = { invocation: 1, slot: grant.slot, stopReason: 'stop', rawStopReason: 'end_turn', usage: { input: 4, output: 2, cacheRead: 2, cacheWrite: 3 }, toolCalls: [] };
   return { ...f, sender, identity, bytes, parsed };
 }
+test('validateRequestResources accepts the pi 1.10.0 model-section prompt and refuses a tampered model section', async () => {
+  const f = await requestFixture();
+  try {
+    const selection = f.input.policy.selection;
+    const displayName = resolveBuiltInPiCatalogModelName(selection.provider, selection.model) ?? selection.model;
+    const details = displayName === selection.model
+      ? `provider: ${selection.provider}`
+      : `id: ${selection.model}, provider: ${selection.provider}`;
+    const modelSection = `<model>\nYou are powered by the model ${displayName} (${details}).\n</model>`;
+    const legacy = systemPrompt(f.input) + '\n\n<cwd>\n/workspace/candidate\n</cwd>';
+    const withModel = systemPrompt(f.input) + '\n\n' + modelSection + '\n\n<cwd>\n/workspace/candidate\n</cwd>';
+    const body = (system: string) => Buffer.from(JSON.stringify({ system: [{ type: 'text', text: system }], messages: [{ role: 'user', content: 'literal owner input' }] }));
+    await validateRequestResources(body(legacy), f.input, 'execute');
+    await validateRequestResources(body(withModel), f.input, 'execute');
+    assert.rejects(
+      validateRequestResources(body(withModel.replace(displayName, `${displayName}X`)), f.input, 'execute'),
+      PiFailure,
+    );
+    assert.rejects(
+      validateRequestResources(body(withModel.replace(`id: ${selection.model}, provider:`, `provider: ${selection.model}, id:`)), f.input, 'execute'),
+      PiFailure,
+    );
+    // The short `provider: P` details form is reachable for models whose catalog name equals their id.
+    const shortSelection = { ...selection, provider: 'openai', model: 'o3' };
+    const shortInput = { ...f.input, policy: { ...f.input.policy, selection: shortSelection } };
+    const shortSection = `<model>\nYou are powered by the model o3 (provider: openai).\n</model>`;
+    const shortWithModel = systemPrompt(f.input) + '\n\n' + shortSection + '\n\n<cwd>\n/workspace/candidate\n</cwd>';
+    await validateRequestResources(body(shortWithModel), shortInput, 'execute');
+    assert.rejects(
+      validateRequestResources(body(shortWithModel.replace('(provider: openai)', '(provider: openai-x)')), shortInput, 'execute'),
+      PiFailure,
+    );
+    // Drift detector: the installed runtime's own prompt builder must render one of the frozen forms.
+    const { buildSystemPrompt } = await import(new URL('./core/system-prompt.js', import.meta.resolve('@earendil-works/pi-coding-agent')).href) as { buildSystemPrompt: (options: Record<string, unknown>) => string };
+    const rendered = buildSystemPrompt({
+      customPrompt: systemPrompt(f.input),
+      cwd: '/workspace/candidate',
+      ...(displayName === selection.model ? {} : { model: { id: selection.model, name: displayName, provider: selection.provider } }),
+    });
+    assert.ok(
+      rendered === legacy || rendered === withModel,
+      `installed runtime prompt drifted from the frozen forms: ${JSON.stringify(rendered.slice(0, 160))}`,
+    );
+  } finally { await f.cleanup(); }
+});
 test('real owner sender persists raw receipt before parser ACK and reports authenticated final counts once', async () => {
   const f = await setup();
   try {
