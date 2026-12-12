@@ -108,7 +108,14 @@ describe('Self-upgrade dogfooding Taskpack, preflight stager, and OS-contained c
       '.auto-sync/proposal.json',
       'package-lock.json',
       'packages/agent-pi/package.json',
+      'packages/core/src/contracts.ts',
+      'packages/evolution/test/campaign-e2e.test.ts',
+      'packages/hardware-runner/src/bundle.ts',
+      'packages/memory/src/schema.ts',
+      'packages/state/src/connection.ts',
+      'packages/taskpack-runner/test/service-compile.test.ts',
       'packages/taskpack/package.json',
+      'packages/taskpack/src/models-config.ts',
       'packages/taskpack/test/models-config.test.ts',
       'docs/development.md',
     ]) {
@@ -119,8 +126,8 @@ describe('Self-upgrade dogfooding Taskpack, preflight stager, and OS-contained c
       '.auto-sync/taskpack.yaml', '.auto-sync/digests.lock.json', '.auto-sync/checks/verify.sh',
       '.auto-sync/other.json', '.claude/skills', '.claude/settings.json', 'CLAUDE.md', 'AGENTS.md',
       'package.json', 'scripts/prepare-self-upgrade.mjs', 'action.yml',
-      '.github/workflows/ci.yml', 'packages/core/src/contracts.ts', 'packages/cli/src/closure.ts',
-      'packages/taskpack/src/index.ts', 'packages/cli/tsconfig.json', 'packages/cli/tsconfig.extra.json',
+      '.github/workflows/ci.yml', 'packages/core/tsconfig.json', 'packages/cli/src/closure.ts',
+      'packages/taskpack/tsconfig.json', 'packages/cli/tsconfig.json', 'packages/cli/tsconfig.extra.json',
       'packages/cli/eslint.config.mjs',
     ]) {
       const check = isWritablePath(contract, rel);

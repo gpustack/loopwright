@@ -10,7 +10,7 @@
     {
       "path": ".auto-sync/instructions.md",
       "kind": "file",
-      "sha256": "3a128a93d67811582be8242a39a72d39f17a48fa1acaf4739670ad5fdf60c2a7"
+      "sha256": "bc192fbdad381b0149c6662d4eb90596ed9b235a1ac86e01c3bcfedb884f5c2c"
     },
     {
       "path": "scripts/prepare-self-upgrade.mjs",
