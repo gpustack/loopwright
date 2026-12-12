@@ -47,6 +47,27 @@ test('validateRequestResources accepts the pi 1.10.0 model-section prompt and re
       validateRequestResources(body(withModel.replace(`id: ${selection.model}, provider:`, `provider: ${selection.model}, id:`)), f.input, 'execute'),
       PiFailure,
     );
+    // The short `provider: P` details form is reachable for models whose catalog name equals their id.
+    const shortSelection = { ...selection, provider: 'openai', model: 'o3' };
+    const shortInput = { ...f.input, policy: { ...f.input.policy, selection: shortSelection } };
+    const shortSection = `<model>\nYou are powered by the model o3 (provider: openai).\n</model>`;
+    const shortWithModel = systemPrompt(f.input) + '\n\n' + shortSection + '\n\n<cwd>\n/workspace/candidate\n</cwd>';
+    await validateRequestResources(body(shortWithModel), shortInput, 'execute');
+    assert.rejects(
+      validateRequestResources(body(shortWithModel.replace('(provider: openai)', '(provider: openai-x)')), shortInput, 'execute'),
+      PiFailure,
+    );
+    // Drift detector: the installed runtime's own prompt builder must render one of the frozen forms.
+    const { buildSystemPrompt } = await import(new URL('./core/system-prompt.js', import.meta.resolve('@earendil-works/pi-coding-agent')).href) as { buildSystemPrompt: (options: Record<string, unknown>) => string };
+    const rendered = buildSystemPrompt({
+      customPrompt: systemPrompt(f.input),
+      cwd: '/workspace/candidate',
+      ...(displayName === selection.model ? {} : { model: { id: selection.model, name: displayName, provider: selection.provider } }),
+    });
+    assert.ok(
+      rendered === legacy || rendered === withModel,
+      `installed runtime prompt drifted from the frozen forms: ${JSON.stringify(rendered.slice(0, 160))}`,
+    );
   } finally { await f.cleanup(); }
 });
 test('real owner sender persists raw receipt before parser ACK and reports authenticated final counts once', async () => {
