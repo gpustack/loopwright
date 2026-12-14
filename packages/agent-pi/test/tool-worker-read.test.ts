@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { link, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -114,6 +114,35 @@ test('an aborted read rethrows instead of returning a soft error', async () => {
         assert.equal(error.message, 'Operation aborted');
         return true;
       },
+    );
+  } finally {
+    await cleanup();
+  }
+});
+
+test('trailing slash on candidateRoot resolves cleanly while symlink, hardlink, and oversize targets refuse TOOL_DENIED', async () => {
+  const { root, meta, cleanup } = await createWorkspace();
+  try {
+    const ok = await executeOwnedRead(meta, { offset: 1 }, new AbortController().signal, root + '/');
+    assert.equal(ok.isError, undefined);
+    assert.deepEqual(ok.content, [{ type: 'text', text: CONTENT }]);
+
+    await symlink(join(root, 'proposal.json'), join(root, 'link.json'));
+    await assert.rejects(
+      executeOwnedRead({ ...meta, path: 'link.json' }, { offset: 1 }, new AbortController().signal, root),
+      refusal('TOOL_DENIED'),
+    );
+
+    await link(join(root, 'proposal.json'), join(root, 'hardlink.json'));
+    await assert.rejects(
+      executeOwnedRead({ ...meta, path: 'hardlink.json' }, { offset: 1 }, new AbortController().signal, root),
+      refusal('TOOL_DENIED'),
+    );
+    await rm(join(root, 'hardlink.json'));
+
+    await assert.rejects(
+      executeOwnedRead({ ...meta, fileBytes: Buffer.byteLength(CONTENT) - 1 }, { offset: 1 }, new AbortController().signal, root),
+      refusal('TOOL_DENIED'),
     );
   } finally {
     await cleanup();

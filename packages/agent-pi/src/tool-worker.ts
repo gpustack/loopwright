@@ -1,6 +1,7 @@
 import { createReadTool, createBashTool, createLocalBashOperations } from '@earendil-works/pi-coding-agent';
 import { constants } from 'node:fs';
 import { open, lstat } from 'node:fs/promises';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { LIMITS, OVERLAY_LIMITS } from '@loopwright/core';
 import { Channel, type ChannelMessage } from './protocol.js';
@@ -24,7 +25,7 @@ export interface OwnedReadInput { readonly path: string | null; readonly fileDig
  */
 export async function executeOwnedRead(meta: OwnedReadInput, args: Record<string, unknown>, signal: AbortSignal, candidateRoot = '/workspace/candidate'): Promise<ToolResult> {
   if (typeof meta.path !== 'string' || !meta.path || !/^(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/.test(meta.path) || meta.path.split('/').some(part => part === '.' || part === '..' || part.toLowerCase() === '.git')) refuse('TOOL_DENIED');
-  const expected = candidateRoot + '/' + meta.path, readFileMaxBytes = Math.min(meta.fileBytes, LIMITS.artifactBytes);
+  const expected = join(candidateRoot, meta.path), readFileMaxBytes = Math.min(meta.fileBytes, LIMITS.artifactBytes);
   const check = async (path: string) => { if (path !== expected) refuse('TOOL_DENIED'); const info = await lstat(path); if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > readFileMaxBytes) refuse('TOOL_DENIED'); };
   // Fs and decode failures inside the sandboxed operations are state drift against the host-pinned
   // digest, not model input errors; refuse instead of letting them reach the soft-error catch.
@@ -46,7 +47,11 @@ export async function executeOwnedRead(meta: OwnedReadInput, args: Record<string
     );
   } catch (error) {
     if (error instanceof PiFailure || signal.aborted) throw error;
-    return { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }], isError: true, details: null };
+    return clampToolResultBytes(
+      { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }], isError: true, details: null },
+      meta.resultBytes,
+      { tool: 'bash' },
+    );
   }
 }
 /** Separate Linux role. It can return tool data, never ask for model sends or host candidate commits. */

@@ -2076,3 +2076,150 @@ test('deriveDefaultCircuitBreakerLimits scales from maxModelCalls and host-sessi
   assert.match(toolTexts[1]!, /2 turns remaining in this dispatch \(turn 2\/4\)/);
   assert.match(toolTexts[2]!, /1 turn remaining in this dispatch \(turn 3\/4\).*FINAL turn/);
 });
+
+test('host-session mediated read returns a soft error on out-of-range offset and still fails closed on .git and state drift', { skip: !isSupportedHostSessionPlatform() }, async () => {
+  // 1. Out-of-range offset returns soft error carrying the offset message without TOOL_DENIED / RECOVERY_REQUIRED
+  const observedToolOutputs: string[] = [];
+  const progressEvents: HostSessionProgressEvent[] = [];
+  let turn = 0;
+  const server = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { messages?: Array<{ role?: string; content?: unknown }> };
+    const latestTool = [...(parsed.messages ?? [])].reverse().find(m => m.role === 'tool');
+    if (latestTool) {
+      observedToolOutputs.push(typeof latestTool.content === 'string' ? latestTool.content : JSON.stringify(latestTool.content));
+    }
+    turn++;
+    let body: string;
+    if (turn === 1) {
+      body = sseToolCall('glm-5.3', 'call-offset-1', 'read', { path: 'packages/example.ts', offset: 1 });
+    } else if (turn === 2) {
+      body = sseToolCall('glm-5.3', 'call-offset-2', 'read', { path: 'packages/example.ts', offset: 300 });
+    } else if (turn === 3) {
+      body = sseToolCall('glm-5.3', 'call-offset-3', 'read', { path: 'packages/example.ts', offset: 1, limit: 1 });
+    } else {
+      body = sseStop('glm-5.3', 'Recovered after out-of-range offset.');
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(body);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') throw new Error('server listen failed');
+
+  const fixture = await createHostSessionFixture({ baseUrl: `http://127.0.0.1:${addr.port}/v1` });
+  try {
+    const opened = await openPiHostSessionAdapterV2(fixture.hostV2, fixture.inputV2, {
+      onProgress: event => { progressEvents.push(event); },
+    });
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    if (!opened.ok) return;
+    try {
+      const executed = await opened.value.execute({
+        commandId: 'cmd-offset-soft-error',
+        text: 'Read packages/example.ts',
+        purpose: 'task',
+        repair: 'none',
+      });
+      assert.equal(executed.ok, true, JSON.stringify(executed));
+      if (!executed.ok) return;
+      assert.equal(executed.value.status, 'execution_settled', JSON.stringify(executed.value));
+      assert.equal(turn, 4);
+      assert.ok(observedToolOutputs[0]?.includes('export const value = 1;'), observedToolOutputs[0] ?? 'missing[0]');
+      assert.ok(
+        observedToolOutputs[1]?.includes('Offset 300 is beyond end of file (2 lines total)'),
+        observedToolOutputs[1] ?? 'missing[1]',
+      );
+      assert.equal(observedToolOutputs[1]?.includes('TOOL_DENIED'), false, observedToolOutputs[1] ?? 'missing[1]');
+      assert.ok(observedToolOutputs[2]?.includes('export const value = 1;'), observedToolOutputs[2] ?? 'missing[2]');
+
+      const toolEnds = progressEvents.filter((event): event is Extract<HostSessionProgressEvent, { kind: 'tool_end' }> => event.kind === 'tool_end');
+      assert.equal(toolEnds.length, 3);
+      assert.equal(toolEnds[0]?.isError, false);
+      assert.equal(toolEnds[1]?.isError, true);
+      assert.equal(toolEnds[1]?.errorCode, undefined);
+      assert.equal(toolEnds[2]?.isError, false);
+    } finally {
+      await opened.value.close();
+    }
+  } finally {
+    fixture.cleanup();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+
+  // 2. Case-insensitive .git read still fails closed with TOOL_DENIED
+  const gitServer = http.createServer(async (req, res) => {
+    for await (const chunk of req) { void chunk; }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(sseToolCall('glm-5.3', 'call-git-read', 'read', { path: '.GIT/config' }));
+  });
+  await new Promise<void>(resolve => gitServer.listen(0, '127.0.0.1', resolve));
+  const gitAddr = gitServer.address();
+  if (!gitAddr || typeof gitAddr === 'string') throw new Error('gitServer listen failed');
+  const gitFixture = await createHostSessionFixture({ baseUrl: `http://127.0.0.1:${gitAddr.port}/v1` });
+  try {
+    const opened = await openPiHostSessionAdapterV2(gitFixture.hostV2, gitFixture.inputV2);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    if (!opened.ok) return;
+    try {
+      const executed = await opened.value.execute({
+        commandId: 'cmd-deny-git-read',
+        text: 'Try .GIT read',
+        purpose: 'task',
+        repair: 'none',
+      });
+      assert.equal(executed.ok, true, JSON.stringify(executed));
+      if (!executed.ok) return;
+      assert.equal(executed.value.status, 'failed');
+      assert.equal(executed.value.error?.code, 'TOOL_DENIED');
+    } finally {
+      await opened.value.close();
+    }
+  } finally {
+    gitFixture.cleanup();
+    gitServer.closeAllConnections();
+    await new Promise<void>(resolve => gitServer.close(() => resolve()));
+  }
+
+  // 3. Out-of-band file vanishing (fs state drift) fails closed with RECOVERY_REQUIRED
+  let vanishedPath = '';
+  const vanishServer = http.createServer(async (req, res) => {
+    for await (const chunk of req) { void chunk; }
+    const parentDir = join(vanishedPath, '..');
+    chmodSync(parentDir, 0o755);
+    rmSync(vanishedPath);
+    chmodSync(parentDir, 0o555);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(sseToolCall('glm-5.3', 'call-vanished-read', 'read', { path: 'packages/example.ts' }));
+  });
+  await new Promise<void>(resolve => vanishServer.listen(0, '127.0.0.1', resolve));
+  const vanishAddr = vanishServer.address();
+  if (!vanishAddr || typeof vanishAddr === 'string') throw new Error('vanishServer listen failed');
+  const vanishFixture = await createHostSessionFixture({ baseUrl: `http://127.0.0.1:${vanishAddr.port}/v1` });
+  vanishedPath = join(vanishFixture.runtimeDir, 'sdk-' + vanishFixture.inputV2.sessionId, 'candidate', 'packages/example.ts');
+  try {
+    const opened = await openPiHostSessionAdapterV2(vanishFixture.hostV2, vanishFixture.inputV2);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    if (!opened.ok) return;
+    try {
+      const executed = await opened.value.execute({
+        commandId: 'cmd-vanished-read',
+        text: 'Read vanished file',
+        purpose: 'task',
+        repair: 'none',
+      });
+      assert.equal(executed.ok, true, JSON.stringify(executed));
+      if (!executed.ok) return;
+      assert.equal(executed.value.status, 'failed');
+      assert.equal(executed.value.error?.code, 'RECOVERY_REQUIRED');
+    } finally {
+      await opened.value.close();
+    }
+  } finally {
+    vanishFixture.cleanup();
+    vanishServer.closeAllConnections();
+    await new Promise<void>(resolve => vanishServer.close(() => resolve()));
+  }
+});

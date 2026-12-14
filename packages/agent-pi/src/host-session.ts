@@ -7,9 +7,9 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { AgentToolResult } from '@earendil-works/pi-agent-core';
-import { createBashTool, createReadTool } from '@earendil-works/pi-coding-agent';
+import { createBashTool } from '@earendil-works/pi-coding-agent';
 import type { JsonRpcMessage } from '@earendil-works/pi-mcp';
-import { LIMITS, OVERLAY_LIMITS } from '@loopwright/core';
+import { OVERLAY_LIMITS } from '@loopwright/core';
 import { constructAdapterV2 } from './adapter-v2.js';
 import { constructAdapter, type FactoryPorts, type LeasePort } from './adapter.js';
 import { stateValue } from './admission.js';
@@ -40,6 +40,7 @@ import { Sender } from './sender.js';
 import { canonicalDirectory } from './session-host.js';
 import { SnapshotTransfer } from './snapshot-transfer.js';
 import type { ToolProcessPort, ToolProcessReply } from './tool-process.js';
+import { executeOwnedRead } from './tool-worker.js';
 import { clampToolResultBytes, type ToolResult } from './tools.js';
 import {
   createRoleMcpAllowlist,
@@ -1129,7 +1130,6 @@ class HostToolProcess implements ToolProcessPort {
     this.#used = true;
 
     const fileBytes = integer(this.input.policy.limits.fileBytes, 1, OVERLAY_LIMITS.maxMaxBytes);
-    const readFileMaxBytes = Math.min(fileBytes, LIMITS.artifactBytes);
     const resultBytes = integer(this.input.policy.limits.toolResultBytes, 1, 4194304);
     const wallMs = integer(this.input.policy.limits.toolWallMs, 1, 1800000);
 
@@ -1145,53 +1145,17 @@ class HostToolProcess implements ToolProcessPort {
       const args = parseBoundedJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes), { nodes: 262144, array: 4096, properties: 512 }) as Record<string, unknown>;
 
       if (name === 'read') {
-        if (
-          typeof read?.path !== 'string' ||
-          !read.path ||
-          !/^(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/.test(read.path) ||
-          read.path.split('/').some(part => part === '.' || part === '..')
-        ) {
-          refuse('TOOL_DENIED');
-        }
-        const expectedPath = join(this.#canonicalCandidate, read.path);
-        const expectedDigest = read.digest;
-        const check = async (targetPath: string) => {
-          if (targetPath !== expectedPath) refuse('TOOL_DENIED');
-          const info = await lstat(targetPath);
-          if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > readFileMaxBytes) refuse('TOOL_DENIED');
-        };
-        const readTool = createReadTool(this.#canonicalCandidate, {
-          autoResizeImages: false,
-          operations: {
-            access: check,
-            detectImageMimeType: async () => null,
-            readFile: async targetPath => {
-              await check(targetPath);
-              const fd = await open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW);
-              try {
-                const info = await fd.stat();
-                if (!info.isFile() || info.nlink !== 1 || info.size > readFileMaxBytes) refuse('TOOL_DENIED');
-                const buf = Buffer.alloc(info.size + 1);
-                let offset = 0;
-                while (offset < buf.length) {
-                  const next = await fd.read(buf, offset, buf.length - offset, offset);
-                  if (!next.bytesRead) break;
-                  offset += next.bytesRead;
-                }
-                const data = buf.subarray(0, offset);
-                if (offset !== info.size || digest(data).hex !== expectedDigest) refuse('RECOVERY_REQUIRED');
-                new TextDecoder('utf-8', { fatal: true }).decode(data);
-                return data;
-              } finally {
-                await fd.close();
-              }
-            },
+        const readSignal = AbortSignal.any([this.signal, this.#cancel.signal]);
+        rawResult = await executeOwnedRead(
+          {
+            path: read?.path ?? null,
+            fileDigest: read?.digest ?? null,
+            fileBytes,
+            resultBytes,
           },
-        });
-        rawResult = clampToolResultBytes(
-          textResult(await readTool.execute('owned-read', { ...args, path: read.path } as Parameters<typeof readTool.execute>[1], this.#cancel.signal)),
-          resultBytes,
-          { tool: 'read', offset: args.offset },
+          args,
+          readSignal,
+          this.#canonicalCandidate,
         );
       } else if (name === 'bash') {
         const candidateDir = this.#canonicalCandidate;
