@@ -1163,7 +1163,6 @@ test('HostRuntimeSession Linux Landlock bootstrap grants read-only access to can
   if (python3 === null) return;
 
   const hostSessionJs = readFileSync(new URL('../src/host-session.js', import.meta.url), 'utf8');
-  assert.match(hostSessionJs, /candidateDir:\s*options\.candidateDir/);
 
   const scriptMatch = /const HOST_LANDLOCK_BOOTSTRAP_SCRIPT = `([\s\S]*?)`;/.exec(hostSessionJs);
   assert.ok(scriptMatch?.[1], 'expected HOST_LANDLOCK_BOOTSTRAP_SCRIPT in host-session.js');

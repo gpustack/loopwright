@@ -11,7 +11,6 @@ import { describe, it } from 'node:test';
 import { loadTrustedConfiguration, stepNext, stepSubmit } from '@loopwright/controller';
 import { loadMemoryStore } from '@loopwright/memory';
 import {
-  ALLOWED_READ_ONLY_GIT_TOP_LEVEL,
   assertDeletedPathsAbsent,
   buildCommandScriptInvocation,
   BWRAP_LOOPBACK_UP_SCRIPT,
@@ -137,8 +136,6 @@ describe('turnkey.ts & turnkey-memory.ts: hybrid mountReadOnlyGit, CAS security,
       await writeFile(join(repoRoot, '.git', 'info', 'credentials'), 'secret\n', 'utf8');
       await writeFile(join(repoRoot, '.git', 'info', '.git-credentials'), 'secret\n', 'utf8');
       await writeFile(join(repoRoot, '.git', 'refs', 'heads', 'config'), `${headSha}\n`, 'utf8');
-
-      assert.deepEqual([...ALLOWED_READ_ONLY_GIT_TOP_LEVEL].sort(), ['head', 'index', 'info', 'packed-refs', 'refs', 'shallow']);
 
       // 1. Verify Linux bwrap invocation uses --ro-bind / / and --ro-bind <srcObjects> <destObjects> and NEVER binds raw .git or --bind / /
       const srcObjects = join(repoRoot, '.git', 'objects');

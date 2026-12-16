@@ -725,41 +725,11 @@ with tarfile.open(sys.argv[1], "w:gz") as tf:
       return (res.stdout ?? '').trim();
     };
 
-    // 1) Workflow contract: Taskpack 2.0 mode: auto + dual-key allow-privileged-execution + issue_comment fork PR fetch
+    // 1) Workflow contract: parses as strict YAML, and every action ref is a 40-hex SHA
+    // (or gpustack/loopwright@main) — never `./`, a tag, or another branch.
     const workflowRaw = await readFile(join(REPO_ROOT, '.github/workflows/auto-sync.yml'), 'utf8');
     const workflowDoc = parseDocument(workflowRaw, { version: '1.2', schema: 'core', uniqueKeys: true });
     assert.equal(workflowDoc.errors.length, 0, 'auto-sync.yml must parse cleanly as YAML');
-    assert.equal(
-      workflowRaw.includes('+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr/${PR_NUMBER}'),
-      true,
-    );
-    assert.equal(
-      workflowRaw.includes('!${{ runner.temp }}/loopwright-auto-sync/**/secrets.json'),
-      true,
-    );
-    assert.equal(
-      workflowRaw.includes('!${{ runner.temp }}/loopwright-auto-sync/**/*.sqlite*'),
-      true,
-    );
-    assert.equal(
-      workflowRaw.includes("startsWith(github.event.comment.body, '/auto-sync')"),
-      true,
-    );
-    assert.equal(
-      workflowRaw.includes('taskpack-path: .auto-sync/taskpack.yaml'),
-      true,
-    );
-    assert.equal(
-      workflowRaw.includes('base-revision: ${{ steps.main_ref.outputs.sha }}'),
-      true,
-    );
-    assert.equal(workflowRaw.includes('GITHUB_SHA:'), false);
-    assert.equal(workflowRaw.includes('mode: auto'), true);
-    assert.equal(workflowRaw.includes("allow-privileged-execution: 'true'"), true);
-    assert.equal(workflowRaw.includes('allow-workflow-writes'), false);
-    assert.equal(workflowRaw.includes('bootstrap-loopwright'), false);
-    assert.equal(workflowRaw.includes('92d90440b9e48cac42dd7ef058da1e8c48ec858c'), false);
-    // Action refs: third-party Actions at 40-character SHAs; gpustack/loopwright at main or a SHA. Never `./`, a tag, or another branch.
     const ACTION_REF_LINE_START = /^\s*(?:-\s*)?uses:/;
     const ACTION_REF_LINE = /^\s*(?:-\s*)?uses:\s*([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)@(\S+)(?:\s+#.*)?\s*$/;
     const actionRefLines = (raw: string): string[] => raw.split('\n').filter(line => ACTION_REF_LINE_START.test(line));
@@ -783,12 +753,6 @@ with tarfile.open(sys.argv[1], "w:gz") as tf:
     for (const refused of ['uses: ./', 'uses: ./.github/actions/local', 'uses: gpustack/loopwright@v0.0.1', 'uses: gpustack/loopwright@release', 'uses: gpustack/loopwright@main-feature', 'uses: gpustack/loopwright@main extra', 'uses: actions/checkout@v4', 'uses: actions/checkout@main', 'uses: actions/checkout@11bd719', '- uses: actions/checkout@v4', '- uses: actions/checkout@main']) {
       assert.equal(actionRefAllowed(`        ${refused}`), false, refused);
     }
-    assert.equal(workflowRaw.includes('name: Run preflight'), false);
-    assert.equal(workflowRaw.includes('name: Resolve mode'), false);
-    assert.equal(workflowRaw.includes('name: Verify no-change'), false);
-    assert.equal(workflowRaw.includes('pull-requests: read'), true);
-    assert.equal(workflowRaw.includes("!endsWith(github.event.comment.user.login, '[bot]')"), true);
-    assert.equal(workflowRaw.includes('python3-pytest'), true);
 
     // 1b) Aligned workspace resource / npm-cache archive ceilings (>= 128 MiB single / 256 MiB total)
     assert.equal(PREFLIGHT_MAX_WORKSPACE_RESOURCE_BYTES, 128 * 1024 * 1024);

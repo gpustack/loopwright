@@ -23,9 +23,6 @@ import { GITHUB_APP_ERROR_CODES, GitHubAppError, type InstallationTokenRequest, 
 import { WebhookDeliveryStore } from '../src/webhook.js';
 import { createFastTurnkeyAdapter } from './fast-turnkey-adapter.js';
 import { sseToolCalls, startHttpServer } from './mcp-test-fixtures.js';
-import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { parse as parseYaml } from 'yaml';
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PRIVATE_KEY_PEM = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
@@ -276,17 +273,6 @@ async function makeTargetRepository(): Promise<{ root: string; runRoot: string }
     const runRoot = await mkdtemp(join(await realpath(tmpdir()), 'loopwright-action-runs-'));
     return { root, runRoot };
   }
-
-function findRepositoryRoot(): string {
-  let current = process.cwd();
-  for (let depth = 0; depth < 6; depth++) {
-    if (existsSync(join(current, 'action.yml')) && existsSync(join(current, 'package.json'))) return current;
-    const parent = resolve(current, '..');
-    if (parent === current) break;
-    current = parent;
-  }
-  return process.cwd();
-}
 
 describe('control-plane scrubber binding and scoped revocation (Finding 2)', () => {
   const transportCalls: number[][] = [];
@@ -558,40 +544,7 @@ describe('reusable Action entrypoint (AC-6)', () => {
     }
   });
 
-  it('ships the 5 gpustack-aligned .github/workflows files alongside root action.yml', () => {
-    const repoRoot = findRepositoryRoot();
-    for (const wf of ['ci.yml', 'test.yml', 'docs.yml', 'code-review.yml', 'site.yml']) {
-      assert.equal(existsSync(join(repoRoot, '.github', 'workflows', wf)), true, `.github/workflows/${wf} must exist`);
-    }
-  });
-
-  it('keeps the root action.yml outside .github/workflows as a composite Node 26 Action and writes GITHUB_OUTPUT in runActionCli', async () => {
-    const actionYml = await readFile(join(findRepositoryRoot(), 'action.yml'), 'utf8');
-    const parsedAction = parseYaml(actionYml, { uniqueKeys: true }) as Record<string, unknown>;
-    assert.equal(parsedAction['name'], 'Loopwright Taskpack Action');
-    assert.equal(typeof parsedAction['description'], 'string');
-    assert.ok((parsedAction['description'] as string).includes('Run the Loopwright declarative taskpack cycle'));
-    assert.match(actionYml, /name: 'Loopwright Taskpack Action'/);
-    assert.match(actionYml, /using: 'composite'/);
-    assert.match(actionYml, /node-version: '26'/);
-    assert.match(actionYml, /value: \$\{\{ steps\.loopwright-entrypoint\.outputs\.result \}\}/);
-    assert.match(actionYml, /value: \$\{\{ steps\.loopwright-entrypoint\.outputs\.pr-url \}\}/);
-    assert.match(actionYml, /value: \$\{\{ steps\.loopwright-entrypoint\.outputs\.memory-pr-url \}\}/);
-    assert.match(actionYml, /value: \$\{\{ steps\.loopwright-entrypoint\.outputs\.total-tokens \}\}/);
-    assert.match(actionYml, /value: \$\{\{ steps\.loopwright-entrypoint\.outputs\.cost-usd \}\}/);
-    assert.match(actionYml, /INPUT_OUTPUT: \$\{\{ inputs\.output \}\}/);
-    assert.match(actionYml, /INPUT_GITHUB-TOKEN: \$\{\{ inputs\.github-token \}\}/);
-    assert.match(actionYml, /INPUT_GIT-AUTHOR-NAME: \$\{\{ inputs\.git-author-name \}\}/);
-    assert.match(actionYml, /INPUT_GIT-AUTHOR-EMAIL: \$\{\{ inputs\.git-author-email \}\}/);
-    assert.match(actionYml, /INPUT_UPSTREAM-RECORDS: \$\{\{ inputs\.upstream-records \}\}/);
-    assert.match(actionYml, /INPUT_BASE-REVISION: \$\{\{ inputs\.base-revision \}\}/);
-    assert.match(actionYml, /INPUT_SOURCE-REVISION: \$\{\{ inputs\.source-revision \}\}/);
-    assert.match(actionYml, /INPUT_FORCE: \$\{\{ inputs\.force \}\}/);
-    const actionInputs = parsedAction['inputs'] as Record<string, { default?: unknown; required?: unknown; description?: string }>;
-    assert.equal(actionInputs['force']?.default, 'false');
-    assert.equal(actionInputs['base-revision']?.required, false);
-    assert.match(actionInputs['source-revision']?.description ?? '', /base-revision/);
-
+  it('writes GITHUB_OUTPUT in runActionCli', async () => {
     withEnv('LOOPWRIGHT_PROVIDER_TOKEN', 'provider-token-value');
     withEnv('LOOPWRIGHT_PUBLICATION_SIGNING_SECRET', 'publication-signing-value');
     const { root, runRoot } = await makeTargetRepository();

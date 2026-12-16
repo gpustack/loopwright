@@ -2094,7 +2094,6 @@ test('T3 materializeBaseline deadline and abort handling, non-UTF-8 admission re
 
     // 8. verifier-protocol.ts has zero transitive imports of node:fs, node:fs/promises, node:child_process, or storage.ts
     const seen = new Set<string>();
-    const queue = [new URL('../src/verifier-protocol.js', import.meta.url).pathname.replace('/.test-build/', '/')];
     // Walk relative TS imports starting from packages/controller/src/verifier-protocol.ts
     const srcRoot = realpath ? await realpath(join(process.cwd(), 'packages/controller/src')) : join(process.cwd(), 'packages/controller/src');
     const tsQueue = [join(srcRoot, 'verifier-protocol.ts')];
@@ -2112,7 +2111,7 @@ test('T3 materializeBaseline deadline and abort handling, non-UTF-8 admission re
         }
       }
     }
-    assert.ok(queue.length > 0);
+    assert.equal(specifiers.length > 0, true, 'expected at least one import specifier in verifier-protocol.ts');
     assert.equal(specifiers.some(s => s === 'node:fs' || s === 'node:fs/promises' || s === 'node:child_process' || s === './storage.js' || s === './source.js'), false, JSON.stringify(specifiers));
   } finally {
     await f.close();

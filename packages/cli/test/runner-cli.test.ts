@@ -127,7 +127,7 @@ function makeRelayBenchmarkRequest(
   };
 }
 
-test('runner-cli: help flags, HELP text, and dynamic import isolation', async () => {
+test('runner-cli: help flags and HELP text', async () => {
   const topHelp = spawnSync(process.execPath, [MAIN, '--help'], {
     encoding: 'utf8',
     timeout: 15_000,
@@ -151,15 +151,6 @@ test('runner-cli: help flags, HELP text, and dynamic import isolation', async ()
     assert.match(res.stdout, /runner relay --config FILE \[--json\]/);
     assert.match(res.stdout, /runner worker --config FILE \[--once\] \[--json\]/);
   }
-
-  const mainSrcPath = fileURLToPath(new URL('../../../../packages/cli/src/main.ts', import.meta.url));
-  const mainSrc = await readFile(mainSrcPath, 'utf8');
-  assert.equal(
-    /^\s*import\s+(?!type\b)[^;]*@loopwright\/hardware-runner/m.test(mainSrc),
-    false,
-    'main.ts must not perform a runtime static import of @loopwright/hardware-runner',
-  );
-  assert.match(mainSrc, /await import\('@loopwright\/hardware-runner'\)/);
 });
 
 test('runner-cli: hardwareRunnerExitCode covers every HardwareRunnerErrorCode exhaustively', () => {

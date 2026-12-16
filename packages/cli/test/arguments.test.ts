@@ -418,11 +418,7 @@ test('cli: parseArguments validates run --taskpack grammar, mutual exclusion, an
   }
 });
 
-test('cli: main.ts has zero top-level @loopwright/github-app imports and exports taskpackExitCode alias', async () => {
-  const mainSrcPath = fileURLToPath(new URL('../../../../packages/cli/src/main.ts', import.meta.url));
-  const mainSrc = await readFile(mainSrcPath, 'utf8');
-  assert.equal(/^\s*import\b[^;]*@loopwright\/github-app/m.test(mainSrc), false, 'main.ts must not statically import @loopwright/github-app');
-  assert.match(mainSrc, /await import\('@loopwright\/github-app'\)/);
+test('cli: taskpackExitCode aliases gitHubAppExitCode and maps every error code', async () => {
   assert.equal(taskpackExitCode, gitHubAppExitCode);
   assert.equal(taskpackExitCode('TASKPACK_TRIGGER_UNSUPPORTED'), 2);
   for (const code of TASKPACK_ERROR_CODES) {

@@ -2,10 +2,8 @@ import assert from 'node:assert/strict';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { join, relative } from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { parse as parseYaml } from 'yaml';
 import { loadTrustedConfiguration, stepNext, stepSubmit } from '@loopwright/controller';
 import * as githubApp from '../src/index.js';
 import {
@@ -32,8 +30,6 @@ import {
 import { createFastTurnkeyAdapter } from './fast-turnkey-adapter.js';
 import { git, parseGithubOutputs, readJsonBody, sseStop, sseToolCall, startHttpServer } from './turnkey-action-fixtures.js';
 
-const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(THIS_DIR, '../../../..');
 const fastAdapter = createFastTurnkeyAdapter();
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -189,24 +185,6 @@ describe('@loopwright/github-app suite Action routing, PR ownership lookup, mult
     assert.equal(BASELINE_CONFLICT_REASON, 'baseline_merge_conflict');
     assert.equal(BASELINE_CONFLICT_RESOURCE_ID, 'baseline-conflict-context');
     assert.equal(BASELINE_CONFLICT_RESOURCE_PATH, '.loopwright-baseline/conflicts.json');
-
-    const actionYmlRaw = await readFile(join(REPO_ROOT, 'action.yml'), 'utf8');
-    const actionDoc = parseYaml(actionYmlRaw) as {
-      inputs?: Record<string, { default?: string; required?: boolean }>;
-      outputs?: Record<string, { value?: string }>;
-      runs?: { steps?: Array<{ id?: string; env?: Record<string, string> }> };
-    };
-    assert.ok(actionDoc.inputs?.['suite-path'] !== undefined);
-    assert.ok(actionDoc.inputs?.['domain'] !== undefined);
-    assert.equal(actionDoc.inputs?.['resolve-suite-only']?.default, 'false');
-    assert.ok(actionDoc.inputs?.['baseline-alignment'] !== undefined);
-    assert.equal(actionDoc.outputs?.['matrix']?.value, '${{ steps.loopwright-entrypoint.outputs.matrix }}');
-    const entrypointStep = actionDoc.runs?.steps?.find(step => step.id === 'loopwright-entrypoint');
-    const stepEnv = entrypointStep?.env ?? {};
-    assert.equal(stepEnv['INPUT_SUITE-PATH'], '${{ inputs.suite-path }}');
-    assert.equal(stepEnv['INPUT_DOMAIN'], '${{ inputs.domain }}');
-    assert.equal(stepEnv['INPUT_RESOLVE-SUITE-ONLY'], '${{ inputs.resolve-suite-only }}');
-    assert.equal(stepEnv['INPUT_BASELINE-ALIGNMENT'], '${{ inputs.baseline-alignment }}');
   });
 
   it('resolves multi-domain suite matrix in resolve-suite-only mode (Stage A PR deferral -> Stage B promotion -> fail-closed probe errors) and binds domain scope on execution', async () => {

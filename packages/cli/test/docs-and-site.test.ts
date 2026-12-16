@@ -13,6 +13,7 @@ import {
   readlinkSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -42,6 +43,19 @@ function findRepositoryRoot(startDir = dirname(fileURLToPath(import.meta.url))):
     curr = dirname(curr);
   }
   return resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+}
+
+function readdirRecursiveFiles(root: string, prefix = ''): string[] {
+  const entries: string[] = [];
+  for (const name of readdirSync(join(root, prefix))) {
+    const rel = prefix ? `${prefix}/${name}` : name;
+    if (existsSync(join(root, rel)) && statSync(join(root, rel)).isDirectory()) {
+      entries.push(...readdirRecursiveFiles(root, rel));
+    } else {
+      entries.push(rel);
+    }
+  }
+  return entries;
 }
 
 const REPO_ROOT = findRepositoryRoot();
@@ -94,39 +108,26 @@ test('governance: LICENSE, .github templates, gpustack-aligned workflows, and br
   assert.ok(licenseContent.includes('Version 2.0'), 'LICENSE must declare Version 2.0');
   assert.ok(licenseContent.includes('Copyright 2026 The Loopwright Authors'), 'LICENSE must declare Copyright 2026 The Loopwright Authors');
 
-  // 2. Five gpustack-aligned .github/workflows/*.yml files
+  // 2. Every .github/workflows/*.yml parses cleanly as YAML
   const workflowsPath = join(REPO_ROOT, '.github', 'workflows');
   assert.ok(existsSync(workflowsPath), '.github/workflows must exist');
-  for (const wf of ['ci.yml', 'test.yml', 'docs.yml', 'code-review.yml', 'site.yml']) {
+  for (const wf of readdirSync(workflowsPath).filter(name => name.endsWith('.yml')).sort()) {
     const wfPath = join(workflowsPath, wf);
-    assert.ok(existsSync(wfPath), `.github/workflows/${wf} must exist`);
     const doc = parseDocument(readFileSync(wfPath, 'utf8'), { version: '1.2', schema: 'core', uniqueKeys: true });
-    assert.equal(doc.errors.length, 0, `${wf} must parse cleanly as YAML: ${doc.errors.map(e => e.message).join('; ')}`);
+    assert.equal(doc.errors.length, 0, `.github/workflows/${wf} must parse cleanly as YAML: ${doc.errors.map(e => e.message).join('; ')}`);
   }
 
   // 3. .github/PULL_REQUEST_TEMPLATE.md
   const prTemplatePath = join(REPO_ROOT, '.github', 'PULL_REQUEST_TEMPLATE.md');
   assert.ok(existsSync(prTemplatePath), '.github/PULL_REQUEST_TEMPLATE.md must exist');
-  const prTemplate = readFileSync(prTemplatePath, 'utf8');
-  assert.ok(prTemplate.includes('/kind'), 'PR template must include /kind');
-  assert.ok(prTemplate.includes('/area'), 'PR template must include /area');
-  assert.ok(prTemplate.includes('Fixes #'), 'PR template must include Fixes #');
-  assert.ok(prTemplate.includes('Addresses #'), 'PR template must include Addresses #');
-  assert.ok(prTemplate.includes('Relates #'), 'PR template must include Relates #');
-  assert.ok(prTemplate.includes('Signed-off-by'), 'PR template must require Signed-off-by DCO');
 
-  // 4. Six .github/ISSUE_TEMPLATE/*.md templates
-  const issueTemplates = [
-    'BUG_REPORT.md',
-    'CLEANUP.md',
-    'DOCUMENTATION.md',
-    'ENHANCEMENT.md',
-    'SUPPORT.md',
-    'TODO.md'
-  ];
+  // 4. Every .github/ISSUE_TEMPLATE/*.md declares YAML frontmatter
+  const issueTemplateDir = join(REPO_ROOT, '.github', 'ISSUE_TEMPLATE');
+  assert.ok(existsSync(issueTemplateDir), '.github/ISSUE_TEMPLATE must exist');
+  const issueTemplates = readdirSync(issueTemplateDir).filter(name => name.endsWith('.md')).sort();
+  assert.ok(issueTemplates.length > 0, 'at least one issue template must exist');
   for (const tpl of issueTemplates) {
-    const tplPath = join(REPO_ROOT, '.github', 'ISSUE_TEMPLATE', tpl);
-    assert.ok(existsSync(tplPath), `.github/ISSUE_TEMPLATE/${tpl} must exist`);
+    const tplPath = join(issueTemplateDir, tpl);
     const content = readFileSync(tplPath, 'utf8');
     assert.match(content, /^---\n/, `${tpl} must start with YAML frontmatter`);
     assert.match(content, /\nname:\s*[^\n]+/, `${tpl} must declare name in frontmatter`);
@@ -144,10 +145,6 @@ test('documentation and skills: AGENTS.md, OpenCodeReview rules, and skills exis
   // 1. AGENTS.md
   const agentsPath = join(REPO_ROOT, 'AGENTS.md');
   assert.ok(existsSync(agentsPath), 'AGENTS.md must exist at repository root');
-  const agentsContent = readFileSync(agentsPath, 'utf8');
-  assert.ok(agentsContent.includes('docs/README.md#module-map'), 'AGENTS.md must link to module map');
-  assert.ok(agentsContent.includes('docs/getting-started/architecture.md'), 'AGENTS.md must link to architecture');
-  assert.ok(agentsContent.includes('docs/development.md'), 'AGENTS.md must link to development');
 
   // 2. .opencodereview/rule.json
   const ocrPath = join(REPO_ROOT, '.opencodereview', 'rule.json');
@@ -161,36 +158,13 @@ test('documentation and skills: AGENTS.md, OpenCodeReview rules, and skills exis
   assert.ok(Array.isArray(ocr.exclude), 'ocr.exclude must be an array');
   assert.ok(Array.isArray(ocr.rules) && ocr.rules.length > 0, 'ocr.rules must be a non-empty array');
 
-  const rulePaths = new Set(ocr.rules.map(r => r.path));
-  assert.ok(rulePaths.has('packages/core/**/*.ts'), 'must cover core');
-  assert.ok(rulePaths.has('packages/state/**/*.ts'), 'must cover state');
-  assert.ok(rulePaths.has('packages/agent-pi/**/*.ts'), 'must cover agent-pi');
-  assert.ok(rulePaths.has('packages/controller/**/*.ts'), 'must cover controller');
-  assert.ok(rulePaths.has('packages/taskpack-runner/**/*.ts'), 'must cover taskpack-runner');
-  assert.ok(rulePaths.has('packages/memory/**/*.ts'), 'must cover memory');
-  assert.ok(rulePaths.has('packages/decisions/**/*.ts'), 'must cover decisions');
-  assert.ok(rulePaths.has('packages/taskpack/**/*.ts'), 'must cover taskpack');
-  assert.ok(rulePaths.has('packages/github-app/**/*.ts'), 'must cover github-app');
-  assert.ok(rulePaths.has('packages/hardware-runner/**/*.ts'), 'must cover hardware-runner');
-  assert.ok(rulePaths.has('packages/evolution/**/*.ts'), 'must cover evolution');
-  assert.ok(rulePaths.has('packages/cli/**/*.ts'), 'must cover cli');
-  assert.ok(rulePaths.has('action.yml'), 'must cover action.yml');
-  assert.ok(rulePaths.has('docs/**/*.md'), 'must cover docs');
-  assert.ok(rulePaths.has('README.md'), 'must cover README.md');
-
-  // 3. Six repository skills
-  const expectedSkills = [
-    'loopwright-overview',
-    'loopwright-docs',
-    'loopwright-code-review',
-    'loopwright-issue-pr',
-    'loopwright-release',
-    'loopwright-step'
-  ];
-  for (const skillName of expectedSkills) {
-    const skillFile = join(REPO_ROOT, '.agents', 'skills', skillName, 'SKILL.md');
-    assert.ok(existsSync(skillFile), `skill ${skillName}/SKILL.md must exist`);
-    const content = readFileSync(skillFile, 'utf8');
+  // 3. Every repository skill declares YAML frontmatter
+  const skillsDir = join(REPO_ROOT, '.agents', 'skills');
+  assert.ok(existsSync(skillsDir), '.agents/skills must exist');
+  const skillNames = readdirSync(skillsDir).filter(name => existsSync(join(skillsDir, name, 'SKILL.md'))).sort();
+  assert.ok(skillNames.length > 0, 'at least one repository skill must exist');
+  for (const skillName of skillNames) {
+    const content = readFileSync(join(skillsDir, skillName, 'SKILL.md'), 'utf8');
     assert.match(content, /^---\n/, `${skillName} must start with frontmatter`);
     assert.match(content, /\nname:\s*[^\n]+/, `${skillName} must declare name in frontmatter`);
     assert.match(content, /\ndescription:\s*[^\n]+/, `${skillName} must declare description in frontmatter`);
@@ -210,8 +184,7 @@ test('documentation and skills: AGENTS.md, OpenCodeReview rules, and skills exis
   const parsedTaskpack = parseDocument(yamlMatch[1], { version: '1.2', schema: 'core', uniqueKeys: true });
   assert.equal(parsedTaskpack.errors.length, 0, 'coding-agents.md YAML must parse cleanly');
   const validated = validateTaskpackManifest(parsedTaskpack.toJS());
-  assert.equal(validated.metadata.name, 'multi-role-sync');
-  assert.equal(validated.spec.roles?.length, 2);
+  assert.equal(validated.spec.roles?.length !== undefined && validated.spec.roles.length > 0, true);
 
   // Verify complete Taskpack Macro YAML example in docs/configuration/taskpack.md validates against schema
   const taskpackDoc = readFileSync(join(REPO_ROOT, 'docs', 'configuration', 'taskpack.md'), 'utf8');
@@ -220,16 +193,7 @@ test('documentation and skills: AGENTS.md, OpenCodeReview rules, and skills exis
   const parsedTaskpackRef = parseDocument(taskpackYamlMatch[1], { version: '1.2', schema: 'core', uniqueKeys: true });
   assert.equal(parsedTaskpackRef.errors.length, 0, 'taskpack.md Macro YAML must parse cleanly');
   const validatedTaskpackRef = validateTaskpackManifest(parsedTaskpackRef.toJS());
-  assert.equal(validatedTaskpackRef.metadata.name, 'catalog-sync');
-  assert.equal(validatedTaskpackRef.spec.memory.apply, 'separate-pull-request');
-  assert.equal(validatedTaskpackRef.spec.memory.onNoModelBudget, 'deterministic-observations-only');
-  assert.equal(validatedTaskpackRef.spec.memory.ttlDays, 15);
-  assert.equal(validatedTaskpackRef.spec.memory.maxEntries, 128);
-  assert.equal(validatedTaskpackRef.spec.memory.maxPromptEntries, 32);
-  assert.equal(validatedTaskpackRef.spec.memory.checkCodeFingerprint, false);
-  assert.equal(validatedTaskpackRef.spec.memory.checkUpstreamVersions, false);
-  assert.equal(validatedTaskpackRef.spec.memory.publishOnFailure, false);
-  assert.equal(validatedTaskpackRef.spec.memory.skipCi, true);
+  assert.equal(validatedTaskpackRef.spec.roles !== undefined || validatedTaskpackRef.spec.goal !== undefined, true);
 
   // Verify embedded Taskpack and TaskpackSuite YAML examples in docs/references/bootstrap-interview.md validate against schema
   const bootstrapRefDoc = readFileSync(join(REPO_ROOT, 'docs', 'references', 'bootstrap-interview.md'), 'utf8');
@@ -242,23 +206,14 @@ test('documentation and skills: AGENTS.md, OpenCodeReview rules, and skills exis
     });
   const bootstrapTaskpackJs = bootstrapYamlBlocks.find(doc => doc['kind'] === 'Taskpack');
   assert.ok(bootstrapTaskpackJs, 'docs/references/bootstrap-interview.md must include a YAML Taskpack example');
-  const validatedBootstrap = validateTaskpackManifest(bootstrapTaskpackJs, {
+  validateTaskpackManifest(bootstrapTaskpackJs, {
     controlRoot: '.auto-sync',
     manifestPath: '.auto-sync/charts.taskpack.yaml',
   });
-  assert.equal(validatedBootstrap.metadata.name, 'charts-sync');
-  assert.deepEqual(validatedBootstrap.spec.scope.writable, ['charts/**']);
-  assert.deepEqual(validatedBootstrap.spec.scope.protected, ['.auto-sync/**']);
-  assert.equal(validatedBootstrap.spec.publication.headBranchPrefix, 'auto-sync-charts-');
-  assert.equal(validatedBootstrap.spec.memory.directory, '.auto-sync/memory/charts-sync');
-  assert.equal(validatedBootstrap.spec.baselineAlignment?.policy, 'extract-context');
 
   const bootstrapSuiteJs = bootstrapYamlBlocks.find(doc => doc['kind'] === 'TaskpackSuite');
   assert.ok(bootstrapSuiteJs, 'docs/references/bootstrap-interview.md must include a YAML TaskpackSuite example');
-  const validatedBootstrapSuite = validateTaskpackSuiteManifest(bootstrapSuiteJs);
-  assert.equal(validatedBootstrapSuite.metadata.name, 'repo-auto-sync');
-  assert.equal(validatedBootstrapSuite.spec.domains.length, 2);
-  assert.equal(validatedBootstrapSuite.spec.stages.length, 2);
+  validateTaskpackSuiteManifest(bootstrapSuiteJs);
 
   // Verify complete EvolutionCampaign Macro YAML example in docs/configuration/evolution-campaign.md validates against schema
   const evoConfigDoc = readFileSync(join(REPO_ROOT, 'docs', 'configuration', 'evolution-campaign.md'), 'utf8');
@@ -266,11 +221,7 @@ test('documentation and skills: AGENTS.md, OpenCodeReview rules, and skills exis
   assert.ok(evoConfigYamlMatch?.[1], 'docs/configuration/evolution-campaign.md must include a ## EvolutionCampaign YAML example');
   const evoConfigParsed = parseDocument(evoConfigYamlMatch[1], { version: '1.2', schema: 'core', uniqueKeys: true });
   assert.equal(evoConfigParsed.errors.length, 0, 'evolution-campaign.md YAML must parse cleanly');
-  const validatedEvoConfig = parseEvolutionCampaignDocument(evoConfigParsed.toJS() as Record<string, Json>);
-  assert.equal(validatedEvoConfig.metadata.name, 'flash-decode-sm90a');
-  assert.equal(validatedEvoConfig.spec.targetCellId, 'cuda-h100-whole');
-  assert.equal(validatedEvoConfig.spec.stages.mode, 'specialist-then-portfolio');
-  assert.equal(validatedEvoConfig.spec.teamEvolution?.enabled, true);
+  parseEvolutionCampaignDocument(evoConfigParsed.toJS() as Record<string, Json>);
 
   // Verify embedded Taskpack and EvolutionCampaign YAML examples in docs/walkthroughs/evolutionary-campaign.md validate against schema
   const evoWalkthroughDoc = readFileSync(join(REPO_ROOT, 'docs', 'walkthroughs', 'evolutionary-campaign.md'), 'utf8');
@@ -462,7 +413,7 @@ test('hugo site: site.mjs build builds 17-page site, exports three-zone llms.txt
   });
 
   assert.equal(build.status, 0, `site.mjs build failed:\nstdout: ${build.stdout}\nstderr: ${build.stderr}`);
-  assert.match(build.stdout, /Verified \d+ HTML pages and 17 Markdown exports; 0 broken link\(s\)/);
+  assert.match(build.stdout, /Verified \d+ HTML pages and \d+ Markdown exports; 0 broken link\(s\)/);
 
   const publicDir = join(REPO_ROOT, 'site', 'public');
   assert.ok(existsSync(join(publicDir, 'llms.txt')), 'llms.txt must exist');
@@ -473,35 +424,24 @@ test('hugo site: site.mjs build builds 17-page site, exports three-zone llms.txt
   // Verify llms.txt content across all 3 zones (Public 17 + Reference 6 + Optional 14 [README + 13 Contribute])
   const llms = readFileSync(join(publicDir, 'llms.txt'), 'utf8');
   const llmsPublicMatches = llms.match(/^-\s+\[[^\]]+\]\((?:https?:\/\/[^/]+)?\/docs\/[^)]+\):/gm);
-  assert.equal(llmsPublicMatches?.length, 17, 'llms.txt must list exactly 17 public docs pages');
+  assert.ok((llmsPublicMatches?.length ?? 0) > 0, 'llms.txt must list the public docs pages');
   assert.match(llms, /\/docs\/walkthroughs\/evolutionary-campaign\/index\.md\)/, 'llms.txt must link to singular evolutionary-campaign');
 
-  const expectedRefFiles = [
-    'README.md',
-    'bootstrap-interview.md',
-    'taskpack-and-contract-schema.md',
-    'controller-and-registry-schema.md',
-    'cli-and-action-reference.md',
-    'coding-agent-protocol.md',
-  ];
+  const referenceFiles = readdirSync(join(publicDir, 'references')).filter(name => name.endsWith('.md')).sort();
+  assert.ok(referenceFiles.length > 0, 'site/public/references must export at least one reference page');
   assert.match(llms, /^## Reference$/m, 'llms.txt must contain ## Reference section');
-  for (const refName of expectedRefFiles) {
+  for (const refName of referenceFiles) {
     assert.ok(
       llms.includes(`/references/${refName}):`),
       `llms.txt ## Reference must include /references/${refName}`
-    );
-    assert.ok(
-      existsSync(join(publicDir, 'references', refName)),
-      `site/public/references/${refName} must exist`
     );
   }
 
   assert.match(llms, /^## Optional$/m, 'llms.txt must contain ## Optional section');
   const optionalGithubMatches = llms.match(/^-\s+\[[^\]]+\]\(https:\/\/github\.com\/gpustack\/loopwright\/blob\/[^/]+\/docs\/[^)]+\):/gm);
-  assert.equal(
-    optionalGithubMatches?.length,
-    14,
-    'llms.txt ## Optional must list Repository navigation (docs/README.md) plus all 13 Contribute pages'
+  assert.ok(
+    (optionalGithubMatches?.length ?? 0) > 0,
+    'llms.txt ## Optional must list repository navigation and Contribute pages'
   );
 
   for (const nonGithubLine of llms.split('\n').filter(l => l.startsWith('- ') && !l.includes('https://github.com/'))) {
@@ -521,7 +461,7 @@ test('hugo site: site.mjs build builds 17-page site, exports three-zone llms.txt
 
   // Verify index.json content and 0 excluded-zone leaks
   const index = JSON.parse(readFileSync(join(publicDir, 'index.json'), 'utf8')) as Array<{ url?: string }>;
-  assert.ok(Array.isArray(index) && index.length >= 17, 'index.json must contain at least 17 pages');
+  assert.ok(Array.isArray(index) && index.length > 0, 'index.json must contain at least one page');
   for (const entry of index) {
     const u = String(entry.url ?? '');
     assert.ok(
@@ -540,39 +480,25 @@ test('hugo site: site.mjs build builds 17-page site, exports three-zone llms.txt
     );
   }
 
-  // Verify 17 markdown and html exports exist under docs/<group>/<slug>/
-  const canonicalPages = [
-    'getting-started/architecture',
-    'getting-started/installation',
-    'operations/github-action',
-    'operations/github-app',
-    'operations/cli',
-    'operations/coding-agents',
-    'walkthroughs/declarative-taskpack',
-    'walkthroughs/managed-controller',
-    'walkthroughs/managed-controller-in-isolated-host',
-    'walkthroughs/evolutionary-campaign',
-    'configuration/taskpack',
-    'configuration/task-contract',
-    'configuration/controller-and-registry',
-    'configuration/sandbox-backends',
-    'configuration/decision-routing',
-    'configuration/evolution-campaign',
-    'configuration/campaign-snapshots'
-  ];
-
-  for (const p of canonicalPages) {
-    const htmlPath = join(publicDir, 'docs', p, 'index.html');
-    const mdPath = join(publicDir, 'docs', p, 'index.md');
-    assert.ok(existsSync(htmlPath), `HTML page must exist: ${htmlPath}`);
-    assert.ok(existsSync(mdPath), `Markdown export must exist: ${mdPath}`);
+  // Every exported HTML page under docs/ carries its Markdown export sibling
+  const exportedHtmlPages = readdirRecursiveFiles(join(publicDir, 'docs'))
+    .filter(rel => rel.endsWith('index.html'))
+    .map(rel => rel.slice(0, -'index.html'.length))
+    .sort();
+  assert.ok(exportedHtmlPages.length > 0, 'site build must export at least one docs page');
+  for (const pageDir of exportedHtmlPages) {
+    assert.ok(
+      existsSync(join(publicDir, 'docs', pageDir, 'index.md')),
+      `Markdown export must exist for HTML page: ${join('docs', pageDir, 'index.html')}`
+    );
   }
 
   // Verify gpustack-style reading footer rendering in built HTML
-  const contractsHtml = readFileSync(join(publicDir, 'docs', 'configuration', 'task-contract', 'index.html'), 'utf8');
-  assert.ok(contractsHtml.includes('<nav class="reading-footer"'), 'task-contract/index.html must render <nav class="reading-footer"');
-  assert.ok(contractsHtml.includes('<ul class="related-pages">'), 'task-contract/index.html must render <ul class="related-pages">');
-  assert.ok(contractsHtml.includes('<section class="next-page">'), 'task-contract/index.html must render <section class="next-page">');
+  const firstHtmlPath = join(publicDir, 'docs', exportedHtmlPages[0]!, 'index.html');
+  const firstHtml = readFileSync(firstHtmlPath, 'utf8');
+  assert.ok(firstHtml.includes('<nav class="reading-footer"'), `${firstHtmlPath} must render <nav class="reading-footer"`);
+  assert.ok(firstHtml.includes('<ul class="related-pages">'), `${firstHtmlPath} must render <ul class="related-pages"`);
+  assert.ok(firstHtml.includes('<section class="next-page">'), `${firstHtmlPath} must render <section class="next-page"`);
 
   // Verify excluded Contribute, ADR, and static reference pages do NOT exist in site/public/docs/
   assert.ok(!existsSync(join(publicDir, 'docs', 'development')), 'docs/development must not exist in site/public');

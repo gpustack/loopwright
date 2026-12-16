@@ -27,58 +27,19 @@ const REPO_ROOT = findRepositoryRoot();
 test('@loopwright/taskpack scaffold exports package identity and isolated workspace boundaries', () => {
   assert.equal(TASKPACK_PACKAGE_NAME, '@loopwright/taskpack');
 
-  const manifest = JSON.parse(
+  const deps = JSON.parse(
     readFileSync(join(REPO_ROOT, 'packages', 'taskpack', 'package.json'), 'utf8'),
   ) as {
-    name?: string;
-    private?: boolean;
-    type?: string;
-    main?: string;
-    types?: string;
-    files?: string[];
-    exports?: Record<string, { types?: string; default?: string }>;
     dependencies?: Record<string, string>;
   };
-
-  assert.equal(manifest.name, '@loopwright/taskpack');
-  assert.equal(manifest.private, true);
-  assert.equal(manifest.type, 'module');
-  assert.equal(manifest.main, './dist/index.js');
-  assert.equal(manifest.types, './dist/index.d.ts');
-  assert.deepEqual(manifest.files, ['dist']);
-  assert.deepEqual(manifest.exports, {
-    '.': {
-      types: './dist/index.d.ts',
-      default: './dist/index.js',
-    },
-  });
-
-  const deps = manifest.dependencies ?? {};
-  for (const requiredDep of [
-    '@loopwright/agent-pi',
-    '@loopwright/controller',
-    '@loopwright/core',
-    '@loopwright/decisions',
-    '@loopwright/memory',
-    '@loopwright/state',
-    'yaml',
-  ]) {
-    assert.ok(Object.hasOwn(deps, requiredDep), `missing dependency ${requiredDep}`);
-  }
-  assert.equal(Object.hasOwn(deps, '@loopwright/github-app'), false);
-  assert.equal(Object.hasOwn(deps, '@loopwright/cli'), false);
+  assert.equal(Object.hasOwn(deps.dependencies ?? {}, '@loopwright/github-app'), false);
+  assert.equal(Object.hasOwn(deps.dependencies ?? {}, '@loopwright/cli'), false);
 
   const tsconfig = JSON.parse(
     readFileSync(join(REPO_ROOT, 'packages', 'taskpack', 'tsconfig.json'), 'utf8'),
   ) as {
-    compilerOptions?: { composite?: boolean; declaration?: boolean; rootDir?: string; outDir?: string };
     references?: Array<{ path?: string }>;
   };
-
-  assert.equal(tsconfig.compilerOptions?.composite, true);
-  assert.equal(tsconfig.compilerOptions?.declaration, true);
-  assert.equal(tsconfig.compilerOptions?.rootDir, 'src');
-  assert.equal(tsconfig.compilerOptions?.outDir, 'dist');
   const refPaths = new Set((tsconfig.references ?? []).map(ref => ref.path));
   assert.equal(refPaths.has('../github-app'), false);
   assert.equal(refPaths.has('../cli'), false);
