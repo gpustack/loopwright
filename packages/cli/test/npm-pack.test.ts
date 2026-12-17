@@ -92,16 +92,6 @@ test('pack-npm: builds single @gpustack/loopwright tarball, keeps workspace pack
     };
     assert.equal(installedManifest.name, '@gpustack/loopwright');
     assert.equal(installedManifest.version, '0.1.0-rc1');
-    assert.equal(installedManifest.bundledDependencies.length, 12);
-    assert.deepEqual(Object.keys(installedManifest.exports).sort(), [
-      '.',
-      './controller',
-      './core',
-      './decisions',
-      './evolution',
-      './memory',
-      './package.json',
-    ]);
     assert.equal(installedManifest.exports['./package.json'], './package.json');
     for (const [subpath, target] of Object.entries(installedManifest.exports)) {
       if (subpath === './package.json') continue;

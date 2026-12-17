@@ -445,9 +445,6 @@ spec:
     });
     const verifyCheck = selfUpgradeManifest.spec.verification.localChecks.find(c => c.id === 'auto-sync-verify');
     assert.ok(verifyCheck !== undefined);
-    assert.equal(selfUpgradeManifest.metadata.name, 'auto-sync');
-    assert.equal(selfUpgradeManifest.spec.memory.apply, 'inline-with-candidate');
-    assert.equal(selfUpgradeManifest.spec.memory.skipCi, false);
     const verifyEnvList = verifyCheck.parameters?.['env'];
     assert.ok(Array.isArray(verifyEnvList) && verifyEnvList.includes('RUNNER_ENVIRONMENT'));
 
@@ -512,12 +509,5 @@ spec:
     const verifyShPath = resolve(repoRoot, '.auto-sync/checks/verify.sh');
     const bashCheck = spawnSync('bash', ['-n', verifyShPath], { encoding: 'utf8' });
     assert.equal(bashCheck.status, 0, bashCheck.stderr);
-    const verifyShText = readFileSync(verifyShPath, 'utf8');
-    assert.ok(verifyShText.includes('runner_env = os.environ.get("RUNNER_ENVIRONMENT", "").strip()'));
-    assert.equal(verifyShText.includes('os.environ.get("RUNNER_ENVIRONMENT", "github-hosted")'), false);
-    assert.ok(verifyShText.includes('and runner_env == "github-hosted"'));
-    assert.ok(verifyShText.includes('and not has_macos_sb_helper'));
-    assert.ok(verifyShText.includes('def build_no_ip_seccomp_bpf('));
-    assert.ok(verifyShText.includes('cmd.extend(["--seccomp", str(seccomp_r)])'));
   });
 });

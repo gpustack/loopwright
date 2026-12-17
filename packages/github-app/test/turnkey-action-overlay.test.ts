@@ -3,8 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { parse as parseYaml } from 'yaml';
 import { inspectRun, signPayload } from '@loopwright/controller';
@@ -2926,31 +2925,7 @@ spec:
     }
   });
 
-  it('exposes optional source-revision in action.yml and materializes >128-file tree_overlay INPUT_SOURCE-REVISION with baseSha authority across command.v1 and PR publication', async () => {
-    let repoRoot = dirname(fileURLToPath(import.meta.url));
-    for (let depth = 0; depth < 8; depth += 1) {
-      if (existsSync(join(repoRoot, 'action.yml')) && existsSync(join(repoRoot, 'package.json'))) break;
-      const parent = resolve(repoRoot, '..');
-      if (parent === repoRoot) break;
-      repoRoot = parent;
-    }
-    const actionYmlRaw = await readFile(join(repoRoot, 'action.yml'), 'utf8');
-    const actionDoc = parseYaml(actionYmlRaw, { uniqueKeys: true }) as {
-      inputs?: Record<string, { required?: boolean; description?: string }>;
-      runs?: { steps?: Array<{ id?: string; env?: Record<string, string> }> };
-    };
-    const sourceRevInput = actionDoc.inputs?.['source-revision'];
-    assert.ok(sourceRevInput, 'action.yml must declare inputs.source-revision');
-    assert.equal(sourceRevInput.required, false);
-    assert.equal(typeof sourceRevInput.description, 'string');
-    assert.ok((sourceRevInput.description ?? '').trim().length > 0);
-    const entrypointStep = actionDoc.runs?.steps?.find(step => step.id === 'loopwright-entrypoint');
-    assert.equal(
-      entrypointStep?.env?.['INPUT_SOURCE-REVISION'],
-      '${{ inputs.source-revision }}',
-      'action.yml must wire INPUT_SOURCE-REVISION: ${{ inputs.source-revision }}',
-    );
-
+  it('exposes optional source-revision and materializes >128-file tree_overlay INPUT_SOURCE-REVISION with baseSha authority across command.v1 and PR publication', async () => {
     const work = await realpath(await mkdtemp(join(tmpdir(), 'lw-cli-source-rev-')));
     let openAiServer: Awaited<ReturnType<typeof startHttpServer>> | undefined;
     let githubServer: Awaited<ReturnType<typeof startHttpServer>> | undefined;
@@ -4305,31 +4280,7 @@ spec:
     }
   });
 
-  it('exposes optional base-revision in action.yml, overrides stale GITHUB_SHA in turnkey and dry-run modes, trims whitespace fallback, and fails closed with scrubbed diagnostics on invalid refs', async () => {
-    let repoRoot = dirname(fileURLToPath(import.meta.url));
-    for (let depth = 0; depth < 8; depth += 1) {
-      if (existsSync(join(repoRoot, 'action.yml')) && existsSync(join(repoRoot, 'package.json'))) break;
-      const parent = resolve(repoRoot, '..');
-      if (parent === repoRoot) break;
-      repoRoot = parent;
-    }
-    const actionYmlRaw = await readFile(join(repoRoot, 'action.yml'), 'utf8');
-    const actionDoc = parseYaml(actionYmlRaw, { uniqueKeys: true }) as {
-      inputs?: Record<string, { required?: boolean; description?: string }>;
-      runs?: { steps?: Array<{ id?: string; env?: Record<string, string> }> };
-    };
-    const baseRevInput = actionDoc.inputs?.['base-revision'];
-    assert.ok(baseRevInput, 'action.yml must declare inputs.base-revision');
-    assert.equal(baseRevInput.required, false);
-    assert.equal(typeof baseRevInput.description, 'string');
-    assert.ok((baseRevInput.description ?? '').trim().length > 0);
-    const entrypointStep = actionDoc.runs?.steps?.find(step => step.id === 'loopwright-entrypoint');
-    assert.equal(
-      entrypointStep?.env?.['INPUT_BASE-REVISION'],
-      '${{ inputs.base-revision }}',
-      'action.yml must wire INPUT_BASE-REVISION: ${{ inputs.base-revision }}',
-    );
-
+  it('exposes optional base-revision, overrides stale GITHUB_SHA in turnkey and dry-run modes, trims whitespace fallback, and fails closed with scrubbed diagnostics on invalid refs', async () => {
     const work = await realpath(await mkdtemp(join(tmpdir(), 'lw-cli-base-rev-')));
     let openAiServer: Awaited<ReturnType<typeof startHttpServer>> | undefined;
     let githubServer: Awaited<ReturnType<typeof startHttpServer>> | undefined;

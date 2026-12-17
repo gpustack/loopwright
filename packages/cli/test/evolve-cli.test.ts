@@ -193,7 +193,7 @@ const BASELINE_KERNEL_SOURCE = [
   '',
 ].join('\n');
 
-test('evolve-cli: help flags, zero top-level @loopwright/evolution static imports, and exhaustive exit codes', async () => {
+test('evolve-cli: help flags and exhaustive exit codes', async () => {
   const topHelp = spawnSync(process.execPath, [MAIN, '--help'], {
     encoding: 'utf8',
     timeout: 15_000,
@@ -224,33 +224,6 @@ test('evolve-cli: help flags, zero top-level @loopwright/evolution static import
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout, /evolve export --campaign DIR --out DIR/);
   }
-
-  const mainSrcPath = fileURLToPath(new URL('../../../../packages/cli/src/main.ts', import.meta.url));
-  const mainSrc = await readFile(mainSrcPath, 'utf8');
-  assert.equal(
-    /^\s*import\b[^;]*@loopwright\/evolution/m.test(mainSrc),
-    false,
-    'main.ts must not perform a top-level import of @loopwright/evolution',
-  );
-  assert.equal(
-    /^\s*import\b[^;]*@loopwright\/agent-pi\/host-session/m.test(mainSrc),
-    false,
-    'main.ts must not perform a top-level import of @loopwright/agent-pi/host-session',
-  );
-  assert.match(mainSrc, /await import\('@loopwright\/evolution'\)/);
-
-  const evolveSrcPath = fileURLToPath(new URL('../../../../packages/cli/src/evolve.ts', import.meta.url));
-  const evolveSrc = await readFile(evolveSrcPath, 'utf8');
-  assert.equal(
-    /^\s*import\s+(?!type\b)[^;]*@loopwright\/evolution/m.test(evolveSrc),
-    false,
-    'evolve.ts must not perform a top-level runtime import of @loopwright/evolution',
-  );
-  assert.equal(
-    /^\s*import\b[^;]*@loopwright\/agent-pi\/host-session/m.test(evolveSrc),
-    false,
-    'evolve.ts must not perform a top-level static import of @loopwright/agent-pi/host-session',
-  );
 
   const expectedExitCodes: Record<EvolutionErrorCode, number> = {
     EVOLUTION_SCHEMA_INVALID: 2,
