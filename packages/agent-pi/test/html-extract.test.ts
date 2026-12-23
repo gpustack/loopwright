@@ -268,6 +268,21 @@ test('section, rss-atom, htmlToMarkdown, and canonical token bounds work determi
   assert.equal(canonicalMany.tokens.length, MAX_CANONICAL_TOKENS);
   assert.equal(canonicalMany.truncatedTokenCount, 16);
 
+  // P2: canonicalSha256 binds to the FULL sorted token list, so modifying token #70 changes the hash.
+  const seventyA = Array.from({ length: 70 }, (_, idx) => `tok-${String(idx).padStart(3, '0')}`);
+  const seventyB = [...seventyA.slice(0, 69), 'tok-069-modified'];
+  const res70A = canonicalizeExtractedTokens(seventyA);
+  const res70B = canonicalizeExtractedTokens(seventyB);
+  assert.equal(res70A.tokens.length, MAX_CANONICAL_TOKENS);
+  assert.equal(res70A.truncatedTokenCount, 6);
+  assert.deepEqual(res70A.tokens, res70B.tokens);
+  assert.notEqual(res70A.canonicalSha256, res70B.canonicalSha256);
+
+  const doc70A = await extractDocument(Buffer.from(seventyA.join('\n'), 'utf8'), { mode: 'raw' });
+  const doc70B = await extractDocument(Buffer.from(seventyB.join('\n'), 'utf8'), { mode: 'raw' });
+  assert.deepEqual(doc70A.tokens, doc70B.tokens);
+  assert.notEqual(doc70A.canonicalSha256, doc70B.canonicalSha256);
+
   const longPrefix = 'x'.repeat(250);
   const longA = canonicalizeExtractedTokens([`${longPrefix}-tag-v1`]);
   const longB = canonicalizeExtractedTokens([`${longPrefix}-tag-v2`]);
@@ -286,4 +301,38 @@ test('section, rss-atom, htmlToMarkdown, and canonical token bounds work determi
   assert.ok(converted.includes('- One'));
   assert.ok(converted.includes('- Two'));
   assert.ok(converted.includes('| --- | --- |'));
+});
+
+test('S1: sanitizeHtml, htmlToMarkdown, and section extraction complete in O(N) (< 250ms) on adversarial inputs', async () => {
+  const unclosedQuote = `<a"${'<a'.repeat(131_072)}`;
+  const noGt = '<a'.repeat(131_072);
+  const trailingQuoteAfterGt = `${'<a'.repeat(65_536)}'>`;
+  const manyScripts = '<script></script>'.repeat(30_000);
+  const manyHeadings = '<h1></h1>'.repeat(30_000);
+
+  for (const [label, input] of [
+    ['unclosedQuote', unclosedQuote],
+    ['noGt', noGt],
+    ['trailingQuoteAfterGt', trailingQuoteAfterGt],
+    ['manyScripts', manyScripts],
+    ['manyHeadings', manyHeadings],
+  ] as const) {
+    const startSan = performance.now();
+    sanitizeHtml(input);
+    const sanMs = performance.now() - startSan;
+    assert.ok(sanMs < 250, `sanitizeHtml(${label}) took ${sanMs.toFixed(1)}ms (>= 250ms)`);
+
+    const startMd = performance.now();
+    htmlToMarkdown(input);
+    const mdMs = performance.now() - startMd;
+    assert.ok(mdMs < 250, `htmlToMarkdown(${label}) took ${mdMs.toFixed(1)}ms (>= 250ms)`);
+  }
+
+  const startSec = performance.now();
+  await assert.rejects(
+    () => extractDocument(Buffer.from(manyHeadings, 'utf8'), { mode: 'section', heading: 'Missing' }),
+    (err) => assertExtractError(err, 'EXTRACT_NO_MATCH'),
+  );
+  const secMs = performance.now() - startSec;
+  assert.ok(secMs < 250, `extractDocument(section, manyHeadings) took ${secMs.toFixed(1)}ms (>= 250ms)`);
 });

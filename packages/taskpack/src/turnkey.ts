@@ -7610,13 +7610,16 @@ export function assertWebSandboxPosture(options: AssertWebSandboxPostureOptions)
     ...(options.env !== undefined ? { env: options.env } : {}),
   });
   const negotiated = negotiateSandboxBackend(sandboxPolicy, options.sandboxHost);
-  if (!negotiated.capabilities.includes('networkIsolation')) {
+  const hasEffectiveNetworkIsolation =
+    negotiated.capabilities.includes('networkIsolation')
+    && negotiated.networkMode !== 'allow-outbound';
+  if (!hasEffectiveNetworkIsolation) {
     const manifestAllowed = options.manifest.spec.execution?.capabilities.allowUnisolatedWeb === true;
     const hostAllowed = options.hostPolicy?.allowUnisolatedWeb === true;
     if (!(manifestAllowed && hostAllowed)) {
       throw new TaskpackError(
         'SANDBOX_CAPABILITY_INSUFFICIENT',
-        `spec.web requires a sandbox backend with networkIsolation capability; "${negotiated.backendId}" lacks networkIsolation and dual-key allowUnisolatedWeb unlock is not enabled`,
+        `spec.web requires a sandbox backend enforcing networkIsolation (networkMode != "allow-outbound"); negotiated "${negotiated.backendId}" (networkMode="${negotiated.networkMode}") lacks outbound network isolation and dual-key allowUnisolatedWeb unlock is not enabled`,
         '/spec/web',
       );
     }

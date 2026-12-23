@@ -335,6 +335,9 @@ export function deriveManifestCompiledScope(options: DeriveManifestCompiledScope
     instructions: allManifestInstructions.length > 0 ? allManifestInstructions : undefined,
     skills: allManifestSkills.length > 0 ? allManifestSkills : undefined,
     preflightScript: manifest.spec.preflight?.script,
+    sliceScript: manifest.spec.outputs?.slices?.kind === 'script'
+      ? manifest.spec.outputs.slices.script
+      : undefined,
     commandScripts,
     toolchainPaths: relativeToolchainPaths.length > 0 ? relativeToolchainPaths : undefined,
     proposalPath,

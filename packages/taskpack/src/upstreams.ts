@@ -1217,6 +1217,15 @@ function applyExtractTokenLimits(
       canonicalSha256: extracted.canonicalSha256,
     };
   }
+  if (maxTokenBytes >= MAX_CANONICAL_TOKEN_BYTES) {
+    const tokens = Object.freeze(extracted.tokens.slice(0, maxTokens));
+    const truncatedTokenCount = extracted.truncatedTokenCount + Math.max(0, extracted.tokens.length - tokens.length);
+    return {
+      tokens,
+      truncatedTokenCount,
+      canonicalSha256: extracted.canonicalSha256,
+    };
+  }
   const unique = new Set<string>();
   for (const item of extracted.tokens) {
     if (Buffer.byteLength(item, 'utf8') <= maxTokenBytes) {
@@ -1235,7 +1244,10 @@ function applyExtractTokenLimits(
   );
   const tokens = Object.freeze(sorted.slice(0, maxTokens));
   const truncatedTokenCount = extracted.truncatedTokenCount + Math.max(0, sorted.length - tokens.length);
-  const canonicalSha256 = `sha256:${createHash('sha256').update(JSON.stringify(tokens), 'utf8').digest('hex')}` as const;
+  const fingerprintInput = extracted.truncatedTokenCount > 0
+    ? `${JSON.stringify(sorted)}:${extracted.canonicalSha256}`
+    : JSON.stringify(sorted);
+  const canonicalSha256 = `sha256:${createHash('sha256').update(fingerprintInput, 'utf8').digest('hex')}` as const;
   return { tokens, truncatedTokenCount, canonicalSha256 };
 }
 
@@ -1302,7 +1314,7 @@ export async function readObservedUpstreamSnapshot(
     maxNodes: 256,
     maxDepth: 4,
     maxCollection: MAX_CANONICAL_TOKENS,
-    maxString: MAX_CANONICAL_TOKEN_BYTES * 2,
+    maxString: 2048,
     diagPath: relPath,
   });
   if (!isPlainRecord(parsed)) {
@@ -1717,9 +1729,18 @@ async function resolveSingleUpstreamDetails(
       if (normalizedFilePath === undefined || normalizedFilePath.length > 512) {
         throw new TaskpackError('ACTION_INPUT_INVALID', `git-file upstream "${upstream.id}" filePath "${upstream.filePath}" is invalid`);
       }
+      const commitsQuery = `path=${encodeURIComponent(normalizedFilePath)}&per_page=1${upstream.ref !== undefined ? `&sha=${encodeURIComponent(upstream.ref)}` : ''}`;
+      const commitsUrl = `${apiBaseUrl}/repos/${upstream.source}/commits?${commitsQuery}`;
+      const commitsRes = await fetchJson(commitsUrl, fetchImpl, githubHeaders, timeoutMs, scrubber);
+      if (!commitsRes.ok || !Array.isArray(commitsRes.data) || commitsRes.data.length === 0 || !isPlainRecord(commitsRes.data[0])) {
+        throw new TaskpackError('ACTION_INPUT_INVALID', `GitHub file commits lookup failed (${commitsRes.status}) for ${upstream.source}:${normalizedFilePath}`);
+      }
+      const commitSha = commitsRes.data[0]['sha'];
+      if (typeof commitSha !== 'string' || !COMMIT_SHA_PATTERN.test(commitSha)) {
+        throw new TaskpackError('ACTION_INPUT_INVALID', `GitHub file commits payload lacked valid sha for ${upstream.source}:${normalizedFilePath}`);
+      }
       const encodedPath = normalizedFilePath.split('/').map(seg => encodeURIComponent(seg)).join('/');
-      const refQuery = upstream.ref !== undefined ? `?ref=${encodeURIComponent(upstream.ref)}` : '';
-      const contentsUrl = `${apiBaseUrl}/repos/${upstream.source}/contents/${encodedPath}${refQuery}`;
+      const contentsUrl = `${apiBaseUrl}/repos/${upstream.source}/contents/${encodedPath}?ref=${encodeURIComponent(commitSha)}`;
       const res = await fetchJson(contentsUrl, fetchImpl, githubHeaders, timeoutMs, scrubber);
       if (!res.ok) {
         throw new TaskpackError('ACTION_INPUT_INVALID', `GitHub contents lookup failed (${res.status}) for ${upstream.source}:${normalizedFilePath}`);
@@ -1756,16 +1777,6 @@ async function resolveSingleUpstreamDetails(
           'ACTION_INPUT_INVALID',
           `git-file upstream "${upstream.id}" decoded size (${decodedBytes.byteLength}) is invalid or exceeds ${MAX_GIT_FILE_BYTES} bytes`,
         );
-      }
-      const commitsQuery = `path=${encodeURIComponent(normalizedFilePath)}&per_page=1${upstream.ref !== undefined ? `&sha=${encodeURIComponent(upstream.ref)}` : ''}`;
-      const commitsUrl = `${apiBaseUrl}/repos/${upstream.source}/commits?${commitsQuery}`;
-      const commitsRes = await fetchJson(commitsUrl, fetchImpl, githubHeaders, timeoutMs, scrubber);
-      if (!commitsRes.ok || !Array.isArray(commitsRes.data) || commitsRes.data.length === 0 || !isPlainRecord(commitsRes.data[0])) {
-        throw new TaskpackError('ACTION_INPUT_INVALID', `GitHub file commits lookup failed (${commitsRes.status}) for ${upstream.source}:${normalizedFilePath}`);
-      }
-      const commitSha = commitsRes.data[0]['sha'];
-      if (typeof commitSha !== 'string' || !COMMIT_SHA_PATTERN.test(commitSha)) {
-        throw new TaskpackError('ACTION_INPUT_INVALID', `GitHub file commits payload lacked valid sha for ${upstream.source}:${normalizedFilePath}`);
       }
 
       const extractSpec: TaskpackUpstreamExtractSpec = upstream.extract ?? { mode: 'raw' };

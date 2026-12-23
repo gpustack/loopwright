@@ -21,6 +21,7 @@ import {
   findOpenManagedPullRequest,
   formatUpstreamSummary,
   readObservedUpstreamSnapshot,
+  writeObservedUpstreamSnapshot,
 } from '../src/upstreams.js';
 
 async function startServer(
@@ -593,6 +594,159 @@ describe('upstreams.ts: T5 git-file and http-page discovery with observed snapsh
         }
       } finally {
         await server.close();
+      }
+    } finally {
+      await rm(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('P2 & P9-upstreams: computes full canonicalSha256 across 70 tokens with maxTokens/maxTokenBytes, round-trips >600-char sourceUrl snapshots, and pins git-file contents to resolved commitSha', async () => {
+    const repoRoot = await mkdtemp(join(tmpdir(), 'lw-p2-p9-'));
+    try {
+      // 1) P2: 70 extracted tokens with maxTokens: 16 and maxTokenBytes: 64 -> modifying token #70 changes canonicalSha256
+      const tokens70 = Array.from({ length: 70 }, (_, idx) => `tok-${String(idx).padStart(3, '0')}`);
+      let bodyText = tokens70.join('\n');
+      const shortSourceUrl = 'https://docs.example.com/releases';
+      const longSourceUrl = `https://docs.example.com/releases?${'segment=value&'.repeat(45)}end=1`;
+      assert.ok(longSourceUrl.length > 600);
+
+      // P9-upstreams: >600-char http-page sourceUrl round-trips through observed snapshot write/read
+      await writeObservedUpstreamSnapshot(repoRoot, '.ops', {
+        version: 1,
+        upstreamId: 'long-url-snap',
+        kind: 'http-page',
+        canonicalSha256: `sha256:${'a'.repeat(64)}`,
+        tokens: ['v1.0.0'],
+        sourceUrl: longSourceUrl,
+      });
+      const roundTrippedSnap = await readObservedUpstreamSnapshot(repoRoot, '.ops', 'long-url-snap');
+      assert.equal(roundTrippedSnap?.sourceUrl, longSourceUrl);
+
+      const pageServer = await startServer((_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end(bodyText);
+      });
+      try {
+        const port = Number(new URL(pageServer.url).port);
+        const publicLookup: GuardedDnsLookupFn = (_host, _opts, cb) => {
+          cb(null, [{ address: '93.184.216.34', family: 4 }]);
+        };
+        const requestImpl = createLoopbackHttpsProxyRequestImpl(port);
+        const httpManifest = validateTaskpackV2Manifest({
+          apiVersion: 'loopwright.dev/v1alpha1',
+          kind: 'Taskpack',
+          metadata: { name: 'p2-p9-http' },
+          spec: {
+            goal: { candidate: 'Sync.', noChange: 'Up to date.' },
+            scope: { writable: ['docs/**'], protected: [] },
+            upstreams: [{
+              id: 'p2-page',
+              kind: 'http-page',
+              source: shortSourceUrl,
+              extract: { mode: 'raw', maxTokens: 16, maxTokenBytes: 64 },
+              watchedPaths: ['docs'],
+            }],
+            verification: { localChecks: [], externalGates: [] },
+          },
+        }, { controlRoot: '.ops' });
+
+        const run1 = await discoverTaskpackUpstreamsV2(httpManifest, {
+          repositoryRoot: repoRoot,
+          controlRoot: '.ops',
+          writeObservedSnapshots: true,
+          ignoreEnvProxy: true,
+          lookupImpl: publicLookup,
+          requestImpl,
+        });
+        assert.equal(run1.disposition, 'candidate');
+        const snap = await readObservedUpstreamSnapshot(repoRoot, '.ops', 'p2-page');
+        assert.equal(snap?.tokens.length, 16);
+
+        // Unchanged -> no_change
+        const run2 = await discoverTaskpackUpstreamsV2(httpManifest, {
+          repositoryRoot: repoRoot,
+          controlRoot: '.ops',
+          ignoreEnvProxy: true,
+          lookupImpl: publicLookup,
+          requestImpl,
+        });
+        assert.equal(run2.disposition, 'no_change');
+
+        // Modify token #70 (outside the 16-token and 64-token display slices) -> must change canonicalSha256
+        bodyText = [...tokens70.slice(0, 69), 'tok-069-modified'].join('\n');
+        const run3 = await discoverTaskpackUpstreamsV2(httpManifest, {
+          repositoryRoot: repoRoot,
+          controlRoot: '.ops',
+          ignoreEnvProxy: true,
+          lookupImpl: publicLookup,
+          requestImpl,
+        });
+        assert.equal(run3.disposition, 'candidate');
+        assert.equal(run3.records[0]!.status, 'available');
+        assert.notEqual(run3.records[0]!.version, run1.records[0]!.version);
+      } finally {
+        await pageServer.close();
+      }
+
+      // 2) P9-upstreams: git-file resolves ref -> commitSha first, then fetches /contents/{path}?ref={commitSha}
+      const commitSha1 = 'c'.repeat(40);
+      const blobSha1 = 'd'.repeat(40);
+      const observedUrls: string[] = [];
+      const gitServer = await startServer((req, res) => {
+        observedUrls.push(req.url ?? '');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (req.url === '/repos/org/repo/commits?path=docs%2Fversions.md&per_page=1&sha=main') {
+          res.end(JSON.stringify([{ sha: commitSha1 }]));
+          return;
+        }
+        if (req.url === `/repos/org/repo/contents/docs/versions.md?ref=${commitSha1}`) {
+          const buf = Buffer.from('v1.2.3\n', 'utf8');
+          res.end(JSON.stringify({
+            type: 'file',
+            size: buf.byteLength,
+            sha: blobSha1,
+            encoding: 'base64',
+            content: buf.toString('base64'),
+          }));
+          return;
+        }
+        res.writeHead(404);
+        res.end('{}');
+      });
+      try {
+        const gitManifest = validateTaskpackV2Manifest({
+          apiVersion: 'loopwright.dev/v1alpha1',
+          kind: 'Taskpack',
+          metadata: { name: 'p9-gitfile-pin' },
+          spec: {
+            goal: { candidate: 'Sync.', noChange: 'Up to date.' },
+            scope: { writable: ['docs/**'], protected: [] },
+            upstreams: [{
+              id: 'pinned-file',
+              kind: 'git-file',
+              source: 'org/repo',
+              ref: 'main',
+              filePath: 'docs/versions.md',
+              watchedPaths: ['docs'],
+            }],
+            verification: { localChecks: [], externalGates: [] },
+          },
+        }, { controlRoot: '.ops' });
+
+        const gitRun = await discoverTaskpackUpstreamsV2(gitManifest, {
+          repositoryRoot: repoRoot,
+          controlRoot: '.ops',
+          apiBaseUrl: gitServer.url,
+        });
+        assert.equal(gitRun.disposition, 'candidate');
+        assert.equal(gitRun.records[0]!.metadata?.['commitSha'], commitSha1);
+        assert.equal(gitRun.records[0]!.metadata?.['blobSha'], blobSha1);
+        assert.deepEqual(observedUrls, [
+          '/repos/org/repo/commits?path=docs%2Fversions.md&per_page=1&sha=main',
+          `/repos/org/repo/contents/docs/versions.md?ref=${commitSha1}`,
+        ]);
+      } finally {
+        await gitServer.close();
       }
     } finally {
       await rm(repoRoot, { recursive: true, force: true });

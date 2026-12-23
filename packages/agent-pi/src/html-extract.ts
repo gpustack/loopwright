@@ -56,7 +56,7 @@ export interface CanonicalExtractResult {
   readonly tokens: readonly string[];
   /** Number of unique normalized items dropped after the 64-item cap (`0` when `<= 64`). */
   readonly truncatedTokenCount: number;
-  /** Full SHA-256 fingerprint (`sha256:<64hex>`) bijectively bound to `tokens`. */
+  /** Full SHA-256 fingerprint (`sha256:<64hex>`) bound to the full deduplicated sorted token list. */
   readonly canonicalSha256: `sha256:${string}`;
   /** Bounded human-readable extracted text (`<= 65_536` UTF-8 bytes). */
   readonly renderedText: string;
@@ -278,9 +278,33 @@ export function decodeDocumentBytes(
   });
 }
 
-function findTagEnd(html: string, start: number): number {
+interface TagScanCache {
+  failCount: number;
+  lastGt: number;
+  dead: Uint8Array | null;
+}
+
+function createTagScanCache(): TagScanCache {
+  return { failCount: 0, lastGt: -2, dead: null };
+}
+
+function findTagEnd(html: string, start: number, cache?: TagScanCache): number {
+  if (cache !== undefined && cache.lastGt !== -2 && start > cache.lastGt) {
+    return -1;
+  }
+  const dead = cache !== undefined && cache.failCount >= 1
+    ? (cache.dead ??= new Uint8Array(html.length))
+    : null;
   let quote: '"' | "'" | null = null;
+  let stopIdx = html.length;
   for (let i = start; i < html.length; i += 1) {
+    if (dead !== null) {
+      const bit = quote === null ? 1 : quote === '"' ? 2 : 4;
+      if ((dead[i]! & bit) !== 0) {
+        stopIdx = i;
+        break;
+      }
+    }
     const ch = html[i]!;
     if (quote !== null) {
       if (ch === quote) quote = null;
@@ -288,6 +312,25 @@ function findTagEnd(html: string, start: number): number {
       quote = ch;
     } else if (ch === '>') {
       return i;
+    }
+  }
+  if (cache !== undefined) {
+    if (cache.lastGt === -2) {
+      cache.lastGt = html.lastIndexOf('>');
+    }
+    cache.failCount += 1;
+    if (dead !== null) {
+      let q: '"' | "'" | null = null;
+      for (let i = start; i < stopIdx; i += 1) {
+        const bit = q === null ? 1 : q === '"' ? 2 : 4;
+        dead[i] = dead[i]! | bit;
+        const ch = html[i]!;
+        if (q !== null) {
+          if (ch === q) q = null;
+        } else if (ch === '"' || ch === "'") {
+          q = ch;
+        }
+      }
     }
   }
   return -1;
@@ -311,7 +354,7 @@ interface ParsedTag {
   readonly endIndex: number;
 }
 
-function parseTagAt(html: string, start: number): ParsedTag | null {
+function parseTagAt(html: string, start: number, cache?: TagScanCache): ParsedTag | null {
   if (html[start] !== '<') return null;
   let pos = start + 1;
   let isClosing = false;
@@ -323,7 +366,7 @@ function parseTagAt(html: string, start: number): ParsedTag | null {
   while (pos < html.length && isTagNameChar(html[pos]!)) pos += 1;
   if (pos === nameStart) return null;
   const name = html.slice(nameStart, pos).toLowerCase();
-  const tagEnd = findTagEnd(html, pos);
+  const tagEnd = findTagEnd(html, pos, cache);
   if (tagEnd < 0) return null;
 
   const rawInner = html.slice(pos, tagEnd);
@@ -372,25 +415,38 @@ function parseTagAt(html: string, start: number): ParsedTag | null {
   return { isClosing, selfClosing, name, attrs, endIndex: tagEnd + 1 };
 }
 
-function skipRawtextNoiseElement(html: string, afterOpenTag: number, tagName: string): number {
-  const lower = html.toLowerCase();
-  const needle = `</${tagName}`;
+function skipRawtextNoiseElement(
+  html: string,
+  afterOpenTag: number,
+  tagName: string,
+  cache?: TagScanCache,
+): number {
   let search = afterOpenTag;
-  while (search < lower.length) {
-    const idx = lower.indexOf(needle, search);
+  while (search < html.length) {
+    const idx = html.indexOf('</', search);
     if (idx < 0) return html.length;
-    const afterName = idx + needle.length;
-    const ch = lower[afterName] ?? '';
-    if (ch === '>' || ch === '/' || /\s/.test(ch)) {
-      const end = findTagEnd(html, afterName);
-      return end < 0 ? html.length : end + 1;
+    const afterName = idx + 2 + tagName.length;
+    if (
+      afterName <= html.length
+      && html.slice(idx + 2, afterName).toLowerCase() === tagName
+    ) {
+      const ch = html[afterName] ?? '';
+      if (ch === '>' || ch === '/' || /\s/.test(ch)) {
+        const end = findTagEnd(html, afterName, cache);
+        return end < 0 ? html.length : end + 1;
+      }
     }
-    search = afterName;
+    search = idx + 2;
   }
   return html.length;
 }
 
-function skipNestableNoiseElement(html: string, afterOpenTag: number, tagName: string): number {
+function skipNestableNoiseElement(
+  html: string,
+  afterOpenTag: number,
+  tagName: string,
+  cache?: TagScanCache,
+): number {
   let depth = 1;
   let i = afterOpenTag;
   while (i < html.length && depth > 0) {
@@ -401,7 +457,7 @@ function skipNestableNoiseElement(html: string, afterOpenTag: number, tagName: s
       i = end < 0 ? html.length : end + 3;
       continue;
     }
-    const parsed = parseTagAt(html, lt);
+    const parsed = parseTagAt(html, lt, cache);
     if (parsed === null) {
       i = lt + 1;
       continue;
@@ -424,6 +480,7 @@ function escapeHtmlAttrValue(value: string): string {
 
 export function sanitizeHtml(html: string): string {
   const parts: string[] = [];
+  const cache = createTagScanCache();
   let i = 0;
   while (i < html.length) {
     const lt = html.indexOf('<', i);
@@ -440,22 +497,22 @@ export function sanitizeHtml(html: string): string {
       continue;
     }
     if (html.startsWith('<!', lt) || html.startsWith('<?', lt)) {
-      const end = findTagEnd(html, lt + 2);
+      const end = findTagEnd(html, lt + 2, cache);
       i = end < 0 ? html.length : end + 1;
       continue;
     }
-    const tag = parseTagAt(html, lt);
+    const tag = parseTagAt(html, lt, cache);
     if (tag === null) {
       parts.push('<');
       i = lt + 1;
       continue;
     }
     if (!tag.isClosing && RAWTEXT_NOISE_TAGS.has(tag.name)) {
-      i = skipRawtextNoiseElement(html, tag.endIndex, tag.name);
+      i = skipRawtextNoiseElement(html, tag.endIndex, tag.name, cache);
       continue;
     }
     if (!tag.isClosing && NESTABLE_NOISE_TAGS.has(tag.name)) {
-      i = tag.selfClosing ? tag.endIndex : skipNestableNoiseElement(html, tag.endIndex, tag.name);
+      i = tag.selfClosing ? tag.endIndex : skipNestableNoiseElement(html, tag.endIndex, tag.name, cache);
       continue;
     }
     if (tag.isClosing && (RAWTEXT_NOISE_TAGS.has(tag.name) || NESTABLE_NOISE_TAGS.has(tag.name))) {
@@ -509,6 +566,7 @@ function collapseWhitespace(text: string): string {
 
 function htmlFragmentToPlainText(fragment: string, preserveBlocks: boolean): string {
   const parts: string[] = [];
+  const cache = createTagScanCache();
   let i = 0;
   while (i < fragment.length) {
     const lt = fragment.indexOf('<', i);
@@ -517,7 +575,7 @@ function htmlFragmentToPlainText(fragment: string, preserveBlocks: boolean): str
       break;
     }
     if (lt > i) parts.push(fragment.slice(i, lt));
-    const tag = parseTagAt(fragment, lt);
+    const tag = parseTagAt(fragment, lt, cache);
     if (tag === null) {
       parts.push('<');
       i = lt + 1;
@@ -614,6 +672,20 @@ function extractMarkdownHeadingSectionLines(
     .filter((line) => line.length > 0);
 }
 
+function findClosingTagStart(html: string, start: number, tagName: string): number {
+  let search = start;
+  while (search < html.length) {
+    const idx = html.indexOf('</', search);
+    if (idx < 0) return -1;
+    const afterName = idx + 2 + tagName.length;
+    if (afterName <= html.length && html.slice(idx + 2, afterName).toLowerCase() === tagName) {
+      return idx;
+    }
+    search = idx + 2;
+  }
+  return -1;
+}
+
 function extractHtmlHeadingSectionLines(
   sanitized: string,
   targetHeading: string,
@@ -625,6 +697,7 @@ function extractHtmlHeadingSectionLines(
     ? stripOptionalClosingHashes(explicit[2] ?? '')
     : targetHeading.trim();
 
+  const cache = createTagScanCache();
   let i = 0;
   let startLevel = 0;
   let contentStart = -1;
@@ -633,7 +706,7 @@ function extractHtmlHeadingSectionLines(
   while (i < sanitized.length) {
     const lt = sanitized.indexOf('<', i);
     if (lt < 0) break;
-    const tag = parseTagAt(sanitized, lt);
+    const tag = parseTagAt(sanitized, lt, cache);
     if (tag === null) {
       i = lt + 1;
       continue;
@@ -641,9 +714,9 @@ function extractHtmlHeadingSectionLines(
     const headingMatch = /^h([1-6])$/.exec(tag.name);
     if (headingMatch !== null && !tag.isClosing) {
       const level = Number.parseInt(headingMatch[1]!, 10);
-      const closeIdx = sanitized.toLowerCase().indexOf(`</${tag.name}`, tag.endIndex);
+      const closeIdx = findClosingTagStart(sanitized, tag.endIndex, tag.name);
       const headingInnerEnd = closeIdx < 0 ? sanitized.length : closeIdx;
-      const closeTagEnd = closeIdx < 0 ? -1 : findTagEnd(sanitized, closeIdx);
+      const closeTagEnd = closeIdx < 0 ? -1 : findTagEnd(sanitized, closeIdx, cache);
       const closeEnd = closeTagEnd < 0 ? sanitized.length : closeTagEnd + 1;
       const headingText = htmlFragmentToPlainText(sanitized.slice(tag.endIndex, headingInnerEnd), false);
 
@@ -696,6 +769,7 @@ interface TableBuildFrame {
 function parseHtmlEvents(sanitized: string): HtmlDocEvent[] {
   const events: HtmlDocEvent[] = [];
   const tableStack: TableBuildFrame[] = [];
+  const cache = createTagScanCache();
   let activeHeading: { readonly level: number; readonly start: number } | null = null;
   let i = 0;
 
@@ -711,7 +785,7 @@ function parseHtmlEvents(sanitized: string): HtmlDocEvent[] {
   while (i < sanitized.length) {
     const lt = sanitized.indexOf('<', i);
     if (lt < 0) break;
-    const tag = parseTagAt(sanitized, lt);
+    const tag = parseTagAt(sanitized, lt, cache);
     if (tag === null) {
       i = lt + 1;
       continue;
@@ -1087,12 +1161,13 @@ function extractXmlElementText(block: string, tagName: string): string {
 }
 
 function extractAtomLinkHref(block: string): string {
+  const cache = createTagScanCache();
   let i = 0;
   let fallback = '';
   while (i < block.length) {
     const lt = block.indexOf('<', i);
     if (lt < 0) break;
-    const tag = parseTagAt(block, lt);
+    const tag = parseTagAt(block, lt, cache);
     if (tag === null) {
       i = lt + 1;
       continue;
@@ -1568,7 +1643,7 @@ export function canonicalizeExtractedTokens(rawItems: readonly string[]): {
   );
   const tokens = Object.freeze(sorted.slice(0, MAX_CANONICAL_TOKENS));
   const truncatedTokenCount = Math.max(0, sorted.length - tokens.length);
-  const digest = createHash('sha256').update(canonical(tokens), 'utf8').digest('hex');
+  const digest = createHash('sha256').update(canonical(sorted), 'utf8').digest('hex');
   return Object.freeze({
     tokens,
     truncatedTokenCount,
@@ -1707,6 +1782,7 @@ export function htmlToMarkdown(
 ): string {
   const sanitized = sanitizeHtml(html);
   const out: string[] = [];
+  const cache = createTagScanCache();
   let inPre = false;
   let activeLinkHref: string | null = null;
   let activeLinkText = '';
@@ -1733,7 +1809,7 @@ export function htmlToMarkdown(
       break;
     }
     if (lt > i) pushText(sanitized.slice(i, lt));
-    const tag = parseTagAt(sanitized, lt);
+    const tag = parseTagAt(sanitized, lt, cache);
     if (tag === null) {
       pushText('<');
       i = lt + 1;
