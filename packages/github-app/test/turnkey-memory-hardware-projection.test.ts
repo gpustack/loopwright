@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { promisify } from 'node:util';
+import { listBuiltInPiCatalogModels } from '@loopwright/agent-pi/catalog';
 import type { ControllerIncident } from '@loopwright/controller';
 import { admitTask, digestArtifact } from '@loopwright/core';
 import { loadMemoryStore } from '@loopwright/memory';
@@ -692,6 +693,13 @@ describe('github-app turnkey-memory hardware TargetMatrixCell projection', () =>
       await writeFile(join(repo, '.auto-sync', 'taskpack.yaml'), serializePrettyYaml(baseManifestObj), 'utf8');
       const runRootParityA = join(work, 'runs-parity-a');
       await mkdir(runRootParityA, { recursive: true, mode: 0o700 });
+      const openaiCatalogModel = listBuiltInPiCatalogModels('openai').find(m => m.reasoning)?.id
+        ?? listBuiltInPiCatalogModels('openai')[0]?.id;
+      const anthropicCatalogModel = listBuiltInPiCatalogModels('anthropic').find(m => m.reasoning)?.id
+        ?? listBuiltInPiCatalogModels('anthropic')[0]?.id;
+      assert.ok(openaiCatalogModel, 'built-in Pi catalog must include an openai model');
+      assert.ok(anthropicCatalogModel, 'built-in Pi catalog must include an anthropic model');
+
       const parityARes = await runGitHubActionEntrypoint({
         repositoryRoot: repo,
         taskpackPath: '.auto-sync/taskpack.yaml',
@@ -703,7 +711,7 @@ describe('github-app turnkey-memory hardware TargetMatrixCell projection', () =>
         eventName: 'workflow_dispatch',
         upstreamRecords,
         provider: 'openai',
-        model: 'gpt-5',
+        model: openaiCatalogModel,
         dryRun: true,
         env: {
           ...process.env,
@@ -740,7 +748,7 @@ describe('github-app turnkey-memory hardware TargetMatrixCell projection', () =>
         spec: {
           ...baseManifestObj.spec,
           roles: [
-            { id: 'author', purpose: 'task', provider: 'openai', model: 'gpt-5', tools: ['read', 'write', 'edit'] },
+            { id: 'author', purpose: 'task', provider: 'openai', model: openaiCatalogModel, tools: ['read', 'write', 'edit'] },
           ],
         },
       };
@@ -808,7 +816,7 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({ disposition
               api: 'openai-responses',
               baseUrl: 'https://api.openai.com/v1',
               apiKey: 'MODELS_JSON_KEY',
-              models: [{ id: 'gpt-5', reasoning: true }],
+              models: [{ id: openaiCatalogModel, reasoning: true }],
             },
           },
         }),
@@ -1073,8 +1081,8 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({ disposition
         spec: {
           ...baseManifestObj.spec,
           models: [
-            { provider: 'openai', id: 'gpt-5', apiKeyEnv: 'MANIFEST_KEY' },
-            { provider: 'anthropic', id: 'claude-sonnet-4-6', apiKeyEnv: 'BACKUP_KEY' },
+            { provider: 'openai', id: openaiCatalogModel, apiKeyEnv: 'MANIFEST_KEY' },
+            { provider: 'anthropic', id: anthropicCatalogModel, apiKeyEnv: 'BACKUP_KEY' },
           ],
         },
       };

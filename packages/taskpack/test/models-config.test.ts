@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { listBuiltInPiCatalogModels } from '@loopwright/agent-pi/catalog';
 import { TaskpackError } from '../src/types.js';
 import { validateTaskpackV2Manifest, type Json } from '../src/schema.js';
 import {
@@ -119,6 +120,13 @@ describe('models-config.ts: validation, token pools, and health selection', () =
     assert.equal(selection.probed, true);
     assert.equal(selection.attempts.length, 2);
 
+    const openaiCatalogModel = listBuiltInPiCatalogModels('openai').find(m => m.reasoning)?.id
+      ?? listBuiltInPiCatalogModels('openai')[0]?.id;
+    const anthropicCatalogModel = listBuiltInPiCatalogModels('anthropic').find(m => m.reasoning)?.id
+      ?? listBuiltInPiCatalogModels('anthropic')[0]?.id;
+    assert.ok(openaiCatalogModel, 'built-in Pi catalog must include an openai model');
+    assert.ok(anthropicCatalogModel, 'built-in Pi catalog must include an anthropic model');
+
     const multiProviderManifest = validateTaskpackV2Manifest({
       apiVersion: 'loopwright.dev/v1alpha1',
       kind: 'Taskpack',
@@ -127,8 +135,8 @@ describe('models-config.ts: validation, token pools, and health selection', () =
         goal: { candidate: 'Work', noChange: 'Verify' },
         scope: { writable: ['docs/**'], protected: [] },
         models: [
-          { provider: 'openai', id: 'gpt-5', apiKeyEnv: 'OPENAI_API_KEY' },
-          { provider: 'anthropic', id: 'claude-sonnet-4-6', apiKeyEnv: 'ANTHROPIC_API_KEY' },
+          { provider: 'openai', id: openaiCatalogModel, apiKeyEnv: 'OPENAI_API_KEY' },
+          { provider: 'anthropic', id: anthropicCatalogModel, apiKeyEnv: 'ANTHROPIC_API_KEY' },
         ],
         verification: { localChecks: [], externalGates: [] },
       },
@@ -138,7 +146,7 @@ describe('models-config.ts: validation, token pools, and health selection', () =
       repository: 'local/repo',
       baseRevision: 'a'.repeat(40),
       sourceRevision: 'a'.repeat(40),
-      roleSelection: { model: 'claude-sonnet-4-6' },
+      roleSelection: { model: anthropicCatalogModel },
       budgets: {
         wallTimeMs: 60_000,
         totalTokens: 100_000,
@@ -164,6 +172,6 @@ describe('models-config.ts: validation, token pools, and health selection', () =
     });
     assert.equal(modelPinned.length, 1);
     assert.equal(modelPinned[0]?.selection.provider, 'anthropic');
-    assert.equal(modelPinned[0]?.selection.model, 'claude-sonnet-4-6');
+    assert.equal(modelPinned[0]?.selection.model, anthropicCatalogModel);
   });
 });

@@ -4,6 +4,7 @@ import { chmod, link, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, symli
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { listBuiltInPiCatalogModels } from '@loopwright/agent-pi/catalog';
 import { compilePlan, loadTrustedConfiguration, stepNext } from '@loopwright/controller';
 import {
   CANONICAL_TASKPACK_STEP_GATE_URL,
@@ -547,14 +548,21 @@ describe('compileDeclarativeTaskpack multi-role and zero-secret delegated mode',
   });
 
   it('compiles multi-role executionMode: pi across distinct providers (zai + openai), tolerates candidateIndex: 1, and rejects invalid Pi thinking or OAuth providers', async () => {
+    const zaiCatalogModel = listBuiltInPiCatalogModels('zai').find(m => m.reasoning)?.id
+      ?? listBuiltInPiCatalogModels('zai')[0]?.id;
+    const openaiCatalogModel = listBuiltInPiCatalogModels('openai').find(m => m.reasoning)?.id
+      ?? listBuiltInPiCatalogModels('openai')[0]?.id;
+    assert.ok(zaiCatalogModel, 'built-in Pi catalog must include a zai model');
+    assert.ok(openaiCatalogModel, 'built-in Pi catalog must include an openai model');
+
     const multiProviderManifest = validateTaskpackManifest(mutateManifest(spec => {
       spec['models'] = [
-        { provider: 'zai', id: 'glm-5.3', thinking: 'high' },
-        { provider: 'openai', id: 'gpt-5', thinking: 'medium' },
+        { provider: 'zai', id: zaiCatalogModel, thinking: 'high' },
+        { provider: 'openai', id: openaiCatalogModel, thinking: 'medium' },
       ];
       spec['roles'] = [
-        { id: 'role-a', provider: 'zai', model: 'glm-5.3', thinking: 'high' },
-        { id: 'role-b', purpose: 'review', provider: 'openai', model: 'gpt-5', thinking: 'medium', dependsOn: ['role-a'] },
+        { id: 'role-a', provider: 'zai', model: zaiCatalogModel, thinking: 'high' },
+        { id: 'role-b', purpose: 'review', provider: 'openai', model: openaiCatalogModel, thinking: 'medium', dependsOn: ['role-a'] },
       ];
     }));
     const compiledPiMulti = await compileDeclarativeTaskpack(multiProviderManifest, piBindings({
@@ -1169,10 +1177,17 @@ describe('stageTaskpackForStep and openStagedTaskpackStepGate', () => {
       spawnSync('git', ['commit', '-m', 'init'], { cwd: repoRoot, stdio: 'ignore' });
       const headSha = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).stdout.trim();
 
+      const zaiCatalogModel = listBuiltInPiCatalogModels('zai').find(m => m.reasoning)?.id
+        ?? listBuiltInPiCatalogModels('zai')[0]?.id;
+      const openaiCatalogModel = listBuiltInPiCatalogModels('openai').find(m => m.reasoning)?.id
+        ?? listBuiltInPiCatalogModels('openai')[0]?.id;
+      assert.ok(zaiCatalogModel, 'built-in Pi catalog must include a zai model');
+      assert.ok(openaiCatalogModel, 'built-in Pi catalog must include an openai model');
+
       const multiRolePiManifest = validateTaskpackManifest(mutateManifest(spec => {
         spec['roles'] = [
-          { id: 'author', provider: 'zai', model: 'glm-5.3', thinking: 'high' },
-          { id: 'reviewer', purpose: 'review', provider: 'openai', model: 'gpt-5', thinking: 'medium', dependsOn: ['author'] },
+          { id: 'author', provider: 'zai', model: zaiCatalogModel, thinking: 'high' },
+          { id: 'reviewer', purpose: 'review', provider: 'openai', model: openaiCatalogModel, thinking: 'medium', dependsOn: ['author'] },
         ];
         spec['verification'] = {
           localChecks: [
@@ -1232,7 +1247,7 @@ describe('stageTaskpackForStep and openStagedTaskpackStepGate', () => {
           try {
             await host.resolveCredential({
               provider: 'openai',
-              model: 'gpt-5',
+              model: openaiCatalogModel,
               destination: 'https://unmatched.example.invalid',
               purpose: 'reviewer',
               runId: input.lock.spec.runId,
@@ -1247,7 +1262,7 @@ describe('stageTaskpackForStep and openStagedTaskpackStepGate', () => {
           try {
             await host.resolveCredential({
               provider: 'openai',
-              model: 'gpt-5',
+              model: openaiCatalogModel,
               destination: 'https://unmatched.example.invalid',
               purpose: 'reviewer',
               runId: input.lock.spec.runId,

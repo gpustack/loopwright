@@ -6,6 +6,7 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { listBuiltInPiCatalogModels } from '@loopwright/agent-pi/catalog';
 import { compilePlan, loadTrustedConfiguration, stepNext, stepSubmit } from '@loopwright/controller';
 import { DECISION_FORBIDDEN_AUTHORITY_INTENTS, DecisionError, assertDecisionAuthorityBoundary } from '@loopwright/decisions';
 import { loadMemoryStore } from '@loopwright/memory';
@@ -49,6 +50,12 @@ import { readJsonBody, sseStop, sseToolCall, startHttpServer } from './turnkey-a
 
 const BASE_SHA_FALLBACK = 'a'.repeat(40);
 const FAST_ADAPTER = createFastTurnkeyAdapter();
+const OPENAI_CATALOG_MODEL = listBuiltInPiCatalogModels('openai').find(m => m.reasoning)?.id
+  ?? listBuiltInPiCatalogModels('openai')[0]?.id
+  ?? (() => { throw new Error('built-in Pi catalog must include an openai model'); })();
+const ZAI_CATALOG_MODEL = listBuiltInPiCatalogModels('zai').find(m => m.reasoning)?.id
+  ?? listBuiltInPiCatalogModels('zai')[0]?.id
+  ?? (() => { throw new Error('built-in Pi catalog must include a zai model'); })();
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const base = await realpath(tmpdir());
@@ -188,19 +195,19 @@ describe('Taskpack 2.0 compiler, guards, per-role isolation, and digests', () =>
               id: 'planner',
               purpose: 'task',
               provider: 'zai',
-              model: 'glm-5.3',
+              model: ZAI_CATALOG_MODEL,
               thinking: 'high',
               instructions: ['.loopwright/instructions/plan.md'],
               skills: ['.agents/skills/plan/SKILL.md'],
               prompt: 'Produce the implementation plan before coding.',
               mcpServers: ['docs-mcp'],
-              models: ['zai/glm-5.3', 'openai/gpt-5'],
+              models: [`zai/${ZAI_CATALOG_MODEL}`, `openai/${OPENAI_CATALOG_MODEL}`],
             },
             {
               id: 'implementer',
               purpose: 'task',
               provider: 'zai',
-              model: 'glm-5.3',
+              model: ZAI_CATALOG_MODEL,
               thinking: 'high',
               mcpServers: ['docs-mcp', 'mutating-mcp'],
             },
@@ -208,7 +215,7 @@ describe('Taskpack 2.0 compiler, guards, per-role isolation, and digests', () =>
               id: 'reviewer',
               purpose: 'review',
               provider: 'openai',
-              model: 'gpt-5',
+              model: OPENAI_CATALOG_MODEL,
               thinking: 'medium',
               instructions: ['.loopwright/instructions/review.md'],
             },
@@ -437,8 +444,8 @@ describe('Taskpack 2.0 compiler, guards, per-role isolation, and digests', () =>
             {
               id: 'coder',
               provider: 'zai',
-              model: 'glm-5.3',
-              models: ['zai/glm-5.3', 'openai/gpt-5'],
+              model: ZAI_CATALOG_MODEL,
+              models: [`zai/${ZAI_CATALOG_MODEL}`, `openai/${OPENAI_CATALOG_MODEL}`],
             },
           ],
           verification: {
@@ -484,7 +491,7 @@ describe('Taskpack 2.0 compiler, guards, per-role isolation, and digests', () =>
         budgets: DEFAULT_HOST_BUDGETS,
       });
       assert.equal(fallbackCompiled.config.spec.task.spec.roles[0]?.provider, 'openai');
-      assert.equal(fallbackCompiled.config.spec.task.spec.roles[0]?.model, 'gpt-5');
+      assert.equal(fallbackCompiled.config.spec.task.spec.roles[0]?.model, OPENAI_CATALOG_MODEL);
       assert.equal(fallbackCompiled.registry.spec.gateEndpoints.length, 2);
     });
   });

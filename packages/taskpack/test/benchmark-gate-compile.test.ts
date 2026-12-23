@@ -6,6 +6,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { listBuiltInPiCatalogModels } from '@loopwright/agent-pi/catalog';
 import {
   compilePlan,
   loadTrustedConfiguration,
@@ -1295,6 +1296,10 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({
         (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
       );
 
+      const openaiCatalogModel = listBuiltInPiCatalogModels('openai').find(m => m.reasoning)?.id
+        ?? listBuiltInPiCatalogModels('openai')[0]?.id;
+      assert.ok(openaiCatalogModel, 'built-in Pi catalog must include an openai model');
+
       // 2. Pi role provider name coinciding with a benchmark credential ID in byCredentialRef NEVER selects the benchmark key,
       //    and direct cross-consumer overlap (provider env === gate env) fails closed.
       const piRoleManifest = validateTaskpackV2Manifest({
@@ -1306,7 +1311,7 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({
               id: 'author',
               purpose: 'task',
               provider: 'openai',
-              model: 'gpt-5',
+              model: openaiCatalogModel,
               tools: ['read', 'write', 'edit'],
             },
           ],
@@ -1824,7 +1829,7 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({ disposition
           repositoryRoot: repoRoot,
           baseRevision: BASE_SHA,
           sourceRevision: BASE_SHA,
-          roleSelection: { provider: 'openai', model: 'gpt-5' },
+          roleSelection: { provider: 'openai', model: openaiCatalogModel },
           budgets: DEFAULT_HOST_BUDGETS,
           gateEndpoints: [hostBenchEndpoint],
           credentialEnvMap: credMap,
@@ -1843,7 +1848,7 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({ disposition
         ...makeHardwareManifestObject(),
         spec: {
           ...(makeHardwareManifestObject().spec as Record<string, unknown>),
-          models: [{ provider: 'openai', id: 'gpt-5', apiKeyEnv: 'MANIFEST_KEY' }],
+          models: [{ provider: 'openai', id: openaiCatalogModel, apiKeyEnv: 'MANIFEST_KEY' }],
         },
       } as Json);
       const competingBindings = {
@@ -1875,7 +1880,7 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({ disposition
               api: 'openai-responses',
               baseUrl: 'https://snapshot.example.test/v1',
               apiKey: 'FILE_KEY',
-              models: [{ id: 'gpt-5', reasoning: true }],
+              models: [{ id: openaiCatalogModel, reasoning: true }],
             },
           },
         }),
@@ -1889,7 +1894,7 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({ disposition
         repositoryRoot: repoRoot,
         baseRevision: BASE_SHA,
         sourceRevision: BASE_SHA,
-        roleSelection: { provider: 'openai', model: 'gpt-5' },
+        roleSelection: { provider: 'openai', model: openaiCatalogModel },
         modelsJsonPath: join(dir, 'does-not-exist-models.json'),
         modelsConfig: parsedSnapshot,
         budgets: DEFAULT_HOST_BUDGETS,

@@ -197,6 +197,29 @@ function loadBuiltInProviderCatalog(provider: string): Record<string, Record<str
   return data;
 }
 
+export function listBuiltInPiCatalogModels(provider: string, api?: PiWireApi): readonly CatalogModelRecord[] {
+  const data = loadBuiltInProviderCatalog(provider);
+  if (data === null) return [];
+  const apis = api !== undefined ? [api] : PI_WIRE_APIS;
+  const results: CatalogModelRecord[] = [];
+  const seen = new Set<string>();
+  for (const candidateApi of apis) {
+    const section = data[candidateApi];
+    if (!section) continue;
+    for (const [key, entry] of Object.entries(section)) {
+      if (!key.startsWith('chat:') || !entry || typeof entry.id !== 'string' || seen.has(entry.id)) {
+        continue;
+      }
+      const record = resolveBuiltInPiCatalogModel(provider, entry.id, candidateApi);
+      if (record !== null) {
+        seen.add(record.id);
+        results.push(record);
+      }
+    }
+  }
+  return results;
+}
+
 export function resolveBuiltInPiCatalogModel(provider: string, modelId: string, api?: string): CatalogModelRecord | null {
   const data = loadBuiltInProviderCatalog(provider);
   if (data === null) return null;

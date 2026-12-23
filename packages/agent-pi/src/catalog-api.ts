@@ -1,6 +1,6 @@
 export {
   PI_WIRE_APIS, PI_THINKING_LEVELS, PI_OAUTH_ONLY_PROVIDERS, STANDARD_PI_PROVIDER_ENV,
-  hasPositiveModelCost, isOAuthOnlyPiProvider, resolveBuiltInPiCatalogModel, resolveCatalogModel, resolveProviderAuthHeaderName,
+  hasPositiveModelCost, isOAuthOnlyPiProvider, listBuiltInPiCatalogModels, resolveBuiltInPiCatalogModel, resolveCatalogModel, resolveProviderAuthHeaderName,
   resolveProviderDestination, validateProviderBaseUrl,
   type CatalogModelRecord,
 } from './catalog.js';

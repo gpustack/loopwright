@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, describe, it } from 'node:test';
+import { listBuiltInPiCatalogModels } from '@loopwright/agent-pi/catalog';
 import { isWritablePath, validateDocument } from '@loopwright/core';
 import { compilePlan, loadTrustedConfiguration } from '@loopwright/controller';
 import {
@@ -2430,11 +2431,15 @@ describe('spec.memory lifecycle schema and compile-time active memory controls',
       }
       await writeFile(join(memDir, 'index.json'), canonicalMemory(proj.index), 'utf8');
 
+      const openaiCatalogModel = listBuiltInPiCatalogModels('openai').find(m => m.reasoning)?.id
+        ?? listBuiltInPiCatalogModels('openai')[0]?.id;
+      assert.ok(openaiCatalogModel, 'built-in Pi catalog must include an openai model');
+
       const base = await loadDeclarativeTaskpack({ bytes: Buffer.from(VALID_MANIFEST_YAML, 'utf8'), format: 'yaml' });
       const withRoles = validateTaskpackManifest(editedManifest(base, draft => {
         (draft['spec'] as Record<string, unknown>)['roles'] = [
-          { id: 'author', purpose: 'task', provider: 'openai', model: 'gpt-5', thinking: 'medium' },
-          { id: 'reviewer', purpose: 'review', provider: 'openai', model: 'gpt-5', thinking: 'medium', dependsOn: ['author'] },
+          { id: 'author', purpose: 'task', provider: 'openai', model: openaiCatalogModel, thinking: 'medium' },
+          { id: 'reviewer', purpose: 'review', provider: 'openai', model: openaiCatalogModel, thinking: 'medium', dependsOn: ['author'] },
         ];
       }));
 
