@@ -591,7 +591,32 @@ test('cli: parseArguments validates evolve check|run|resume|status|inspect|expor
     ['evolve', 'export', '--campaign', '/s', '--out', '/bundle', '--format', 'zip'],
     ['evolve', 'export', '--campaign', '/s', '--out', '/bundle', '--repo', '/r'],
     ['evolve', 'export', '--campaign', '/s', '--out', '/bundle', 'extra'],
+    ['evolve', 'run', '--campaign', 'c.yaml', '--state', '/s', '--seed-from'],
+    ['evolve', 'run', '--campaign', 'c.yaml', '--state', '/s', '--seed-from', '   '],
+    ['evolve', 'check', '--campaign', 'c.yaml', '--seed-from', '/tmp/breakout.json'],
+    ['evolve', 'resume', '--campaign', '/s', '--seed-from', '/tmp/breakout.json'],
+    ['evolve', 'status', '--campaign', '/s', '--seed-from', '/tmp/breakout.json'],
+    ['evolve', 'inspect', '--campaign', '/s', '--seed-from', '/tmp/breakout.json'],
+    ['evolve', 'export', '--campaign', '/s', '--out', '/bundle', '--seed-from', '/tmp/breakout.json'],
+    ['evolve', 'check', '--campaign', 'c.yaml', '--allow-unisolated-web'],
+    ['evolve', 'status', '--campaign', '/s', '--allow-unisolated-web'],
   ]) {
     assert.throws(() => parseArguments(bad), UsageError, `expected UsageError for ${JSON.stringify(bad)}`);
   }
+
+  const seededRun = parseArguments([
+    'evolve', 'run', '--campaign', 'c.yaml', '--state', '/s',
+    '--seed-from', '/tmp/breakout-request.v1.json',
+    '--allow-unisolated-web', '--json',
+  ]);
+  assert.equal(seededRun.command, 'evolve');
+  assert.equal(seededRun.evolveAction, 'run');
+  assert.equal(seededRun.values.get('seed-from'), '/tmp/breakout-request.v1.json');
+  assert.equal(seededRun.flags.has('allow-unisolated-web'), true);
+
+  const webResume = parseArguments([
+    'evolve', 'resume', '--campaign', '/s', '--allow-unisolated-web', '--json',
+  ]);
+  assert.equal(webResume.evolveAction, 'resume');
+  assert.equal(webResume.flags.has('allow-unisolated-web'), true);
 });

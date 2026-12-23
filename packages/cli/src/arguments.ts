@@ -59,13 +59,13 @@ const evolveRules: Record<EvolveAction, CommandRule> = {
   },
   run: {
     required: ['campaign'],
-    values: ['campaign', 'state', 'campaign-dir', 'root', 'repo', 'out', 'format'],
-    flags: ['allow-synthetic-probe', 'json'],
+    values: ['campaign', 'state', 'campaign-dir', 'root', 'repo', 'out', 'format', 'seed-from'],
+    flags: ['allow-synthetic-probe', 'allow-unisolated-web', 'json'],
   },
   resume: {
     required: [],
     values: ['campaign', 'campaign-dir', 'root', 'repo', 'out', 'format'],
-    flags: ['allow-synthetic-probe', 'json'],
+    flags: ['allow-synthetic-probe', 'allow-unisolated-web', 'json'],
   },
   status: {
     required: [],

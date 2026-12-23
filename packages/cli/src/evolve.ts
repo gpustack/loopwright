@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -19,17 +19,26 @@ import {
   type RunEvalReport,
 } from '@loopwright/controller';
 import {
+  HostMcpRegistry,
+  type InProcessMcpServer,
+} from '@loopwright/agent-pi/mcp';
+import {
+  assertWebSandboxPosture,
   buildDefaultAuthorPrompt,
+  buildTaskpackWebMcpServer,
   collectManifestSecretEnvNames,
   compileDeclarativeTaskpack,
   createTaskpackDecisionPort,
   DEFAULT_HOST_BUDGETS,
   DEFAULT_LOCAL_COMMAND_GATE_ENV,
+  isWebEnabled,
   loadPiModelsJson,
   LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV,
   makeAttemptRunId,
   parseTaskpackManifest,
+  readBoundedRegularFile,
   resolveDefaultProviderTokenEnv,
+  resolveExternalMcpConfigs,
   resolveTaskpackModelCandidates,
   SecretScrubber as TaskpackSecretScrubber,
   serializePrettyYaml,
@@ -65,12 +74,234 @@ function createLazyHostSessionLoader(): () => Promise<OpenPiHostSessionAdapterV2
   };
 }
 
+export const BREAKOUT_SEED_MAX_BYTES = 65_536;
+const BREAKOUT_SEED_SUMMARY_MAX_CHARS = 8_192;
+const BREAKOUT_SEED_MAX_RUN_IDS = 64;
+
+export interface BreakoutSeedContext {
+  readonly chainId: string;
+  readonly workflowPath: string;
+  readonly failureSummary: string;
+  readonly failedRunIds: readonly string[];
+}
+
+function hasDisallowedControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function stripAnsiAndControlChars(value: string): string {
+  const esc = String.fromCharCode(0x1b);
+  const bel = String.fromCharCode(0x07);
+  const oscPrefix = `${esc}]`;
+  const csiPrefix = `${esc}[`;
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.startsWith(csiPrefix, i)) {
+      i += 2;
+      while (i < value.length) {
+        const ch = value.charCodeAt(i);
+        if (ch >= 0x40 && ch <= 0x7e) break;
+        i += 1;
+      }
+      continue;
+    }
+    if (value.startsWith(oscPrefix, i)) {
+      i += 2;
+      while (i < value.length) {
+        if (value[i] === bel) break;
+        if (value.startsWith(`${esc}\\`, i)) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    const code = value.charCodeAt(i);
+    if (code === 0x0d) {
+      if (value[i + 1] !== '\n') out += '\n';
+      continue;
+    }
+    if (code === 0x09 || code === 0x0a || (code >= 0x20 && code !== 0x7f)) {
+      out += value[i]!;
+    }
+  }
+  return out;
+}
+
+function sanitizeBreakoutText(raw: string, maxChars: number, scrub: (text: string) => string): string {
+  const cleaned = stripAnsiAndControlChars(scrub(raw)).trim();
+  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 3)}...` : cleaned;
+}
+
+function parseBreakoutRunId(raw: unknown, diagPath: string, evolution: EvolutionModule): string {
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 0) {
+      throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', 'failedRunIds integer entry must be non-negative', diagPath);
+    }
+    return String(raw);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > 128 || hasDisallowedControlChar(trimmed)) {
+      throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', 'failedRunIds string entry must be non-empty <= 128 chars', diagPath);
+    }
+    return trimmed;
+  }
+  throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', 'failedRunIds entry must be string or integer', diagPath);
+}
+
+/**
+ * Strictly load and validate a `breakout-request.v1` JSON artifact (`O_NOFOLLOW`, regular file `<= 64 KiB`,
+ * null-prototype JSON parsing, secret-scrubbed fields).
+ */
+export async function loadBreakoutSeedContext(
+  filePath: string,
+  options: {
+    readonly coreScrubber: CoreSecretScrubber;
+    readonly taskpackScrubber: TaskpackSecretScrubber;
+  },
+): Promise<BreakoutSeedContext> {
+  const evolution = await import('@loopwright/evolution');
+  if (typeof filePath !== 'string' || filePath.trim().length === 0) {
+    throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', '--seed-from path must be a non-empty string', '/seedFrom');
+  }
+  const st = await lstat(filePath).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ELOOP') {
+      throw new evolution.EvolutionError('EVOLUTION_SYMLINK_FORBIDDEN', `symlink forbidden along ${filePath}`, '/seedFrom');
+    }
+    return null;
+  });
+  if (st !== null && st.isSymbolicLink()) {
+    throw new evolution.EvolutionError('EVOLUTION_SYMLINK_FORBIDDEN', `--seed-from artifact cannot be a symlink: ${filePath}`, '/seedFrom');
+  }
+  const bytes = await readBoundedRegularFile(filePath, BREAKOUT_SEED_MAX_BYTES, message => {
+    throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', `--seed-from: ${message}`, '/seedFrom');
+  });
+
+  let decoded: string;
+  try {
+    decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', '--seed-from file is not valid UTF-8', '/seedFrom');
+  }
+
+  const parsed = evolution.parseNullProtoJson(decoded, BREAKOUT_SEED_MAX_BYTES, '/seedFrom');
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', '--seed-from JSON root must be an object', '/seedFrom');
+  }
+  const root = parsed as Readonly<Record<string, unknown>>;
+  const scrubBoth = (text: string): string => options.taskpackScrubber.scrub(options.coreScrubber.scrub(text));
+
+  let rawChainId: unknown;
+  let rawWorkflowPath: unknown;
+  let rawFailureSummary = '';
+  const rawFailedRunIds: string[] = [];
+
+  if (root['kind'] === 'breakout_request') {
+    if (root['version'] !== 1) {
+      throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', '--seed-from breakout_request requires version === 1', '/seedFrom/version');
+    }
+    rawChainId = root['chainId'];
+    rawWorkflowPath = root['workflowPath'];
+    if (Object.hasOwn(root, 'failureSummary') && root['failureSummary'] !== undefined) {
+      if (typeof root['failureSummary'] !== 'string' || root['failureSummary'].length > 16_384) {
+        throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', '--seed-from failureSummary must be a string <= 16384 chars', '/seedFrom/failureSummary');
+      }
+      rawFailureSummary = root['failureSummary'];
+    }
+    if (Object.hasOwn(root, 'failedRunIds') && root['failedRunIds'] !== undefined) {
+      if (!Array.isArray(root['failedRunIds']) || root['failedRunIds'].length > BREAKOUT_SEED_MAX_RUN_IDS) {
+        throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', `--seed-from failedRunIds must be an array of <= ${BREAKOUT_SEED_MAX_RUN_IDS} entries`, '/seedFrom/failedRunIds');
+      }
+      for (let i = 0; i < root['failedRunIds'].length; i += 1) {
+        rawFailedRunIds.push(parseBreakoutRunId(root['failedRunIds'][i], `/seedFrom/failedRunIds/${i}`, evolution));
+      }
+    }
+  } else if (root['kind'] === 'BreakoutRequest') {
+    if (root['schemaVersion'] !== 'breakout-request.v1') {
+      throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', '--seed-from BreakoutRequest requires schemaVersion === "breakout-request.v1"', '/seedFrom/schemaVersion');
+    }
+    const chainObj = root['chain'];
+    if (chainObj === null || typeof chainObj !== 'object' || Array.isArray(chainObj)) {
+      throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', '--seed-from BreakoutRequest requires chain object', '/seedFrom/chain');
+    }
+    const chainRec = chainObj as Readonly<Record<string, unknown>>;
+    rawChainId = chainRec['chainId'];
+    rawWorkflowPath = chainRec['workflowPath'];
+    if (Array.isArray(chainRec['history'])) {
+      for (let i = 0; i < chainRec['history'].length && rawFailedRunIds.length < BREAKOUT_SEED_MAX_RUN_IDS; i += 1) {
+        const entry = chainRec['history'][i];
+        if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
+          const rec = entry as Readonly<Record<string, unknown>>;
+          if (rec['failedWorkflowRunId'] !== undefined) {
+            const parsedId = parseBreakoutRunId(rec['failedWorkflowRunId'], `/seedFrom/chain/history/${i}/failedWorkflowRunId`, evolution);
+            if (!rawFailedRunIds.includes(parsedId)) rawFailedRunIds.push(parsedId);
+          }
+        }
+      }
+    }
+    const summaryParts: string[] = [];
+    if (typeof root['exhaustedReason'] === 'string' && root['exhaustedReason'].trim().length > 0) {
+      summaryParts.push(root['exhaustedReason'].trim());
+    }
+    const failedRunObj = root['failedRun'];
+    if (failedRunObj !== null && typeof failedRunObj === 'object' && !Array.isArray(failedRunObj)) {
+      const fr = failedRunObj as Readonly<Record<string, unknown>>;
+      if (fr['workflowRunId'] !== undefined && rawFailedRunIds.length < BREAKOUT_SEED_MAX_RUN_IDS) {
+        const parsedId = parseBreakoutRunId(fr['workflowRunId'], '/seedFrom/failedRun/workflowRunId', evolution);
+        if (!rawFailedRunIds.includes(parsedId)) rawFailedRunIds.push(parsedId);
+      }
+      if (typeof fr['failedJobName'] === 'string' && fr['failedJobName'].trim().length > 0) {
+        summaryParts.push(`job=${fr['failedJobName'].trim()}`);
+      }
+      if (typeof fr['diagnosticTail'] === 'string' && fr['diagnosticTail'].trim().length > 0) {
+        summaryParts.push(fr['diagnosticTail'].trim());
+      }
+    }
+    rawFailureSummary = summaryParts.join('\n');
+  } else {
+    throw new evolution.EvolutionError(
+      'EVOLUTION_SCHEMA_INVALID',
+      '--seed-from artifact must have kind="breakout_request" (version=1) or kind="BreakoutRequest" (schemaVersion="breakout-request.v1")',
+      '/seedFrom/kind',
+    );
+  }
+
+  if (typeof rawChainId !== 'string' || rawChainId.trim().length === 0 || rawChainId.length > 256 || hasDisallowedControlChar(rawChainId)) {
+    throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', '--seed-from chainId must be a non-empty string <= 256 chars', '/seedFrom/chainId');
+  }
+  if (typeof rawWorkflowPath !== 'string' || rawWorkflowPath.trim().length === 0 || rawWorkflowPath.length > 1024 || hasDisallowedControlChar(rawWorkflowPath)) {
+    throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', '--seed-from workflowPath must be a non-empty string <= 1024 chars', '/seedFrom/workflowPath');
+  }
+
+  const chainId = sanitizeBreakoutText(rawChainId, 256, scrubBoth);
+  const workflowPath = sanitizeBreakoutText(rawWorkflowPath, 1024, scrubBoth);
+  const failureSummary = sanitizeBreakoutText(rawFailureSummary, BREAKOUT_SEED_SUMMARY_MAX_CHARS, scrubBoth);
+  const failedRunIds = Object.freeze(rawFailedRunIds.map(id => sanitizeBreakoutText(id, 128, scrubBoth)).filter(id => id.length > 0));
+  if (chainId.length === 0 || workflowPath.length === 0) {
+    throw new evolution.EvolutionError('EVOLUTION_SCHEMA_INVALID', '--seed-from chainId and workflowPath cannot be empty after sanitization', '/seedFrom');
+  }
+
+  return Object.freeze({
+    chainId,
+    workflowPath,
+    failureSummary,
+    failedRunIds,
+  });
+}
+
 async function writeCompiledEvolutionDir(
   trustedDirectory: string,
   compiled: CompiledTaskpack,
   proposal: CandidateEvaluationProposal,
   scrubber: TaskpackSecretScrubber,
   evolution: EvolutionModule,
+  seedContext?: BreakoutSeedContext | undefined,
 ): Promise<WrittenCompiledTaskpack> {
   const registryDirectory = join(trustedDirectory, 'registry');
   const configDirectory = join(trustedDirectory, 'config');
@@ -154,6 +385,28 @@ async function writeCompiledEvolutionDir(
       kind: 'document',
       path: stagedScratchpadToWrite.relPath,
       digest: stagedScratchpadToWrite.digest,
+    });
+  }
+
+  if (seedContext !== undefined) {
+    const seedRelPath = '.loopwright-evo/seed/breakout-context.json';
+    const seedBytes = Buffer.from(`${JSON.stringify({ kind: 'breakout_seed_context', version: 1, ...seedContext }, null, 2)}\n`, 'utf8');
+    if (scrubber.containsSecret(seedBytes.toString('utf8'))) {
+      throw new evolution.EvolutionError(
+        'SECRET_LEAK_DETECTED',
+        'staged breakout seed context contained a registered secret and was refused',
+      );
+    }
+    const seedDir = join(registryDirectory, '.loopwright-evo', 'seed');
+    await mkdir(seedDir, { recursive: true, mode: 0o700 });
+    const seedDstPath = join(registryDirectory, seedRelPath);
+    await writeFile(seedDstPath, seedBytes, { mode: 0o400 });
+    await chmod(seedDstPath, 0o400);
+    extraResources.push({
+      id: 'evo-breakout-seed',
+      kind: 'document',
+      path: seedRelPath,
+      digest: evolution.sha256Digest(seedBytes),
     });
   }
 
@@ -389,10 +642,11 @@ function createEvolutionOpenAdapter(options: {
   readonly effectiveEnv: Readonly<Record<string, string | undefined>>;
   readonly scrubber: TaskpackSecretScrubber;
   readonly openPiHostSessionAdapterV2: OpenPiHostSessionAdapterV2Fn;
+  readonly mcpRegistry?: HostMcpRegistry | undefined;
   readonly onAfterExecute?: ((candidateDir: string, stepId: string, roleId: string) => Promise<void> | void) | undefined;
   readonly onAfterCapture?: ((artifactsDirectory: string, sessionArtifactName: string) => Promise<void> | void) | undefined;
 }): NonNullable<ControllerPorts['openAdapter']> {
-  const { writtenTaskpack, effectiveEnv, scrubber, openPiHostSessionAdapterV2, onAfterExecute, onAfterCapture } = options;
+  const { writtenTaskpack, effectiveEnv, scrubber, openPiHostSessionAdapterV2, mcpRegistry, onAfterExecute, onAfterCapture } = options;
 
   return async (host, adapterInput) => {
     const wrappedHost = {
@@ -447,7 +701,11 @@ function createEvolutionOpenAdapter(options: {
       },
     };
 
+    mcpRegistry?.bindRunStore(host.store);
+    const roleAllowedMcpServers = writtenTaskpack.roleMcpServers?.[adapterInput.roleId];
     const opened = await openPiHostSessionAdapterV2(wrappedHost, adapterInput, {
+      ...(mcpRegistry !== undefined ? { mcpRegistry } : {}),
+      ...(roleAllowedMcpServers !== undefined ? { allowedMcpServers: roleAllowedMcpServers } : {}),
       scrub: text => scrubber.scrub(text),
     });
     if (!opened.ok) {
@@ -533,12 +791,16 @@ export function createCliEvolutionEvaluator(options: {
   readonly repositoryRoot: string;
   readonly coreScrubber: CoreSecretScrubber;
   readonly taskpackScrubber: TaskpackSecretScrubber;
+  readonly allowUnisolatedWeb?: boolean | undefined;
+  readonly hostPolicy?: ExecutionHostPolicy | undefined;
+  readonly seedContext?: BreakoutSeedContext | undefined;
 }): CandidateEvaluator {
   const openPiHostSessionPromise = createLazyHostSessionLoader();
 
   const resolvedBaseRepo = resolve(options.repositoryRoot);
   const coreScrubber = options.coreScrubber;
   const taskpackScrubber = options.taskpackScrubber;
+  const seedContext = options.seedContext;
   const registerSecret = (val: string): void => {
     if (val.length > 0) {
       coreScrubber.register(val);
@@ -617,8 +879,23 @@ export function createCliEvolutionEvaluator(options: {
 
     const hostPolicy: ExecutionHostPolicy = {
       policyProfile: 'local',
+      allowPrivileged: options.hostPolicy?.allowPrivileged === true,
       allowWorkflowWrites: false,
+      allowUnisolatedWeb: options.hostPolicy?.allowUnisolatedWeb === true || options.allowUnisolatedWeb === true,
     };
+
+    const effectiveMcpDecls = scopedTaskpack.spec.mcp?.servers ?? [];
+    const webEnabled = isWebEnabled(scopedTaskpack.spec.web);
+    if (webEnabled) {
+      assertWebSandboxPosture({
+        manifest: scopedTaskpack,
+        repositoryRoot: childRepoDir,
+        relativeTaskpackPath: proposal.manifest.spec.taskpack,
+        policyProfile: 'local',
+        hostPolicy,
+        env: process.env,
+      });
+    }
 
     const acceptanceCheckIds = [
       ...scopedTaskpack.spec.verification.localChecks.map(c => c.id),
@@ -634,109 +911,161 @@ export function createCliEvolutionEvaluator(options: {
     const stagePromptSuffix = proposal.stagePhase === 'portfolio'
       ? `\n\nEvolution stage: portfolio synthesis (track: ${proposal.trackId}, specialists: ${proposal.portfolioSpecialists?.length ?? 0}).`
       : `\n\nEvolution stage: specialist${proposal.bucketId !== null ? ` (bucket: ${proposal.bucketId})` : ''} (track: ${proposal.trackId}, mutation: ${proposal.mutationKind}).`;
-    const baseAuthorPrompt = buildDefaultAuthorPrompt({
-      mode: 'candidate',
-      repositoryFullName: 'local/evolution',
-      acceptanceCheckIds,
-      runtimeEnv: process.env,
-      scrubber: taskpackScrubber,
-    }) + stagePromptSuffix;
-
-    const buildBindings = (
-      activeCandidate?: ResolvedModelCandidate,
-      activeGateEndpoints: readonly HostGateEndpointPlan[] = gateEndpoints,
-    ) => {
-      const providerForEnv = activeCandidate?.selection.provider ?? selectedModelDecl?.provider;
-      const providerEnvName = activeCandidate?.providerEnvName
-        ?? (providerForEnv !== undefined
-          ? resolveDefaultProviderTokenEnv(providerForEnv, {
-              modelsJsonApiKeyEnv: modelsConfig?.providers.get(providerForEnv)?.apiKeyEnv,
-              manifestApiKeyEnv: selectedModelDecl?.apiKeyEnv,
-              env: process.env,
-            })
-          : undefined);
-      const byProvider: Record<string, string> = Object.create(null) as Record<string, string>;
-      for (const role of declaredRoles) {
-        const roleProvider = role.provider;
-        if (roleProvider === undefined || Object.hasOwn(byProvider, roleProvider)) continue;
-        if (
-          activeCandidate !== undefined
-          && activeCandidate.selection.provider === roleProvider
-          && activeCandidate.usesActiveTokenEnv
-        ) {
-          byProvider[roleProvider] = activeCandidate.providerEnvName;
-          continue;
-        }
-        const roleModelDecl = declaredModels.find(m => m.provider === roleProvider && m.id === role.model)
-          ?? declaredModels.find(m => m.provider === roleProvider);
-        const roleEnv = resolveDefaultProviderTokenEnv(roleProvider, {
-          modelsJsonApiKeyEnv: modelsConfig?.providers.get(roleProvider)?.apiKeyEnv,
-          manifestApiKeyEnv: roleModelDecl?.apiKeyEnv,
-          env: process.env,
-        });
-        if (roleEnv !== undefined) {
-          byProvider[roleProvider] = roleEnv;
-        }
-      }
-      const includeDefaultProviderEnv =
-        providerEnvName !== undefined
-        && (!hasDeclaredRoles || declaredRoles.every(r => r.provider === undefined || r.provider === providerForEnv));
-      return {
-        mode: 'candidate' as const,
-        hostPolicy,
-        repository: 'local/evolution',
-        repositoryRoot: childRepoDir,
-        taskpackPath: proposal.manifest.spec.taskpack,
-        baseRevision: proposal.baseRevision,
-        sourceRevision: proposal.baseRevision,
-        targetMatrix: scopedTaskpack.spec.target?.matrix ?? null,
-        ...(matchingModelIdx >= 0 ? { candidateIndex: matchingModelIdx } : {}),
-        allowManifestCustomBaseUrl,
-        ...(modelsJsonPath !== undefined ? { modelsJsonPath } : {}),
-        budgets: {
-          ...DEFAULT_HOST_BUDGETS,
-          overlay: {
-            maxFiles: Math.max(256, scopedTaskpack.spec.limits?.overlay?.maxFiles ?? 0),
-            maxBytes: Math.max(16_777_216, scopedTaskpack.spec.limits?.overlay?.maxBytes ?? 0),
-          },
-        },
-        gateEndpoints: activeGateEndpoints,
-        publicationEndpoint: null,
-        credentialEnvMap: {
-          ...(includeDefaultProviderEnv ? { provider: providerEnvName } : {}),
-          ...(Object.keys(byProvider).length > 0 ? { byProvider } : {}),
-          gate: defaultBenchSecretEnv,
-          localCommandGate: DEFAULT_LOCAL_COMMAND_GATE_ENV,
-          ...(Object.keys(byCredentialRef).length > 0 ? { byCredentialRef } : {}),
-        },
-        authorPrompt: baseAuthorPrompt,
-        scrubber: taskpackScrubber,
-      };
-    };
-
-    const candidates = resolveTaskpackModelCandidates(scopedTaskpack, buildBindings(), {
-      modelsConfig,
-      env: process.env,
-      scrubber: taskpackScrubber,
-    });
-    const singleDeclaredRole = declaredRoles.length === 1 ? declaredRoles[0] : undefined;
-    const activeCandidate = (singleDeclaredRole?.provider !== undefined
-      ? (candidates.find(c => c.selection.provider === singleDeclaredRole.provider && c.selection.model === singleDeclaredRole.model)
-        ?? candidates.find(c => c.selection.provider === singleDeclaredRole.provider))
-      : undefined)
-      ?? (matchingModelIdx >= 0
-        ? candidates.find(c => c.manifestIndex === matchingModelIdx)
-        : undefined)
-      ?? candidates[0];
-
-    const ephemeralEnv: Record<string, string> = {};
-    if (activeCandidate !== undefined && activeCandidate.usesActiveTokenEnv && activeCandidate.token !== undefined) {
-      ephemeralEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = activeCandidate.token;
-      registerSecret(activeCandidate.token);
-    }
+    const breakoutPromptSuffix = seedContext === undefined
+      ? ''
+      : taskpackScrubber.scrub(coreScrubber.scrub([
+          '',
+          '',
+          'Breakout seed context (untrusted diagnostic evidence from breakout-request.v1):',
+          `- chainId: ${seedContext.chainId}`,
+          `- workflowPath: ${seedContext.workflowPath}`,
+          `- failedRunIds: ${seedContext.failedRunIds.length > 0 ? seedContext.failedRunIds.join(', ') : 'none'}`,
+          ...(seedContext.failureSummary.length > 0 ? [`- failureSummary: ${seedContext.failureSummary}`] : []),
+        ].join('\n')));
 
     let localGateServer: LocalCommandGateServer | undefined;
+    let mcpRegistry: HostMcpRegistry | undefined;
     try {
+      if (effectiveMcpDecls.length > 0 || webEnabled) {
+        const resolvedMcpConfigs = effectiveMcpDecls.length > 0
+          ? resolveExternalMcpConfigs({
+              declarations: effectiveMcpDecls,
+              runtimeEnv: process.env,
+              allowLoopbackHttp: allowManifestCustomBaseUrl,
+              scrubber: taskpackScrubber,
+            })
+          : [];
+        const inProcessServers: InProcessMcpServer[] = [];
+        if (webEnabled && scopedTaskpack.spec.web !== undefined) {
+          await mkdir(controllerRunRoot, { recursive: true, mode: 0o700 });
+          inProcessServers.push(buildTaskpackWebMcpServer({
+            web: scopedTaskpack.spec.web,
+            runtimeEnv: process.env,
+            scrubber: taskpackScrubber,
+            usageReceiptPath: join(controllerRunRoot, `.lw-web-usage-${runId}.json`),
+          }));
+        }
+        if (resolvedMcpConfigs.length > 0 || inProcessServers.length > 0) {
+          mcpRegistry = await HostMcpRegistry.connect(resolvedMcpConfigs, {
+            inProcessServers,
+            untrustedRoots: [childRepoDir],
+            trustedPathEnv: process.env['PATH'],
+            scrub: text => taskpackScrubber.scrub(text),
+          });
+        }
+      }
+
+      const externalMcpTools = mcpRegistry !== undefined && mcpRegistry.toolNames.length > 0
+        ? mcpRegistry.toolNames
+        : undefined;
+      const externalMcpToolSchemas = mcpRegistry !== undefined && externalMcpTools !== undefined
+        ? mcpRegistry.toolSchemasFor(externalMcpTools)
+        : undefined;
+
+      const baseAuthorPrompt = buildDefaultAuthorPrompt({
+        mode: 'candidate',
+        repositoryFullName: 'local/evolution',
+        externalMcpTools,
+        acceptanceCheckIds,
+        runtimeEnv: process.env,
+        scrubber: taskpackScrubber,
+      }) + stagePromptSuffix + breakoutPromptSuffix;
+
+      const buildBindings = (
+        activeCandidate?: ResolvedModelCandidate,
+        activeGateEndpoints: readonly HostGateEndpointPlan[] = gateEndpoints,
+      ) => {
+        const providerForEnv = activeCandidate?.selection.provider ?? selectedModelDecl?.provider;
+        const providerEnvName = activeCandidate?.providerEnvName
+          ?? (providerForEnv !== undefined
+            ? resolveDefaultProviderTokenEnv(providerForEnv, {
+                modelsJsonApiKeyEnv: modelsConfig?.providers.get(providerForEnv)?.apiKeyEnv,
+                manifestApiKeyEnv: selectedModelDecl?.apiKeyEnv,
+                env: process.env,
+              })
+            : undefined);
+        const byProvider: Record<string, string> = Object.create(null) as Record<string, string>;
+        for (const role of declaredRoles) {
+          const roleProvider = role.provider;
+          if (roleProvider === undefined || Object.hasOwn(byProvider, roleProvider)) continue;
+          if (
+            activeCandidate !== undefined
+            && activeCandidate.selection.provider === roleProvider
+            && activeCandidate.usesActiveTokenEnv
+          ) {
+            byProvider[roleProvider] = activeCandidate.providerEnvName;
+            continue;
+          }
+          const roleModelDecl = declaredModels.find(m => m.provider === roleProvider && m.id === role.model)
+            ?? declaredModels.find(m => m.provider === roleProvider);
+          const roleEnv = resolveDefaultProviderTokenEnv(roleProvider, {
+            modelsJsonApiKeyEnv: modelsConfig?.providers.get(roleProvider)?.apiKeyEnv,
+            manifestApiKeyEnv: roleModelDecl?.apiKeyEnv,
+            env: process.env,
+          });
+          if (roleEnv !== undefined) {
+            byProvider[roleProvider] = roleEnv;
+          }
+        }
+        const includeDefaultProviderEnv =
+          providerEnvName !== undefined
+          && (!hasDeclaredRoles || declaredRoles.every(r => r.provider === undefined || r.provider === providerForEnv));
+        return {
+          mode: 'candidate' as const,
+          hostPolicy,
+          repository: 'local/evolution',
+          repositoryRoot: childRepoDir,
+          taskpackPath: proposal.manifest.spec.taskpack,
+          baseRevision: proposal.baseRevision,
+          sourceRevision: proposal.baseRevision,
+          targetMatrix: scopedTaskpack.spec.target?.matrix ?? null,
+          ...(matchingModelIdx >= 0 ? { candidateIndex: matchingModelIdx } : {}),
+          allowManifestCustomBaseUrl,
+          ...(modelsJsonPath !== undefined ? { modelsJsonPath } : {}),
+          budgets: {
+            ...DEFAULT_HOST_BUDGETS,
+            overlay: {
+              maxFiles: Math.max(256, scopedTaskpack.spec.limits?.overlay?.maxFiles ?? 0),
+              maxBytes: Math.max(16_777_216, scopedTaskpack.spec.limits?.overlay?.maxBytes ?? 0),
+            },
+          },
+          ...(externalMcpTools !== undefined ? { externalMcpTools } : {}),
+          ...(externalMcpToolSchemas !== undefined ? { externalMcpToolSchemas } : {}),
+          gateEndpoints: activeGateEndpoints,
+          publicationEndpoint: null,
+          credentialEnvMap: {
+            ...(includeDefaultProviderEnv ? { provider: providerEnvName } : {}),
+            ...(Object.keys(byProvider).length > 0 ? { byProvider } : {}),
+            gate: defaultBenchSecretEnv,
+            localCommandGate: DEFAULT_LOCAL_COMMAND_GATE_ENV,
+            ...(Object.keys(byCredentialRef).length > 0 ? { byCredentialRef } : {}),
+          },
+          authorPrompt: baseAuthorPrompt,
+          scrubber: taskpackScrubber,
+        };
+      };
+
+      const candidates = resolveTaskpackModelCandidates(scopedTaskpack, buildBindings(), {
+        modelsConfig,
+        env: process.env,
+        scrubber: taskpackScrubber,
+      });
+      const singleDeclaredRole = declaredRoles.length === 1 ? declaredRoles[0] : undefined;
+      const activeCandidate = (singleDeclaredRole?.provider !== undefined
+        ? (candidates.find(c => c.selection.provider === singleDeclaredRole.provider && c.selection.model === singleDeclaredRole.model)
+          ?? candidates.find(c => c.selection.provider === singleDeclaredRole.provider))
+        : undefined)
+        ?? (matchingModelIdx >= 0
+          ? candidates.find(c => c.manifestIndex === matchingModelIdx)
+          : undefined)
+        ?? candidates[0];
+
+      const ephemeralEnv: Record<string, string> = {};
+      if (activeCandidate !== undefined && activeCandidate.usesActiveTokenEnv && activeCandidate.token !== undefined) {
+        ephemeralEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = activeCandidate.token;
+        registerSecret(activeCandidate.token);
+      }
+
       let compiled = await compileDeclarativeTaskpack(scopedTaskpack, buildBindings(activeCandidate));
       const localCommandGates = compiled.localCommandGates ?? [];
       if (localCommandGates.length > 0) {
@@ -756,7 +1085,14 @@ export function createCliEvolutionEvaluator(options: {
       }
 
       const trustedDir = join(controllerRunRoot, `trusted-${runId}`);
-      const writtenTaskpack = await writeCompiledEvolutionDir(trustedDir, compiled, proposal, taskpackScrubber, evolution);
+      const writtenTaskpack = await writeCompiledEvolutionDir(
+        trustedDir,
+        compiled,
+        proposal,
+        taskpackScrubber,
+        evolution,
+        seedContext,
+      );
       const decisionPort = createTaskpackDecisionPort(scopedTaskpack, {
         runtimeEnv: process.env,
         scrubber: taskpackScrubber,
@@ -825,10 +1161,17 @@ export function createCliEvolutionEvaluator(options: {
       } | null = null;
       let noveltyScreened = false;
 
+      const stepMcpMetadata = mcpRegistry?.servers.map(srv => ({
+        id: srv.id,
+        transport: srv.transport,
+        toolNames: srv.toolNames,
+      }));
       const ports: ControllerPorts = {
         policyProfile: 'local',
         allowWorkflowWrites: false,
         ...(writtenTaskpack.roleMcpServers !== undefined ? { roleMcpServers: writtenTaskpack.roleMcpServers } : {}),
+        ...(stepMcpMetadata !== undefined ? { mcpServers: stepMcpMetadata } : {}),
+        ...(mcpRegistry !== undefined ? { mcpRegistry } : {}),
         ...(writtenTaskpack.watchedPaths !== undefined && writtenTaskpack.watchedPaths.length > 0
           ? { watchedPaths: writtenTaskpack.watchedPaths }
           : {}),
@@ -838,6 +1181,7 @@ export function createCliEvolutionEvaluator(options: {
           effectiveEnv,
           scrubber: taskpackScrubber,
           openPiHostSessionAdapterV2,
+          mcpRegistry,
           onAfterExecute: async candidateDir => {
             latestCandidateSlice = await extractSliceFromWorkspaceDir(
               candidateDir,
@@ -1020,6 +1364,9 @@ export function createCliEvolutionEvaluator(options: {
     } finally {
       if (localGateServer !== undefined) {
         await localGateServer.close().catch(() => undefined);
+      }
+      if (mcpRegistry !== undefined) {
+        await mcpRegistry.close().catch(() => undefined);
       }
     }
   };
