@@ -79,16 +79,24 @@ export interface HostRepairChainPublicationContext {
   readonly workflowPath: string;
 }
 
+export interface HostAuthoredPublicationFile {
+  readonly path: string;
+  readonly bytes: Uint8Array;
+  readonly mode?: '100644' | '100755' | undefined;
+}
+
 export interface NativePullRequestPublisherOptions {
   readonly runRoot: string;
   readonly repositoryRoot: string;
   readonly repositoryFullName: string;
   readonly targetBranch: string;
   readonly headBranchPrefix: string;
+  readonly controlRoot?: string | undefined;
   readonly proposalPath?: string | undefined;
   readonly titleTemplate?: string | undefined;
   readonly openManagedPr?: ManagedPullRequestInfo | null | undefined;
   readonly repairChain?: HostRepairChainPublicationContext | undefined;
+  readonly hostAuthoredFiles?: readonly HostAuthoredPublicationFile[] | undefined;
   readonly remoteUrl?: string | undefined;
   readonly apiBaseUrl?: string | undefined;
   readonly gitWriteToken?: string | undefined;
@@ -209,13 +217,90 @@ function validateHostRepairChainPublicationContext(
   });
 }
 
+function resolveControlDirPrefix(controlRoot: string | undefined): string {
+  if (controlRoot === undefined || controlRoot.trim().length === 0) {
+    return '.loopwright/';
+  }
+  const trimmed = controlRoot.trim().replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+  if (trimmed.length === 0) {
+    throw new GitHubAppError('ACTION_INPUT_INVALID', 'controlRoot must not be empty');
+  }
+  let normalized: string;
+  try {
+    normalized = normalizeCandidateRelativePath(trimmed);
+  } catch {
+    throw new GitHubAppError('ACTION_INPUT_INVALID', `invalid controlRoot "${controlRoot}"`);
+  }
+  return `${normalized}/`;
+}
+
+function validateHostAuthoredFiles(
+  files: readonly HostAuthoredPublicationFile[] | undefined,
+): readonly { readonly path: string; readonly bytes: Uint8Array; readonly mode: '100644' | '100755' }[] {
+  if (files === undefined || files.length === 0) {
+    return Object.freeze([]);
+  }
+  const seen = new Set<string>();
+  const validated: Array<{ readonly path: string; readonly bytes: Uint8Array; readonly mode: '100644' | '100755' }> = [];
+  for (const entry of files) {
+    if (!isPlainRecord(entry)) {
+      throw new GitHubAppError('ACTION_INPUT_INVALID', 'hostAuthoredFiles entry must be a plain object');
+    }
+    if (typeof entry.path !== 'string' || entry.path.trim().length === 0) {
+      throw new GitHubAppError('ACTION_INPUT_INVALID', 'hostAuthoredFiles entry path must be a non-empty string');
+    }
+    let normalizedPath: string;
+    try {
+      normalizedPath = normalizeCandidateRelativePath(entry.path.trim().replace(/^(?:\.\/)+/, ''));
+    } catch {
+      throw new GitHubAppError('ACTION_INPUT_INVALID', `invalid hostAuthoredFiles path "${entry.path}"`);
+    }
+    const lowerPath = normalizedPath.toLowerCase();
+    if (
+      lowerPath === '.git'
+      || lowerPath.startsWith('.git/')
+      || lowerPath === '.github/workflows'
+      || lowerPath.startsWith('.github/workflows/')
+    ) {
+      throw new GitHubAppError(
+        'TASKPACK_SCOPE_VIOLATION',
+        `hostAuthoredFiles path "${normalizedPath}" targets protected git or workflow paths`,
+      );
+    }
+    if (seen.has(normalizedPath)) {
+      throw new GitHubAppError('ACTION_INPUT_INVALID', `duplicate hostAuthoredFiles path "${normalizedPath}"`);
+    }
+    if (!(entry.bytes instanceof Uint8Array)) {
+      throw new GitHubAppError('ACTION_INPUT_INVALID', `hostAuthoredFiles "${normalizedPath}" bytes must be a Uint8Array`);
+    }
+    if (entry.bytes.byteLength > MAX_PROPOSAL_JSON_BYTES) {
+      throw new GitHubAppError(
+        'ACTION_INPUT_INVALID',
+        `hostAuthoredFiles "${normalizedPath}" exceeds ${MAX_PROPOSAL_JSON_BYTES} bytes`,
+      );
+    }
+    const mode = entry.mode ?? '100644';
+    if (mode !== '100644' && mode !== '100755') {
+      throw new GitHubAppError('ACTION_INPUT_INVALID', `hostAuthoredFiles "${normalizedPath}" has invalid mode "${String(mode)}"`);
+    }
+    seen.add(normalizedPath);
+    validated.push(Object.freeze({
+      path: normalizedPath,
+      bytes: new Uint8Array(entry.bytes),
+      mode,
+    }));
+  }
+  return Object.freeze(validated);
+}
+
 function shouldInspectRepairAuthorityFile(
   fileName: string,
   cleanProposalPath: string | undefined,
+  controlDirPrefix: string,
 ): boolean {
   const isProposalPath = cleanProposalPath !== undefined && fileName === cleanProposalPath;
   const isProposalFilename = /(?:^|\/)proposal\.(?:json|ya?ml)$/i.test(fileName);
-  const isControlDirStructured = (fileName.startsWith('.auto-sync/') || fileName.startsWith('.loopwright/'))
+  const isControlDirStructured = fileName.startsWith(controlDirPrefix)
     && /\.(?:json|ya?ml)$/i.test(fileName);
   return isProposalPath || isProposalFilename || isControlDirStructured;
 }
@@ -1282,6 +1367,9 @@ export async function startNativePullRequestPublisherServer(
   const validatedRepairChain = options.repairChain !== undefined
     ? validateHostRepairChainPublicationContext(options.repairChain, options.openManagedPr)
     : undefined;
+  const controlDirPrefix = resolveControlDirPrefix(options.controlRoot);
+  const validatedHostAuthoredFiles = validateHostAuthoredFiles(options.hostAuthoredFiles);
+  const hostAuthoredPathSet = new Set<string>(validatedHostAuthoredFiles.map(file => file.path));
   const commitIdentity = options.gitCommitIdentity !== undefined
     ? validateGitCommitIdentity(options.gitCommitIdentity)
     : DEFAULT_GIT_COMMIT_IDENTITY;
@@ -1613,9 +1701,16 @@ export async function startNativePullRequestPublisherServer(
         if (!isAllowedCandidateWrite(file.name, snapshot)) {
           continue;
         }
+        if (hostAuthoredPathSet.has(file.name)) {
+          throw new GitHubAppError(
+            'TASKPACK_SCOPE_VIOLATION',
+            `candidate file "${file.name}" must not overwrite host-authored file`,
+          );
+        }
 
         const isTargetProposal = cleanProposalPath !== undefined && file.name === cleanProposalPath;
-        const mustInspectRepairAuthority = shouldInspectRepairAuthorityFile(file.name, cleanProposalPath);
+        const mustInspectRepairAuthority = validatedRepairChain !== undefined
+          && shouldInspectRepairAuthorityFile(file.name, cleanProposalPath, controlDirPrefix);
         let blobOid: string;
         if (file.kind === 'cas') {
           if (mustInspectRepairAuthority && file.byteLength > MAX_PROPOSAL_JSON_BYTES) {
@@ -1669,12 +1764,33 @@ export async function startNativePullRequestPublisherServer(
         stagedFiles.push({ path: file.name, mode, oid: blobOid });
       }
 
+      for (const hostFile of validatedHostAuthoredFiles) {
+        if (hasSymlinkAtOrAbove(hostFile.path, baseEntries, sourceEntries)) {
+          throw new GitHubAppError(
+            'ACTION_INPUT_INVALID',
+            'Refusing to overwrite symlinked host-authored path during native PR publication.',
+          );
+        }
+        const computedGitOid = createHash(objectFormat)
+          .update(`blob ${hostFile.bytes.byteLength}\0`)
+          .update(hostFile.bytes)
+          .digest('hex');
+        const blobOid = (
+          await gitRepo(['hash-object', '-w', '--stdin'], { input: Buffer.from(hostFile.bytes) })
+        ).toString('utf8').trim();
+        if (!oidPattern.test(blobOid) || blobOid !== computedGitOid) {
+          throw new GitHubAppError('ACTION_INPUT_INVALID', `git hash-object returned invalid oid for "${hostFile.path}"`);
+        }
+        stagedFiles.push({ path: hostFile.path, mode: hostFile.mode, oid: blobOid });
+      }
+
       const filesToRemove: string[] = [];
       if (snapshot.manifest.spec.baseTree !== undefined) {
         for (const rawDeleted of snapshot.manifest.spec.deleted ?? []) {
           const deletedName = normalizeCandidateRelativePath(rawDeleted);
           if (
             !candidateNames.has(deletedName)
+            && !hostAuthoredPathSet.has(deletedName)
             && isAllowedCandidateWrite(deletedName, snapshot)
             && !hasSymlinkAtOrAbove(deletedName, baseEntries, sourceEntries)
           ) {
@@ -1686,6 +1802,7 @@ export async function startNativePullRequestPublisherServer(
           if (sourceEntry.mode !== '100644' && sourceEntry.mode !== '100755') continue;
           if (
             !candidateNames.has(sourceName)
+            && !hostAuthoredPathSet.has(sourceName)
             && isAllowedCandidateWrite(sourceName, snapshot)
             && !hasSymlinkAtOrAbove(sourceName, baseEntries, sourceEntries)
           ) {

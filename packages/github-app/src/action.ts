@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants as fsConstants, existsSync, openSync, readFileSync } from 'node:fs';
-import { chmod, lstat, mkdir, open, realpath, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,7 @@ import { formatDurationMs, formatTokenCount, type AdvisoryDecisionPort, type Rep
 import { DECISION_PROVIDER_API_KEY_ENV, type DecisionTransport } from '@loopwright/decisions';
 import {
   alignBaselineRevisions,
+  applyUpstreamGroups,
   assertWebSandboxPosture,
   BASELINE_CONFLICT_REASON,
   boundUtf8Lines,
@@ -18,9 +19,12 @@ import {
   collectHostCredentialEnvNames,
   collectHostGateCredentialEnvNames,
   collectWebReferencedEnvNames,
+  computeRepairChainId,
   createTaskpackDecisionPort,
+  fetchBoundedText,
   insideRoot,
   isWebEnabled,
+  loadRepositoryBaselineVersions,
   loadTaskpackSuite,
   matchTaskpackTriggerEvent,
   MAX_PULL_REQUEST_CHANGED_FILES,
@@ -28,16 +32,21 @@ import {
   parseAllowedHostMounts,
   parseBaselineAlignmentPolicy,
   parseMcpServersOverride,
+  readObservedUpstreamSnapshot,
+  REPOSITORY_FULL_NAME_PATTERN,
   resolveBaselineAlignmentConfig,
   resolveExternalMcpConfigs,
   resolveTaskpackSuite,
   serializeActionResultSummary as taskpackSerializeActionResultSummary,
+  WORKFLOW_FILE_PATH_PATTERN,
+  writeObservedUpstreamSnapshot,
   type BaselineAlignmentOverride,
   type BaselineAlignmentResult,
   type BuildDefaultAuthorPromptOptions,
   type CreateTaskpackDecisionPortOptions,
   type LoadedTaskpackSuite,
   type LoadedTaskpackSuiteDomain,
+  type ObservedUpstreamSnapshot,
   type ResolvedBaselineAlignmentConfig,
   type SuiteHandoffPlan,
   type SuiteMatrixCell,
@@ -46,6 +55,8 @@ import {
 } from '@loopwright/taskpack';
 import {
   dispatchSuiteHandoffs,
+  WORKFLOW_DISPATCH_HANDOFF_RECEIPT_KIND,
+  WORKFLOW_DISPATCH_HANDOFF_RECEIPT_VERSION,
   type WorkflowDispatchAuth,
   type WorkflowDispatchHandoffReceipt,
 } from './handoff-dispatch.js';
@@ -61,7 +72,11 @@ import {
   runTaskpackPreflight,
   type RunTaskpackPreflightResult,
 } from './preflight.js';
-import { startNativePullRequestPublisherServer, type NativePullRequestPublisherServer } from './publisher.js';
+import {
+  startNativePullRequestPublisherServer,
+  type HostAuthoredPublicationFile,
+  type NativePullRequestPublisherServer,
+} from './publisher.js';
 import { validateMcpAuthConfiguration, qualifyDeploymentHostProfile } from './qualification.js';
 import {
   assertWorkflowRepairSandboxPosture,
@@ -86,6 +101,7 @@ import {
 } from './taskpack.js';
 import {
   assertCleanArtifact,
+  createGitHubAppJwt,
   createGitHubRestTokenTransport,
   InstallationTokenBroker,
   SecretScrubber,
@@ -118,7 +134,7 @@ import {
   type ExecutionHostPolicy, type GitCommitIdentity, type HostGateEndpointPlan, type HostPublicationEndpointPlan,
   type HostRoleSelection, type HostTaskpackBindings, type PiThinkingLevel, type PiWireApi, type ResolvedModelCandidate,
   type TaskpackCommentCommand, type TaskpackIntakeOutcome, type TaskpackLimitsDeclaration,
-  type TaskpackManifest, type TaskpackMcpServerDeclaration,
+  type TaskpackManifest, type TaskpackMcpServerDeclaration, type TenantIdentity,
   type TurnkeyMemorySummary, type WrittenCompiledTaskpack,
 } from './types.js';
 
@@ -1103,7 +1119,7 @@ export async function runGitHubActionEntrypoint(
     }
 
     let handoffReceipts: readonly WorkflowDispatchHandoffReceipt[] | undefined;
-    if (dispatchHandoffPlans.length > 0 && input.dryRun !== true) {
+    if (dispatchHandoffPlans.length > 0 && input.dryRun !== true && effectiveDomain === undefined) {
       const effectiveAppIdRaw = input.githubAppId ?? runtimeEnv['INPUT_GITHUB-APP-ID']?.trim();
       const effectiveAppKey = (input.githubAppPrivateKey ?? runtimeEnv['INPUT_GITHUB-APP-PRIVATE-KEY'])?.trim();
       const hasAppCreds = effectiveAppIdRaw !== undefined
@@ -1112,49 +1128,24 @@ export async function runGitHubActionEntrypoint(
         && effectiveAppKey.length > 0;
       let dispatchAuth: WorkflowDispatchAuth | undefined;
       if (hasAppCreds) {
-        const parsedAppId = Number.parseInt(String(effectiveAppIdRaw).trim(), 10);
-        const payloadObj = isPlainRecord(input.eventPayload) ? input.eventPayload : undefined;
-        const payloadInstId = readNumber(readObject(payloadObj, 'installation'), 'id');
-        const payloadRepoId = readNumber(readObject(payloadObj, 'repository'), 'id');
-        const envInstRaw = (input.githubAppInstallationId ?? runtimeEnv['INPUT_GITHUB-APP-INSTALLATION-ID'])?.toString().trim();
-        const envInstId = envInstRaw !== undefined && /^\d+$/.test(envInstRaw) ? Number.parseInt(envInstRaw, 10) : undefined;
-        const envRepoIdRaw = runtimeEnv['GITHUB_REPOSITORY_ID']?.trim();
-        const envRepoId = envRepoIdRaw !== undefined && /^\d+$/.test(envRepoIdRaw) ? Number.parseInt(envRepoIdRaw, 10) : undefined;
-        const resolvedInstId = (input.installationId !== undefined && input.installationId > 0 ? input.installationId : undefined)
-          ?? envInstId
-          ?? (payloadInstId !== null && payloadInstId > 0 ? payloadInstId : undefined);
-        const resolvedRepoId = (input.repositoryId !== undefined && input.repositoryId > 0 ? input.repositoryId : undefined)
-          ?? envRepoId
-          ?? (payloadRepoId !== null && payloadRepoId > 0 ? payloadRepoId : undefined);
-        if (Number.isSafeInteger(parsedAppId) && parsedAppId > 0 && resolvedInstId !== undefined && resolvedRepoId !== undefined) {
-          const transport = createGitHubRestTokenTransport({
-            appId: parsedAppId,
-            privateKeyPem: effectiveAppKey,
-            apiBaseUrl: effectiveApiBaseUrl,
-            fetchImpl: input.probeFetch,
-          });
-          const broker = new InstallationTokenBroker({
-            appId: parsedAppId,
-            privateKeyPem: effectiveAppKey,
-            transport,
-            scrubber: turnkeyScrubber,
-          });
-          dispatchAuth = {
-            kind: 'broker',
-            broker,
-            tenant: {
-              installationId: resolvedInstId,
-              repositoryId: resolvedRepoId,
-              repositoryFullName: input.repositoryFullName,
-              taskpackId: loadedSuite.manifest.metadata.name,
-            },
-          };
-        } else {
-          return blocked(
-            'ACTION_INPUT_INVALID',
-            'workflow-dispatch handoff with GitHub App credentials requires valid appId, installationId, and repositoryId to mint a least-privilege dispatch_workflow token',
-          );
+        const discoveredBroker = await discoverGitHubAppBrokerContext({
+          input,
+          runtimeEnv,
+          taskpackName: loadedSuite.manifest.metadata.name,
+          effectiveApiBaseUrl,
+          effectiveInstallationId: input.installationId ?? 0,
+          effectiveRepositoryId: input.repositoryId ?? 0,
+          resolveAppSlug: false,
+          scrubber: turnkeyScrubber,
+        });
+        if (!discoveredBroker.ok) {
+          return blocked(discoveredBroker.code, turnkeyScrubber.scrub(discoveredBroker.detail));
         }
+        dispatchAuth = {
+          kind: 'broker',
+          broker: discoveredBroker.broker,
+          tenant: discoveredBroker.tenant,
+        };
       }
       if (!hasAppCreds && suiteGithubToken !== undefined && suiteGithubToken.trim().length > 0) {
         dispatchAuth = { kind: 'token', token: suiteGithubToken.trim() };
@@ -1165,20 +1156,54 @@ export async function runGitHubActionEntrypoint(
           'workflow-dispatch handoff requires GitHub App credentials or github-token',
         );
       }
+      const payloadRepoObj = readObject(isPlainRecord(input.eventPayload) ? input.eventPayload : undefined, 'repository');
+      const payloadDefaultBranchRaw = payloadRepoObj?.['default_branch'];
+      const payloadDefaultBranch = typeof payloadDefaultBranchRaw === 'string' && payloadDefaultBranchRaw.trim().length > 0
+        ? payloadDefaultBranchRaw.trim()
+        : undefined;
+      const defaultHandoffRef = (suitePrValidation?.ok === true && suitePrValidation.baseRef !== null)
+        ? suitePrValidation.baseRef
+        : (payloadDefaultBranch ?? 'main');
       try {
-        handoffReceipts = await dispatchSuiteHandoffs({
+        const dedupedOrToDispatch = await deduplicateWorkflowDispatchHandoffs({
           repository: input.repositoryFullName,
           handoffs: dispatchHandoffPlans,
           prNumber: suitePrValidation?.ok === true ? suitePrValidation.prNumber : null,
           mergeCommitSha: resolvedPullRequestMergeSha ?? null,
-          defaultRef: (suitePrValidation?.ok === true && suitePrValidation.baseRef !== null)
-            ? suitePrValidation.baseRef
-            : 'main',
+          defaultRef: defaultHandoffRef,
           auth: dispatchAuth,
           apiBaseUrl: effectiveApiBaseUrl,
           fetchImpl: input.probeFetch,
           scrubber: turnkeyScrubber,
+          runtimeEnv,
         });
+        const liveReceipts = dedupedOrToDispatch.plansToDispatch.length > 0
+          ? await dispatchSuiteHandoffs({
+            repository: input.repositoryFullName,
+            handoffs: dedupedOrToDispatch.plansToDispatch,
+            prNumber: suitePrValidation?.ok === true ? suitePrValidation.prNumber : null,
+            mergeCommitSha: resolvedPullRequestMergeSha ?? null,
+            defaultRef: defaultHandoffRef,
+            auth: dispatchAuth,
+            apiBaseUrl: effectiveApiBaseUrl,
+            fetchImpl: input.probeFetch,
+            scrubber: turnkeyScrubber,
+          })
+          : [];
+        const mergedReceipts: WorkflowDispatchHandoffReceipt[] = [];
+        let liveIdx = 0;
+        for (const slot of dedupedOrToDispatch.slots) {
+          if (slot.kind === 'deduplicated') {
+            mergedReceipts.push(slot.receipt);
+          } else {
+            const liveReceipt = liveReceipts[liveIdx];
+            liveIdx += 1;
+            if (liveReceipt !== undefined) {
+              mergedReceipts.push(liveReceipt);
+            }
+          }
+        }
+        handoffReceipts = Object.freeze(mergedReceipts);
       } catch (error) {
         if (error instanceof GitHubAppError) {
           return blocked(error.code, turnkeyScrubber.scrub(error.message));
@@ -1552,17 +1577,13 @@ export async function runGitHubActionEntrypoint(
         if (!supersedeAuth.ok) {
           return blocked(supersedeAuth.code, turnkeyScrubber.scrub(supersedeAuth.detail));
         }
-        const trustedIdentities = [
-          DEFAULT_GIT_COMMIT_IDENTITY,
-          ...(supersedeAuth.gitCommitIdentity !== undefined ? [supersedeAuth.gitCommitIdentity] : []),
-        ];
         const supersedeOutcome = await supersedeOpenRepairPullRequests({
           manifest,
           repository: input.repositoryFullName,
           targetBranch: manifest.spec.publication.targetBranch ?? 'main',
           eventPayload: input.eventPayload,
           auth: supersedeAuth.auth,
-          trustedCommitIdentities: trustedIdentities,
+          trustedCommitIdentities: supersedeAuth.trustedCommitIdentities,
           appSlug: supersedeAuth.appSlug,
           apiBaseUrl: effectiveApiBaseUrl,
           fetchImpl: input.probeFetch,
@@ -1864,10 +1885,6 @@ export async function runGitHubActionEntrypoint(
       if (!repairAuth.ok) {
         return blocked(repairAuth.code, turnkeyScrubber.scrub(repairAuth.detail));
       }
-      const repairTrustedIdentities = [
-        DEFAULT_GIT_COMMIT_IDENTITY,
-        ...(repairAuth.gitCommitIdentity !== undefined ? [repairAuth.gitCommitIdentity] : []),
-      ];
       const repairOutcome = await evaluateWorkflowRunRepairIntake({
         manifest,
         taskpackPath: effectiveTaskpackPath ?? '.loopwright/taskpack.yaml',
@@ -1884,7 +1901,7 @@ export async function runGitHubActionEntrypoint(
         },
         eventPayload: effectiveEventPayload,
         auth: repairAuth.auth,
-        trustedCommitIdentities: repairTrustedIdentities,
+        trustedCommitIdentities: repairAuth.trustedCommitIdentities,
         appSlug: repairAuth.appSlug,
         policyProfile: 'github',
         hostPolicy,
@@ -2126,13 +2143,15 @@ export async function runGitHubActionEntrypoint(
       }
     }
 
+    let hostAuthoredObservedSnapshots: readonly HostAuthoredPublicationFile[] = Object.freeze([]);
     if (turnkeyEnabled) {
       if (
         effectiveUpstreamRecords === undefined
         && (input.upstreamRecordsJson !== undefined || (manifest.spec.preflight === undefined && manifest.spec.upstreams.length > 0))
       ) {
         try {
-          const discovered = await discoverTaskpackUpstreamsV2(manifest, {
+          const discoveredWithSnapshots = await discoverActionUpstreamsAndSnapshots({
+            manifest,
             repositoryRoot: input.repositoryRoot,
             apiBaseUrl: effectiveApiBaseUrl,
             githubToken,
@@ -2141,7 +2160,8 @@ export async function runGitHubActionEntrypoint(
             scrubber: turnkeyScrubber,
             env: runtimeEnv,
           });
-          effectiveUpstreamRecords = discovered.records;
+          effectiveUpstreamRecords = discoveredWithSnapshots.records;
+          hostAuthoredObservedSnapshots = discoveredWithSnapshots.observedSnapshotFiles;
         } catch (error) {
           if (error instanceof GitHubAppError) {
             return blocked(error.code, turnkeyScrubber.scrub(error.message));
@@ -2984,10 +3004,12 @@ export async function runGitHubActionEntrypoint(
             repositoryFullName: input.repositoryFullName,
             targetBranch: manifest.spec.publication.targetBranch,
             headBranchPrefix: manifest.spec.publication.headBranchPrefix,
+            controlRoot: manifest.controlRoot,
             proposalPath: manifest.spec.proposal?.path,
             titleTemplate: manifest.spec.publication.titleTemplate,
             openManagedPr,
             ...(stagedRepair !== undefined ? { repairChain: stagedRepair.publicationContext } : {}),
+            ...(hostAuthoredObservedSnapshots.length > 0 ? { hostAuthoredFiles: hostAuthoredObservedSnapshots } : {}),
             remoteUrl: input.gitRemoteUrl,
             apiBaseUrl: effectiveApiBaseUrl,
             gitWriteToken: githubToken,
@@ -3344,6 +3366,541 @@ function eventNameIsTrigger(eventName: string): boolean {
     || eventName === 'workflow_run';
 }
 
+async function discoverGitHubAppBrokerContext(options: {
+  readonly input: TurnkeyActionEntrypointInput;
+  readonly runtimeEnv: NodeJS.ProcessEnv;
+  readonly taskpackName: string;
+  readonly effectiveApiBaseUrl: string | undefined;
+  readonly effectiveInstallationId: number;
+  readonly effectiveRepositoryId: number;
+  readonly resolveAppSlug: boolean;
+  readonly scrubber: SecretScrubber;
+}): Promise<
+  | {
+      readonly ok: true;
+      readonly appId: number;
+      readonly broker: InstallationTokenBroker;
+      readonly tenant: TenantIdentity;
+      readonly appSlug?: string | undefined;
+    }
+  | { readonly ok: false; readonly code: string; readonly detail: string }
+> {
+  const effectiveAppIdRaw = options.input.githubAppId ?? options.runtimeEnv['INPUT_GITHUB-APP-ID']?.trim();
+  const effectiveAppKey = (options.input.githubAppPrivateKey ?? options.runtimeEnv['INPUT_GITHUB-APP-PRIVATE-KEY'])?.trim();
+  const rawAppIdStr = effectiveAppIdRaw !== undefined ? String(effectiveAppIdRaw).trim() : '';
+  const parsedAppId = /^\d+$/.test(rawAppIdStr) ? Number.parseInt(rawAppIdStr, 10) : Number.NaN;
+  if (!Number.isSafeInteger(parsedAppId) || parsedAppId <= 0 || effectiveAppKey === undefined || effectiveAppKey.length === 0) {
+    return {
+      ok: false,
+      code: 'ACTION_INPUT_INVALID',
+      detail: 'GitHub App broker mode requires a positive integer appId and PEM private key',
+    };
+  }
+  options.scrubber.register(effectiveAppKey);
+
+  const payloadObj = isPlainRecord(options.input.eventPayload) ? options.input.eventPayload : undefined;
+  const installationObj = readObject(payloadObj, 'installation');
+  const payloadInstId = readNumber(installationObj, 'id');
+  let appSlug: string | undefined = typeof installationObj?.['app_slug'] === 'string'
+    && installationObj['app_slug'].trim().length > 0
+    ? installationObj['app_slug'].trim()
+    : undefined;
+  const payloadRepoId = readNumber(readObject(payloadObj, 'repository'), 'id');
+  const envInstRaw = (options.input.githubAppInstallationId ?? options.runtimeEnv['INPUT_GITHUB-APP-INSTALLATION-ID'])?.toString().trim();
+  const envInstId = envInstRaw !== undefined && /^\d+$/.test(envInstRaw) ? Number.parseInt(envInstRaw, 10) : undefined;
+  const envRepoIdRaw = options.runtimeEnv['GITHUB_REPOSITORY_ID']?.trim();
+  const envRepoId = envRepoIdRaw !== undefined && /^\d+$/.test(envRepoIdRaw) ? Number.parseInt(envRepoIdRaw, 10) : undefined;
+  let resolvedInstId = (options.effectiveInstallationId > 0 ? options.effectiveInstallationId : undefined)
+    ?? envInstId
+    ?? (payloadInstId !== null && payloadInstId > 0 ? payloadInstId : undefined);
+  const resolvedRepoId = (options.effectiveRepositoryId > 0 ? options.effectiveRepositoryId : undefined)
+    ?? envRepoId
+    ?? (payloadRepoId !== null && payloadRepoId > 0 ? payloadRepoId : undefined);
+
+  let apiBaseUrl: string;
+  try {
+    apiBaseUrl = validateGitHubApiBaseUrl(
+      options.effectiveApiBaseUrl ?? options.runtimeEnv['GITHUB_API_URL'],
+      'TOKEN_BROKER_CONFIG_INVALID',
+    );
+  } catch (error) {
+    if (error instanceof GitHubAppError) {
+      return { ok: false, code: error.code, detail: error.message };
+    }
+    throw error;
+  }
+
+  const fetchImpl = options.input.probeFetch ?? globalThis.fetch;
+  let cachedJwt: string | undefined;
+  const getAppJwt = (): string => {
+    if (cachedJwt === undefined) {
+      cachedJwt = createGitHubAppJwt({
+        appId: parsedAppId,
+        privateKeyPem: effectiveAppKey,
+        nowSeconds: Math.floor(Date.now() / 1000),
+      });
+      options.scrubber.register(cachedJwt);
+    }
+    return cachedJwt;
+  };
+
+  if (resolvedInstId === undefined) {
+    const repoFullName = options.input.repositoryFullName.trim();
+    if (!REPOSITORY_FULL_NAME_PATTERN.test(repoFullName)) {
+      return {
+        ok: false,
+        code: 'TOKEN_BROKER_CONFIG_INVALID',
+        detail: `repositoryFullName "${options.scrubber.scrub(repoFullName)}" must match owner/repo to discover GitHub App installation`,
+      };
+    }
+    const [owner, repo] = repoFullName.split('/') as [string, string];
+    try {
+      const installRes = await fetchBoundedText(
+        `${apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/installation`,
+        fetchImpl,
+        {
+          accept: 'application/vnd.github+json',
+          authorization: `Bearer ${getAppJwt()}`,
+          'user-agent': 'loopwright-github-app',
+        },
+        15_000,
+        options.scrubber,
+      );
+      if (!installRes.ok) {
+        return {
+          ok: false,
+          code: 'TOKEN_BROKER_CONFIG_INVALID',
+          detail: `failed to discover GitHub App installation for ${repoFullName} (${installRes.status}): ${options.scrubber.scrub(installRes.text)}`,
+        };
+      }
+      let installParsed: unknown;
+      try {
+        installParsed = JSON.parse(installRes.text);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return {
+          ok: false,
+          code: 'TOKEN_BROKER_CONFIG_INVALID',
+          detail: `invalid GitHub App installation JSON: ${options.scrubber.scrub(detail)}`,
+        };
+      }
+      if (
+        !isPlainRecord(installParsed)
+        || typeof installParsed['id'] !== 'number'
+        || !Number.isSafeInteger(installParsed['id'])
+        || installParsed['id'] <= 0
+      ) {
+        return {
+          ok: false,
+          code: 'TOKEN_BROKER_CONFIG_INVALID',
+          detail: `GitHub App installation response for ${repoFullName} missing positive integer id`,
+        };
+      }
+      resolvedInstId = installParsed['id'];
+      if (appSlug === undefined && typeof installParsed['app_slug'] === 'string' && installParsed['app_slug'].trim().length > 0) {
+        appSlug = installParsed['app_slug'].trim();
+      }
+    } catch (error) {
+      if (error instanceof GitHubAppError) {
+        return { ok: false, code: error.code, detail: error.message };
+      }
+      const detail = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        code: 'TOKEN_BROKER_CONFIG_INVALID',
+        detail: `failed to discover GitHub App installation: ${options.scrubber.scrub(detail)}`,
+      };
+    }
+  }
+
+  if (options.resolveAppSlug && appSlug === undefined) {
+    try {
+      const appRes = await fetchBoundedText(
+        `${apiBaseUrl}/app`,
+        fetchImpl,
+        {
+          accept: 'application/vnd.github+json',
+          authorization: `Bearer ${getAppJwt()}`,
+          'user-agent': 'loopwright-github-app',
+        },
+        10_000,
+        options.scrubber,
+      );
+      if (appRes.ok) {
+        const parsedApp = JSON.parse(appRes.text) as unknown;
+        if (isPlainRecord(parsedApp) && typeof parsedApp['slug'] === 'string' && parsedApp['slug'].trim().length > 0) {
+          appSlug = parsedApp['slug'].trim();
+        }
+      }
+    } catch {
+      // Best-effort /app slug lookup; keep broker mode without falling back to unscoped auth.
+    }
+  }
+
+  if (resolvedRepoId === undefined) {
+    return {
+      ok: false,
+      code: 'ACTION_INPUT_INVALID',
+      detail: 'GitHub App broker mode requires a positive repositoryId (repositoryId input, GITHUB_REPOSITORY_ID, or payload.repository.id)',
+    };
+  }
+
+  try {
+    const transport = createGitHubRestTokenTransport({
+      appId: parsedAppId,
+      privateKeyPem: effectiveAppKey,
+      apiBaseUrl,
+      fetchImpl: options.input.probeFetch,
+    });
+    const broker = new InstallationTokenBroker({
+      appId: parsedAppId,
+      privateKeyPem: effectiveAppKey,
+      transport,
+      scrubber: options.scrubber,
+    });
+    return {
+      ok: true,
+      appId: parsedAppId,
+      broker,
+      tenant: {
+        installationId: resolvedInstId,
+        repositoryId: resolvedRepoId,
+        repositoryFullName: options.input.repositoryFullName,
+        taskpackId: options.taskpackName,
+      },
+      ...(appSlug !== undefined ? { appSlug } : {}),
+    };
+  } catch (error) {
+    if (error instanceof GitHubAppError) {
+      return { ok: false, code: error.code, detail: error.message };
+    }
+    throw error;
+  }
+}
+
+async function deduplicateWorkflowDispatchHandoffs(options: {
+  readonly repository: string;
+  readonly handoffs: readonly SuiteHandoffPlan[];
+  readonly prNumber: number | null;
+  readonly mergeCommitSha: string | null;
+  readonly defaultRef: string;
+  readonly auth: WorkflowDispatchAuth;
+  readonly apiBaseUrl: string | undefined;
+  readonly fetchImpl: typeof globalThis.fetch | undefined;
+  readonly scrubber: SecretScrubber;
+  readonly runtimeEnv: NodeJS.ProcessEnv;
+}): Promise<{
+  readonly plansToDispatch: readonly SuiteHandoffPlan[];
+  readonly slots: readonly (
+    | { readonly kind: 'dispatch' }
+    | { readonly kind: 'deduplicated'; readonly receipt: WorkflowDispatchHandoffReceipt }
+  )[];
+}> {
+  if (!REPOSITORY_FULL_NAME_PATTERN.test(options.repository)) {
+    throw new GitHubAppError('ACTION_INPUT_INVALID', `invalid repository "${options.repository}"`, '/repository');
+  }
+  const [owner, repo] = options.repository.split('/') as [string, string];
+  const apiBaseUrl = validateGitHubApiBaseUrl(
+    options.apiBaseUrl ?? options.runtimeEnv['GITHUB_API_URL'],
+    'ACTION_INPUT_INVALID',
+  );
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+
+  let readToken: string | undefined;
+  const acquireReadToken = async (): Promise<string> => {
+    if (readToken !== undefined) return readToken;
+    if (options.auth.kind === 'broker') {
+      const grant = await options.auth.broker.mint(options.auth.tenant, 'read_actions');
+      options.scrubber.register(grant.token);
+      readToken = grant.token;
+    } else {
+      readToken = options.auth.token;
+    }
+    return readToken;
+  };
+
+  interface WorkflowRunListingEntry {
+    readonly id: number | null;
+    readonly displayTitle: string;
+    readonly status: string;
+  }
+  const runsByWorkflowApiId = new Map<string, readonly WorkflowRunListingEntry[]>();
+
+  const loadRecentWorkflowDispatchRuns = async (workflowApiId: string): Promise<readonly WorkflowRunListingEntry[]> => {
+    const cached = runsByWorkflowApiId.get(workflowApiId);
+    if (cached !== undefined) return cached;
+    const token = await acquireReadToken();
+    const url = `${apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(workflowApiId)}/runs?event=workflow_dispatch&per_page=30`;
+    const res = await fetchBoundedText(
+      url,
+      fetchImpl,
+      {
+        accept: 'application/vnd.github+json',
+        authorization: `Bearer ${token}`,
+        'X-GitHub-Api-Version': '2022-11-28',
+        'user-agent': 'loopwright-github-app',
+      },
+      15_000,
+      options.scrubber,
+    );
+    if (res.status === 404) {
+      const empty = Object.freeze<readonly WorkflowRunListingEntry[]>([]);
+      runsByWorkflowApiId.set(workflowApiId, empty);
+      return empty;
+    }
+    if (!res.ok) {
+      throw new GitHubAppError(
+        'ACTION_INPUT_INVALID',
+        `failed to query existing workflow_dispatch runs for "${workflowApiId}" (HTTP ${res.status}): ${options.scrubber.scrub(res.text)}`,
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(res.text);
+    } catch {
+      throw new GitHubAppError(
+        'ACTION_INPUT_INVALID',
+        `workflow_dispatch runs lookup for "${workflowApiId}" returned malformed JSON`,
+      );
+    }
+    if (!isPlainRecord(parsed) || !Array.isArray(parsed['workflow_runs'])) {
+      throw new GitHubAppError(
+        'ACTION_INPUT_INVALID',
+        `workflow_dispatch runs lookup for "${workflowApiId}" missing workflow_runs array`,
+      );
+    }
+    const entries: WorkflowRunListingEntry[] = [];
+    for (const rawRun of parsed['workflow_runs']) {
+      if (!isPlainRecord(rawRun)) continue;
+      const displayTitle = typeof rawRun['display_title'] === 'string' ? rawRun['display_title'] : '';
+      const status = typeof rawRun['status'] === 'string' ? rawRun['status'].trim().toLowerCase() : '';
+      const rawId = rawRun['id'];
+      const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) && rawId > 0 ? rawId : null;
+      entries.push(Object.freeze({ id, displayTitle, status }));
+    }
+    const frozen = Object.freeze(entries);
+    runsByWorkflowApiId.set(workflowApiId, frozen);
+    return frozen;
+  };
+
+  const ACTIVE_OR_COMPLETED_RUN_STATUSES = new Set([
+    'queued',
+    'in_progress',
+    'waiting',
+    'pending',
+    'requested',
+    'completed',
+  ]);
+
+  const plansToDispatch: SuiteHandoffPlan[] = [];
+  const slots: Array<
+    | { readonly kind: 'dispatch' }
+    | { readonly kind: 'deduplicated'; readonly receipt: WorkflowDispatchHandoffReceipt }
+  > = [];
+
+  for (const plan of options.handoffs) {
+    const planWorkflow = plan.workflow;
+    if (planWorkflow === undefined || planWorkflow.trim().length === 0) {
+      plansToDispatch.push(plan);
+      slots.push({ kind: 'dispatch' });
+      continue;
+    }
+    const workflowApiId = planWorkflow.startsWith('.github/workflows/')
+      ? planWorkflow.slice('.github/workflows/'.length)
+      : planWorkflow;
+    const canonicalWorkflowPath = WORKFLOW_FILE_PATH_PATTERN.test(planWorkflow)
+      ? planWorkflow
+      : `.github/workflows/${planWorkflow}`;
+    const effectiveMergeSha = plan.mergeCommitSha ?? options.mergeCommitSha;
+    const effectiveChainId = plan.chainId
+      ?? (effectiveMergeSha !== null ? computeRepairChainId(options.repository, effectiveMergeSha, canonicalWorkflowPath) : undefined);
+    const hasPayloads = plan.slices === undefined || plan.slices.length > 0;
+
+    if (effectiveChainId !== undefined && hasPayloads) {
+      const existingRuns = await loadRecentWorkflowDispatchRuns(workflowApiId);
+      const matchingRun = existingRuns.find(run =>
+        (run.status.length === 0 || ACTIVE_OR_COMPLETED_RUN_STATUSES.has(run.status))
+        && run.displayTitle.includes(effectiveChainId),
+      );
+      if (matchingRun !== undefined) {
+        slots.push({
+          kind: 'deduplicated',
+          receipt: Object.freeze({
+            version: WORKFLOW_DISPATCH_HANDOFF_RECEIPT_VERSION,
+            kind: WORKFLOW_DISPATCH_HANDOFF_RECEIPT_KIND,
+            handoffId: plan.handoffId,
+            repository: options.repository,
+            workflow: planWorkflow,
+            ref: plan.ref ?? options.defaultRef,
+            prNumber: options.prNumber,
+            mergeCommitSha: effectiveMergeSha,
+            chainId: effectiveChainId,
+            slices: plan.slices ?? Object.freeze([]),
+            dispatchedCount: 0,
+            status: 'deduplicated',
+            httpStatus: null,
+            reason: `deduplicated: existing workflow_dispatch run${matchingRun.id !== null ? ` #${matchingRun.id}` : ''} already carries chainId ${effectiveChainId}`,
+            dispatchedAtIso: new Date().toISOString(),
+          }),
+        });
+        continue;
+      }
+    }
+
+    plansToDispatch.push(plan);
+    slots.push({ kind: 'dispatch' });
+  }
+
+  return { plansToDispatch, slots };
+}
+
+async function discoverActionUpstreamsAndSnapshots(options: {
+  readonly manifest: TaskpackManifest;
+  readonly repositoryRoot: string;
+  readonly apiBaseUrl: string | undefined;
+  readonly githubToken: string | undefined;
+  readonly upstreamRecordsJson: string | undefined;
+  readonly fetchImpl: typeof globalThis.fetch | undefined;
+  readonly scrubber: SecretScrubber;
+  readonly env: NodeJS.ProcessEnv;
+}): Promise<{
+  readonly records: Awaited<ReturnType<typeof discoverTaskpackUpstreamsV2>>['records'];
+  readonly observedSnapshotFiles: readonly HostAuthoredPublicationFile[];
+}> {
+  const controlRoot = options.manifest.controlRoot ?? '.loopwright';
+  const observedUpstreams = options.manifest.spec.upstreams.filter(
+    u => u.kind === 'git-file' || u.kind === 'http-page',
+  );
+  if (
+    observedUpstreams.length === 0
+    || (options.upstreamRecordsJson !== undefined && options.upstreamRecordsJson.trim().length > 0)
+  ) {
+    const discovered = await discoverTaskpackUpstreamsV2(options.manifest, {
+      repositoryRoot: options.repositoryRoot,
+      controlRoot,
+      writeObservedSnapshots: false,
+      apiBaseUrl: options.apiBaseUrl,
+      githubToken: options.githubToken,
+      upstreamRecordsJson: options.upstreamRecordsJson,
+      fetchImpl: options.fetchImpl,
+      scrubber: options.scrubber,
+      env: options.env,
+    });
+    return {
+      records: discovered.records,
+      observedSnapshotFiles: Object.freeze([]),
+    };
+  }
+
+  const baselines = await loadRepositoryBaselineVersions(options.manifest, options.repositoryRoot);
+  const prevSnapshotsById = new Map<string, ObservedUpstreamSnapshot | null>();
+  const obsStagingRoot = await mkdtemp(join(tmpdir(), 'loopwright-obs-'));
+  await chmod(obsStagingRoot, 0o700);
+  try {
+    for (const upstream of observedUpstreams) {
+      const prevSnap = await readObservedUpstreamSnapshot(options.repositoryRoot, controlRoot, upstream.id);
+      prevSnapshotsById.set(upstream.id, prevSnap);
+      if (prevSnap !== null) {
+        await writeObservedUpstreamSnapshot(obsStagingRoot, controlRoot, prevSnap);
+      }
+    }
+
+    const nonObservedUpstreams = options.manifest.spec.upstreams.filter(
+      u => u.kind !== 'git-file' && u.kind !== 'http-page',
+    );
+    let finalRecords: Awaited<ReturnType<typeof discoverTaskpackUpstreamsV2>>['records'];
+    if (nonObservedUpstreams.length === 0) {
+      const discovered = await discoverTaskpackUpstreamsV2(options.manifest, {
+        repositoryRoot: obsStagingRoot,
+        controlRoot,
+        writeObservedSnapshots: true,
+        baselineVersions: baselines,
+        apiBaseUrl: options.apiBaseUrl,
+        githubToken: options.githubToken,
+        fetchImpl: options.fetchImpl,
+        scrubber: options.scrubber,
+        env: options.env,
+      });
+      finalRecords = discovered.records;
+    } else {
+      const nonObsManifest: TaskpackManifest = {
+        ...options.manifest,
+        spec: {
+          ...options.manifest.spec,
+          upstreams: nonObservedUpstreams,
+          upstreamGroups: undefined,
+        },
+      };
+      const obsManifest: TaskpackManifest = {
+        ...options.manifest,
+        spec: {
+          ...options.manifest.spec,
+          upstreams: observedUpstreams,
+          upstreamGroups: undefined,
+        },
+      };
+      const nonObsDiscovered = await discoverTaskpackUpstreamsV2(nonObsManifest, {
+        repositoryRoot: options.repositoryRoot,
+        controlRoot,
+        writeObservedSnapshots: false,
+        baselineVersions: baselines,
+        apiBaseUrl: options.apiBaseUrl,
+        githubToken: options.githubToken,
+        fetchImpl: options.fetchImpl,
+        scrubber: options.scrubber,
+        env: options.env,
+      });
+      const obsDiscovered = await discoverTaskpackUpstreamsV2(obsManifest, {
+        repositoryRoot: obsStagingRoot,
+        controlRoot,
+        writeObservedSnapshots: true,
+        baselineVersions: baselines,
+        apiBaseUrl: options.apiBaseUrl,
+        githubToken: options.githubToken,
+        fetchImpl: options.fetchImpl,
+        scrubber: options.scrubber,
+        env: options.env,
+      });
+      const byId = new Map<string, (typeof nonObsDiscovered.records)[number]>();
+      for (const rec of nonObsDiscovered.records) byId.set(rec.upstreamId, rec);
+      for (const rec of obsDiscovered.records) byId.set(rec.upstreamId, rec);
+      const merged = options.manifest.spec.upstreams
+        .map(u => byId.get(u.id))
+        .filter((rec): rec is NonNullable<typeof rec> => rec !== undefined);
+      finalRecords = applyUpstreamGroups(merged, options.manifest.spec.upstreamGroups, baselines);
+    }
+
+    const recordById = new Map(finalRecords.map(rec => [rec.upstreamId, rec]));
+    const observedFiles: HostAuthoredPublicationFile[] = [];
+    for (const upstream of observedUpstreams) {
+      const rec = recordById.get(upstream.id);
+      if (rec === undefined || (rec.status !== 'available' && rec.status !== 'up_to_date')) {
+        continue;
+      }
+      const nextSnap = await readObservedUpstreamSnapshot(obsStagingRoot, controlRoot, upstream.id);
+      if (nextSnap === null) continue;
+      const prevSnap = prevSnapshotsById.get(upstream.id) ?? null;
+      if (prevSnap !== null && prevSnap.canonicalSha256 === nextSnap.canonicalSha256) {
+        continue;
+      }
+      const snapshotRelPath = `${controlRoot}/observed/${upstream.id}.json`;
+      const rawBytes = await readFile(join(obsStagingRoot, snapshotRelPath));
+      observedFiles.push(Object.freeze({
+        path: snapshotRelPath,
+        bytes: new Uint8Array(rawBytes),
+        mode: '100644' as const,
+      }));
+    }
+
+    return {
+      records: finalRecords,
+      observedSnapshotFiles: Object.freeze(observedFiles),
+    };
+  } finally {
+    await rm(obsStagingRoot, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 async function resolveActionRepairChainAuth(options: {
   readonly input: TurnkeyActionEntrypointInput;
   readonly runtimeEnv: NodeJS.ProcessEnv;
@@ -3360,6 +3917,7 @@ async function resolveActionRepairChainAuth(options: {
       readonly auth: RepairChainAuth;
       readonly appSlug?: string | undefined;
       readonly gitCommitIdentity?: GitCommitIdentity | undefined;
+      readonly trustedCommitIdentities: readonly GitCommitIdentity[];
     }
   | { readonly ok: false; readonly code: string; readonly detail: string }
 > {
@@ -3371,54 +3929,46 @@ async function resolveActionRepairChainAuth(options: {
     && effectiveAppKey.length > 0;
 
   if (hasAppCreds) {
-    const parsedAppId = Number.parseInt(String(effectiveAppIdRaw).trim(), 10);
-    const payloadObj = isPlainRecord(options.input.eventPayload) ? options.input.eventPayload : undefined;
-    const installationObj = readObject(payloadObj, 'installation');
-    const payloadInstId = readNumber(installationObj, 'id');
-    const payloadAppSlug = typeof installationObj?.['app_slug'] === 'string' && installationObj['app_slug'].trim().length > 0
-      ? installationObj['app_slug'].trim()
-      : undefined;
-    const payloadRepoId = readNumber(readObject(payloadObj, 'repository'), 'id');
-    const envInstRaw = (options.input.githubAppInstallationId ?? options.runtimeEnv['INPUT_GITHUB-APP-INSTALLATION-ID'])?.toString().trim();
-    const envInstId = envInstRaw !== undefined && /^\d+$/.test(envInstRaw) ? Number.parseInt(envInstRaw, 10) : undefined;
-    const envRepoIdRaw = options.runtimeEnv['GITHUB_REPOSITORY_ID']?.trim();
-    const envRepoId = envRepoIdRaw !== undefined && /^\d+$/.test(envRepoIdRaw) ? Number.parseInt(envRepoIdRaw, 10) : undefined;
-    const resolvedInstId = (options.effectiveInstallationId > 0 ? options.effectiveInstallationId : undefined)
-      ?? envInstId
-      ?? (payloadInstId !== null && payloadInstId > 0 ? payloadInstId : undefined);
-    const resolvedRepoId = (options.effectiveRepositoryId > 0 ? options.effectiveRepositoryId : undefined)
-      ?? envRepoId
-      ?? (payloadRepoId !== null && payloadRepoId > 0 ? payloadRepoId : undefined);
-
-    if (Number.isSafeInteger(parsedAppId) && parsedAppId > 0 && resolvedInstId !== undefined && resolvedRepoId !== undefined) {
-      options.scrubber.register(effectiveAppKey);
-      const transport = createGitHubRestTokenTransport({
-        appId: parsedAppId,
-        privateKeyPem: effectiveAppKey,
-        apiBaseUrl: options.effectiveApiBaseUrl,
-        fetchImpl: options.input.probeFetch,
-      });
-      const broker = new InstallationTokenBroker({
-        appId: parsedAppId,
-        privateKeyPem: effectiveAppKey,
-        transport,
-        scrubber: options.scrubber,
-      });
-      return {
-        ok: true,
-        auth: {
-          kind: 'broker',
-          broker,
-          tenant: {
-            installationId: resolvedInstId,
-            repositoryId: resolvedRepoId,
-            repositoryFullName: options.input.repositoryFullName,
-            taskpackId: options.taskpackName,
-          },
-        },
-        ...(payloadAppSlug !== undefined ? { appSlug: payloadAppSlug } : {}),
-      };
+    const discovered = await discoverGitHubAppBrokerContext({
+      input: options.input,
+      runtimeEnv: options.runtimeEnv,
+      taskpackName: options.taskpackName,
+      effectiveApiBaseUrl: options.effectiveApiBaseUrl,
+      effectiveInstallationId: options.effectiveInstallationId,
+      effectiveRepositoryId: options.effectiveRepositoryId,
+      resolveAppSlug: true,
+      scrubber: options.scrubber,
+    });
+    if (!discovered.ok) {
+      return discovered;
     }
+    const trustedCommitIdentities: GitCommitIdentity[] = [DEFAULT_GIT_COMMIT_IDENTITY];
+    let brokerBotIdentity: GitCommitIdentity | undefined;
+    if (discovered.appSlug !== undefined) {
+      const botLogin = discovered.appSlug.endsWith('[bot]') ? discovered.appSlug : `${discovered.appSlug}[bot]`;
+      brokerBotIdentity = Object.freeze({
+        name: botLogin,
+        email: `${discovered.appId}+${botLogin}@users.noreply.github.com`,
+      });
+      trustedCommitIdentities.push(brokerBotIdentity);
+    }
+    if (options.explicitGitAuthorName !== undefined || options.explicitGitAuthorEmail !== undefined) {
+      trustedCommitIdentities.push(Object.freeze({
+        name: options.explicitGitAuthorName ?? brokerBotIdentity?.name ?? DEFAULT_GIT_COMMIT_IDENTITY.name,
+        email: options.explicitGitAuthorEmail ?? brokerBotIdentity?.email ?? DEFAULT_GIT_COMMIT_IDENTITY.email,
+      }));
+    }
+    return {
+      ok: true,
+      auth: {
+        kind: 'broker',
+        broker: discovered.broker,
+        tenant: discovered.tenant,
+      },
+      ...(discovered.appSlug !== undefined ? { appSlug: discovered.appSlug } : {}),
+      ...(brokerBotIdentity !== undefined ? { gitCommitIdentity: brokerBotIdentity } : {}),
+      trustedCommitIdentities: Object.freeze(trustedCommitIdentities),
+    };
   }
 
   try {
@@ -3437,11 +3987,16 @@ async function resolveActionRepairChainAuth(options: {
       env: options.runtimeEnv,
     });
     if (resolved.token !== undefined && resolved.token.trim().length > 0) {
+      const trustedCommitIdentities: GitCommitIdentity[] = [
+        DEFAULT_GIT_COMMIT_IDENTITY,
+        resolved.gitCommitIdentity,
+      ];
       return {
         ok: true,
         auth: { kind: 'token', token: resolved.token },
         ...(resolved.appSlug !== undefined ? { appSlug: resolved.appSlug } : {}),
         gitCommitIdentity: resolved.gitCommitIdentity,
+        trustedCommitIdentities: Object.freeze(trustedCommitIdentities),
       };
     }
     return {

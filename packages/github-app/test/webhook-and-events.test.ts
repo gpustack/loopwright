@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,14 +10,17 @@ import { fileURLToPath } from 'node:url';
 import {
   assertWebSandboxPosture,
   collectTaskpackDigestTargets,
+  computeRepairChainId,
   computeTaskpackDigests,
   isWebEnabled,
   loadTaskpackSuite,
+  makeTreeWritableForCleanup,
   parseYamlDocument,
   serializePrettyYaml,
   validateTaskpackV2Manifest,
   writeDigestLockfile,
 } from '@loopwright/taskpack';
+import { createFastTurnkeyAdapter } from './fast-turnkey-adapter.js';
 import {
   buildSuiteHandoffMatrix,
   dispatchSuiteHandoffs,
@@ -75,6 +78,8 @@ function initGitRepo(repoDir: string): string {
 async function createEventSuiteFixture(options?: {
   readonly handoffMode?: 'matrix-output' | 'workflow-dispatch' | 'both';
   readonly includeSliceScript?: boolean;
+  readonly omitHandoffRef?: boolean;
+  readonly omitBaseBranchFilter?: boolean;
 }): Promise<{
   readonly holder: string;
   readonly repoRoot: string;
@@ -146,7 +151,7 @@ process.stdout.write(JSON.stringify({ slices }));
           {
             on: 'pull_request.merged',
             where: {
-              baseBranches: ['main'],
+              ...(options?.omitBaseBranchFilter === true ? {} : { baseBranches: ['main'] }),
               headBranchPrefixes: ['auto-sync/'],
               paths: ['docker/**'],
             },
@@ -206,7 +211,7 @@ process.stdout.write(JSON.stringify({ slices }));
       domain: 'runner',
       mode: 'workflow-dispatch',
       workflow: '.github/workflows/pack.yml',
-      ref: 'main',
+      ...(options?.omitHandoffRef === true ? {} : { ref: 'main' }),
       staticInputs: { profile: 'release' },
     });
   }
@@ -1073,6 +1078,500 @@ describe('T8a: webhook event admission, base-revision rules, handoff-matrix, and
       });
       assert.equal(exitCode, 0);
     } finally {
+      await rm(holder, { recursive: true, force: true });
+    }
+  });
+
+  it('P4, S2, & P9-github-app: suppresses workflow-dispatch in domain legs, deduplicates existing chainId runs, discovers installationId via App JWT, and uses repository default_branch fallback', async () => {
+    const fixture = await createEventSuiteFixture({
+      handoffMode: 'workflow-dispatch',
+      omitHandoffRef: true,
+      omitBaseBranchFilter: true,
+    });
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+
+    const expectedChainId = computeRepairChainId(REPO_FULL_NAME, fixture.headSha, '.github/workflows/pack.yml');
+    let existingWorkflowRuns: Array<Record<string, unknown>> = [];
+    let installLookupCount = 0;
+    let runsQueryCount = 0;
+    const mintedTokenRequests: Array<Record<string, unknown>> = [];
+    const dispatchBodies: Array<Record<string, unknown>> = [];
+
+    const mockGitHub = await startLocalServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === `/repos/${REPO_FULL_NAME}/installation` && req.method === 'GET') {
+        installLookupCount += 1;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ id: 2026 }));
+        return;
+      }
+      if (url.pathname === '/app/installations/2026/access_tokens' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          mintedTokenRequests.push(parsed);
+          res.statusCode = 201;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({
+            token: `ghs_scoped_${mintedTokenRequests.length}_secret`,
+            expires_at: new Date(Date.now() + 1_800_000).toISOString(),
+          }));
+        });
+        return;
+      }
+      if (url.pathname === `/repos/${REPO_FULL_NAME}/pulls/42/files` && req.method === 'GET') {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify([{ filename: 'docker/vllm/Dockerfile' }]));
+        return;
+      }
+      if (url.pathname === `/repos/${REPO_FULL_NAME}/actions/workflows/pack.yml/runs` && req.method === 'GET') {
+        runsQueryCount += 1;
+        assert.equal(url.searchParams.get('event'), 'workflow_dispatch');
+        assert.equal(url.searchParams.get('per_page'), '30');
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ workflow_runs: existingWorkflowRuns }));
+        return;
+      }
+      if (url.pathname === `/repos/${REPO_FULL_NAME}/actions/workflows/pack.yml/dispatches` && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          dispatchBodies.push(parsed);
+          res.statusCode = 204;
+          res.end();
+        });
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+
+    try {
+      // 1) Domain-leg execution (domain: 'runner') MUST NOT dispatch suite workflow-dispatch handoffs!
+      const domainLegRes = await runGitHubActionEntrypoint({
+        repositoryRoot: fixture.repoRoot,
+        suitePath: fixture.suitePath,
+        domain: 'runner',
+        resolveSuiteOnly: true,
+        repositoryFullName: REPO_FULL_NAME,
+        baseRevision: fixture.headSha,
+        mode: 'candidate',
+        eventName: 'pull_request',
+        eventPayload: makePullRequestPayload({
+          prNumber: 42,
+          mergeCommitSha: fixture.headSha,
+          changedFiles: 1,
+        }),
+        runRoot: fixture.runRoot,
+        runId: 'pr-handoff-domain-leg',
+        githubApiBaseUrl: mockGitHub.url,
+        githubToken: 'ghp_domain_leg_token',
+      });
+      assert.equal(domainLegRes.kind, 'eligible', JSON.stringify(domainLegRes));
+      if (domainLegRes.kind === 'eligible') {
+        assert.equal(domainLegRes.handoffReceipts, undefined, 'domain leg must not dispatch suite handoffs');
+      }
+      assert.equal(dispatchBodies.length, 0);
+      assert.equal(runsQueryCount, 0);
+
+      // 2) Suite root with App credentials (WITHOUT githubAppInstallationId OR payload.installation!) + existing workflow_dispatch run -> deduplicated!
+      existingWorkflowRuns = [{
+        id: 77701,
+        status: 'in_progress',
+        display_title: `Pack [loopwright_chain:${expectedChainId}]`,
+      }];
+      const prPayloadWithoutInstallation = {
+        action: 'closed',
+        number: 42,
+        repository: { full_name: REPO_FULL_NAME, default_branch: 'main' },
+        pull_request: {
+          number: 42,
+          merged: true,
+          merge_commit_sha: fixture.headSha,
+          changed_files: 1,
+          head: { ref: 'auto-sync/vllm', sha: fixture.olderSha, repo: { full_name: REPO_FULL_NAME, fork: false } },
+          base: { ref: 'main', repo: { full_name: REPO_FULL_NAME, fork: false } },
+        },
+      };
+      const dedupRes = await runGitHubActionEntrypoint({
+        repositoryRoot: fixture.repoRoot,
+        suitePath: fixture.suitePath,
+        resolveSuiteOnly: true,
+        repositoryFullName: REPO_FULL_NAME,
+        baseRevision: fixture.headSha,
+        mode: 'candidate',
+        eventName: 'pull_request',
+        eventPayload: prPayloadWithoutInstallation,
+        runRoot: fixture.runRoot,
+        runId: 'pr-handoff-dedup',
+        githubApiBaseUrl: mockGitHub.url,
+        githubAppId: 12345,
+        githubAppPrivateKey: privateKeyPem,
+        repositoryId: 2002,
+      });
+      assert.equal(dedupRes.kind, 'eligible', JSON.stringify(dedupRes));
+      if (dedupRes.kind === 'eligible') {
+        assert.equal(dedupRes.handoffReceipts?.length, 1);
+        assert.equal(dedupRes.handoffReceipts?.[0]?.status, 'deduplicated');
+        assert.equal(dedupRes.handoffReceipts?.[0]?.dispatchedCount, 0);
+        assert.match(dedupRes.handoffReceipts?.[0]?.reason ?? '', /#77701/);
+      }
+      assert.ok(installLookupCount >= 1, 'must discover installationId via App JWT GET /repos/.../installation');
+      assert.equal(runsQueryCount, 1);
+      assert.equal(dispatchBodies.length, 0, 'deduplicated chainId must not dispatch');
+      assert.ok(
+        mintedTokenRequests.some(req => (req['permissions'] as Record<string, unknown> | undefined)?.['actions'] === 'read'),
+        'must mint least-privilege read_actions broker token for dedup check',
+      );
+
+      // 3) No existing run + payload.repository.default_branch='develop' (pull_request.base.ref omitted) -> dispatches on 'develop'!
+      existingWorkflowRuns = [];
+      const prPayloadWithoutBaseRef = {
+        action: 'closed',
+        number: 42,
+        repository: { full_name: REPO_FULL_NAME, default_branch: 'develop' },
+        pull_request: {
+          number: 42,
+          merged: true,
+          merge_commit_sha: fixture.headSha,
+          changed_files: 1,
+          head: { ref: 'auto-sync/vllm', sha: fixture.olderSha, repo: { full_name: REPO_FULL_NAME, fork: false } },
+          base: { repo: { full_name: REPO_FULL_NAME, fork: false } },
+        },
+      };
+      const defaultBranchRes = await runGitHubActionEntrypoint({
+        repositoryRoot: fixture.repoRoot,
+        suitePath: fixture.suitePath,
+        resolveSuiteOnly: true,
+        repositoryFullName: REPO_FULL_NAME,
+        baseRevision: fixture.headSha,
+        mode: 'candidate',
+        eventName: 'pull_request',
+        eventPayload: prPayloadWithoutBaseRef,
+        runRoot: fixture.runRoot,
+        runId: 'pr-handoff-default-branch',
+        githubApiBaseUrl: mockGitHub.url,
+        githubAppId: 12345,
+        githubAppPrivateKey: privateKeyPem,
+        repositoryId: 2002,
+      });
+      assert.equal(defaultBranchRes.kind, 'eligible', JSON.stringify(defaultBranchRes));
+      assert.equal(dispatchBodies.length, 1);
+      assert.equal(dispatchBodies[0]?.['ref'], 'develop');
+    } finally {
+      await mockGitHub.close();
+      await rm(fixture.holder, { recursive: true, force: true });
+    }
+  });
+
+  it('P1: commits host-owned <controlRoot>/observed/<id>.json in candidate PR while keeping host checkout clean, and computes metadata.diff on Run 2 after merge', async () => {
+    const rawHolder = await mkdtemp(join(tmpdir(), 'lw-p1-observed-'));
+    const holder = await realpath(rawHolder);
+    const bareRemote = join(holder, 'remote.git');
+    const repoDir = join(holder, 'repo');
+    const runRoot = join(holder, 'runs');
+    await mkdir(bareRemote, { recursive: true });
+    await mkdir(repoDir, { recursive: true });
+    await mkdir(runRoot, { recursive: true, mode: 0o700 });
+    await chmod(runRoot, 0o700);
+
+    execFileSync('git', ['init', '--bare', '--initial-branch=main'], { cwd: bareRemote, stdio: 'ignore' });
+    execFileSync('git', ['init', '--initial-branch=main'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test Author'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['remote', 'add', 'origin', bareRemote], { cwd: repoDir, stdio: 'ignore' });
+
+    const llmPrompts: string[] = [];
+    let llmTurn = 0;
+    let proposalSummaryToWrite = 'Sync versions Run 1.';
+    const sseReply = (turn: number): string => {
+      if (turn === 1) {
+        const args = JSON.stringify({
+          path: 'pack/proposal.json',
+          content: JSON.stringify({ schema_version: 1, summary: proposalSummaryToWrite }) + '\n',
+        });
+        return [
+          `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', model: 'gpt-4.1-mini', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'write', arguments: args } }] }, finish_reason: null }] })}\n\n`,
+          `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', model: 'gpt-4.1-mini', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+      }
+      const finalJson = JSON.stringify({ version: 1, status: 'completed', checks: [], reason: null });
+      return [
+        `data: ${JSON.stringify({ id: 'c2', object: 'chat.completion.chunk', model: 'gpt-4.1-mini', choices: [{ index: 0, delta: { role: 'assistant', content: finalJson }, finish_reason: null }] })}\n\n`,
+        `data: ${JSON.stringify({ id: 'c2', object: 'chat.completion.chunk', model: 'gpt-4.1-mini', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } })}\n\n`,
+        'data: [DONE]\n\n',
+      ].join('');
+    };
+
+    const mockLlm = await startLocalServer(async (req, res) => {
+      llmTurn += 1;
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      llmPrompts.push(Buffer.concat(chunks).toString('utf8'));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(sseReply(llmTurn));
+    });
+
+    try {
+      await mkdir(join(repoDir, '.loopwright'), { recursive: true });
+      await mkdir(join(repoDir, 'pack'), { recursive: true });
+      await writeFile(
+        join(repoDir, 'pack', 'proposal.json'),
+        JSON.stringify({ schema_version: 1, summary: 'Baseline.' }) + '\n',
+        'utf8',
+      );
+      const manifestDoc = {
+        apiVersion: 'loopwright.dev/v1alpha1',
+        kind: 'Taskpack',
+        metadata: { name: 'observed-e2e' },
+        spec: {
+          goal: {
+            candidate: 'Update pack/proposal.json when upstream versions.txt changes.',
+            noChange: 'No upstream changes.',
+          },
+          scope: {
+            writable: ['pack/**'],
+            protected: [],
+          },
+          proposal: {
+            path: 'pack/proposal.json',
+            requiredFields: ['schema_version', 'summary'],
+            schemaVersion: 1,
+          },
+          execution: {
+            mode: 'privileged',
+            capabilities: { allowUnisolatedWeb: true },
+          },
+          upstreams: [
+            {
+              id: 'versions-file',
+              kind: 'git-file',
+              source: 'upstream/catalog',
+              filePath: 'versions.txt',
+              extract: { mode: 'raw' },
+              watchedPaths: ['pack'],
+            },
+          ],
+          models: [
+            {
+              provider: 'openai',
+              id: 'gpt-4.1-mini',
+              api: 'openai-completions',
+              baseUrl: `${mockLlm.url}/v1`,
+              apiKeyEnv: 'OPENAI_API_KEY',
+            },
+          ],
+          verification: {
+            localChecks: [{ id: 'scope-ok', implementation: 'scope.v1' }],
+            externalGates: [],
+          },
+          publication: {
+            mode: 'pull_request',
+            targetBranch: 'main',
+            headBranchPrefix: 'auto-sync/',
+            titleTemplate: 'chore(sync): update versions',
+          },
+          memory: {
+            directory: '.loopwright/memory/observed-e2e',
+            apply: 'disabled',
+            onNoModelBudget: 'deterministic-observations-only',
+          },
+          triggers: {
+            schedule: false,
+            workflowDispatch: true,
+            releasePublished: false,
+            commentCommands: ['status'],
+          },
+        },
+      };
+      await writeFile(join(repoDir, '.loopwright', 'taskpack.yaml'), serializePrettyYaml(manifestDoc), 'utf8');
+      execFileSync('git', ['add', '-A'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init observed e2e'], { cwd: repoDir, stdio: 'ignore' });
+      const headSha1 = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+      execFileSync('git', ['push', 'origin', 'main'], { cwd: repoDir, stdio: 'ignore' });
+
+      let upstreamFileText = 'v1.0.0\nv2.0.0\n';
+      let upstreamBlobSha = 'a'.repeat(40);
+      let upstreamCommitSha = 'b'.repeat(40);
+      const createdPrBranches: string[] = [];
+
+      const mockApi = await startLocalServer(async (req, res) => {
+        const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+        if (req.method === 'GET' && parsed.pathname === `/repos/${REPO_FULL_NAME}`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ id: 42, full_name: REPO_FULL_NAME, default_branch: 'main' }));
+          return;
+        }
+        if (req.method === 'GET' && parsed.pathname === '/user') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ id: 41898282, login: 'github-actions[bot]' }));
+          return;
+        }
+        if (req.method === 'GET' && parsed.pathname === '/repos/upstream/catalog/contents/versions.txt') {
+          const buf = Buffer.from(upstreamFileText, 'utf8');
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            type: 'file',
+            size: buf.byteLength,
+            sha: upstreamBlobSha,
+            encoding: 'base64',
+            content: buf.toString('base64'),
+          }));
+          return;
+        }
+        if (req.method === 'GET' && parsed.pathname === '/repos/upstream/catalog/commits') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([{ sha: upstreamCommitSha }]));
+          return;
+        }
+        if (req.method === 'GET' && parsed.pathname === `/repos/${REPO_FULL_NAME}/pulls`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([]));
+          return;
+        }
+        if (req.method === 'POST' && parsed.pathname === `/repos/${REPO_FULL_NAME}/pulls`) {
+          const chunks: Buffer[] = [];
+          for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          const head = String(body['head'] ?? '');
+          createdPrBranches.push(head);
+          res.writeHead(201, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            number: createdPrBranches.length,
+            html_url: `https://github.com/${REPO_FULL_NAME}/pull/${createdPrBranches.length}`,
+          }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      try {
+        // Run 1: initial discovery + candidate PR commits host-authored .loopwright/observed/versions-file.json
+        const run1Res = await runGitHubActionEntrypoint({
+          repositoryRoot: repoDir,
+          taskpackPath: '.loopwright/taskpack.yaml',
+          repositoryFullName: REPO_FULL_NAME,
+          baseRevision: headSha1,
+          mode: 'candidate',
+          turnkey: true,
+          eventName: 'workflow_dispatch',
+          runRoot,
+          runId: 'p1-obs-run-1',
+          allowManifestCustomBaseUrl: true,
+          allowPrivilegedExecution: true,
+          allowUnisolatedWeb: true,
+          githubApiBaseUrl: mockApi.url,
+          githubToken: 'ghs_p1_token',
+          gitRemoteUrl: bareRemote,
+          probeFetch: async (url, init) => await fetch(url, init),
+          openHostSessionAdapter: createFastTurnkeyAdapter(),
+          env: { ...process.env, OPENAI_API_KEY: 'sk-p1-test-key' },
+        });
+        assert.equal(run1Res.kind, 'compiled', JSON.stringify(run1Res));
+        if (run1Res.kind !== 'compiled') return;
+        assert.equal(run1Res.delegateOutcome?.ok, true, JSON.stringify(run1Res.delegateOutcome));
+        assert.equal(createdPrBranches.length, 1);
+
+        // Host checkout MUST remain completely clean (no dirty .loopwright/observed/* written in repoDir!)
+        const dirtyAfterRun1 = execFileSync('git', ['status', '--porcelain'], { cwd: repoDir, encoding: 'utf8' }).trim();
+        assert.equal(dirtyAfterRun1, '', 'host checkout must remain clean during discovery and publication');
+
+        // Inspect Run 1 PR branch commit for host-authored .loopwright/observed/versions-file.json
+        const run1Branch = createdPrBranches[0]!;
+        execFileSync('git', ['fetch', 'origin', run1Branch], { cwd: repoDir, stdio: 'ignore' });
+        const run1SnapRaw = execFileSync(
+          'git',
+          ['show', `FETCH_HEAD:.loopwright/observed/versions-file.json`],
+          { cwd: repoDir, encoding: 'utf8' },
+        );
+        const run1Snap = JSON.parse(run1SnapRaw) as { version: number; upstreamId: string; kind: string; tokens: string[] };
+        assert.equal(run1Snap.version, 1);
+        assert.equal(run1Snap.upstreamId, 'versions-file');
+        assert.equal(run1Snap.kind, 'git-file');
+        assert.deepEqual(run1Snap.tokens, ['v1.0.0', 'v2.0.0']);
+
+        // Merge Run 1 PR into main and delete the merged PR head branch on origin (matching GitHub PR merge behavior)
+        execFileSync('git', ['merge', '--ff-only', 'FETCH_HEAD'], { cwd: repoDir, stdio: 'ignore' });
+        execFileSync('git', ['push', 'origin', 'main'], { cwd: repoDir, stdio: 'ignore' });
+        execFileSync('git', ['push', 'origin', '--delete', run1Branch], { cwd: repoDir, stdio: 'ignore' });
+        const headSha2 = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+
+        // Run 2: upstream file changes (v2.0.0 -> v3.0.0) -> discovery reads merged snapshot & computes metadata.diff!
+        upstreamFileText = 'v1.0.0\nv3.0.0\n';
+        upstreamBlobSha = 'c'.repeat(40);
+        upstreamCommitSha = 'd'.repeat(40);
+        llmTurn = 0;
+        llmPrompts.length = 0;
+        proposalSummaryToWrite = 'Sync versions Run 2.';
+        const run2Res = await runGitHubActionEntrypoint({
+          repositoryRoot: repoDir,
+          taskpackPath: '.loopwright/taskpack.yaml',
+          repositoryFullName: REPO_FULL_NAME,
+          baseRevision: headSha2,
+          mode: 'candidate',
+          turnkey: true,
+          eventName: 'workflow_dispatch',
+          runRoot,
+          runId: 'p1-obs-run-2',
+          allowManifestCustomBaseUrl: true,
+          allowPrivilegedExecution: true,
+          allowUnisolatedWeb: true,
+          githubApiBaseUrl: mockApi.url,
+          githubToken: 'ghs_p1_token',
+          gitRemoteUrl: bareRemote,
+          probeFetch: async (url, init) => await fetch(url, init),
+          openHostSessionAdapter: createFastTurnkeyAdapter(),
+          env: { ...process.env, OPENAI_API_KEY: 'sk-p1-test-key' },
+        });
+        assert.equal(run2Res.kind, 'compiled', JSON.stringify(run2Res));
+        if (run2Res.kind !== 'compiled') return;
+        assert.equal(run2Res.delegateOutcome?.ok, true, JSON.stringify(run2Res.delegateOutcome));
+        assert.equal(createdPrBranches.length, 2);
+
+        // Verify metadata.diff was computed and staged into intake updates, compiled prompt, and LLM author prompt!
+        assert.equal(run2Res.intake.kind, 'discover');
+        const updatedRecord = run2Res.intake.kind === 'discover' && run2Res.intake.disposition === 'ready'
+          ? run2Res.intake.updates.find(u => u.upstreamId === 'versions-file')
+          : undefined;
+        const rawMeta = updatedRecord !== undefined && 'metadata' in updatedRecord
+          ? (updatedRecord as { readonly metadata?: Readonly<Record<string, unknown>> }).metadata
+          : undefined;
+        const capturedReportDiff = rawMeta?.['diff'];
+        assert.ok(capturedReportDiff !== undefined && typeof capturedReportDiff === 'object');
+        const diffObj = capturedReportDiff as { added: string[]; removed: string[] };
+        assert.deepEqual(diffObj.added, ['v3.0.0']);
+        assert.deepEqual(diffObj.removed, ['v2.0.0']);
+        const registryPromptText = run2Res.taskpack.registryBytes.toString('utf8');
+        assert.match(registryPromptText, /"diff":/);
+        assert.match(registryPromptText, /"v2\.0\.0"/);
+        assert.match(registryPromptText, /"v3\.0\.0"/);
+        assert.ok(llmPrompts.length >= 1);
+        assert.match(llmPrompts[0] ?? '', /v2\.0\.0/);
+        assert.match(llmPrompts[0] ?? '', /v3\.0\.0/);
+
+        // Verify Run 2 PR commit carries the updated host-authored snapshot & host checkout stayed clean
+        const dirtyAfterRun2 = execFileSync('git', ['status', '--porcelain'], { cwd: repoDir, encoding: 'utf8' }).trim();
+        assert.equal(dirtyAfterRun2, '');
+        const run2Branch = createdPrBranches[1]!;
+        execFileSync('git', ['fetch', 'origin', run2Branch], { cwd: repoDir, stdio: 'ignore' });
+        const run2SnapRaw = execFileSync(
+          'git',
+          ['show', `FETCH_HEAD:.loopwright/observed/versions-file.json`],
+          { cwd: repoDir, encoding: 'utf8' },
+        );
+        const run2Snap = JSON.parse(run2SnapRaw) as { tokens: string[] };
+        assert.deepEqual(run2Snap.tokens, ['v1.0.0', 'v3.0.0']);
+      } finally {
+        await mockApi.close();
+      }
+    } finally {
+      await mockLlm.close();
+      await makeTreeWritableForCleanup(holder).catch(() => undefined);
       await rm(holder, { recursive: true, force: true });
     }
   });

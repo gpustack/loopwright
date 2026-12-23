@@ -298,6 +298,7 @@ async function createCandidateFixture(options: {
   readonly proposalRelPath: string;
   readonly proposalContent: string;
   readonly extraFiles?: Readonly<Record<string, string>> | undefined;
+  readonly writable?: readonly string[] | undefined;
 }): Promise<{
   readonly work: string;
   readonly repo: string;
@@ -339,7 +340,7 @@ async function createCandidateFixture(options: {
     spec: {
       goal: { candidate: 'Update proposal and pack.', noChange: 'None.' },
       scope: {
-        writable: ['.auto-sync/**', 'pack/**'],
+        writable: options.writable ?? ['.auto-sync/**', 'pack/**'],
         protected: [],
       },
       proposal: {
@@ -747,8 +748,56 @@ describe('T8c: host-derived repairChain, streaming 302 ring-buffer log staging, 
     }
   });
 
-  it('2 & 3. C1 anti-tamper: rejects forbidden repairChain keys in proposal JSON/YAML (top-level & nested) and trailer smuggling in title with 0 writes', async () => {
-    // 2a) Nested key in .auto-sync/proposal.json
+  it('2 & 3. C1 anti-tamper & S4 scoping: allows non-repair proposal chainId, rejects repair-mode forbidden keys in proposal/controlRoot JSON/YAML, and rejects title trailer smuggling with 0 writes', async () => {
+    const sampleRepairChain = {
+      chainId: 'a'.repeat(16),
+      repairAttempt: 1,
+      branchPrefix: 'loopwright/repair/',
+      failedWorkflowRunId: 5001,
+      failedRunAttempt: 1,
+      failedHeadSha: '1'.repeat(40),
+      rootCommitSha: '1'.repeat(40),
+      workflowPath: WORKFLOW_PATH,
+    } as const;
+
+    // S4a) Ordinary non-repair candidate publishing proposal.json with custom chainId succeeds cleanly!
+    const nonRepairCand = await createCandidateFixture({
+      proposalRelPath: '.auto-sync/proposal.json',
+      proposalContent: JSON.stringify({
+        schema_version: 1,
+        summary: 'Normal non-repair candidate with custom chainId.',
+        chainId: 'custom',
+      }) + '\n',
+    });
+    try {
+      const nonRepairPub = await startNativePullRequestPublisherServer({
+        runRoot: nonRepairCand.runRoot,
+        repositoryRoot: nonRepairCand.repo,
+        repositoryFullName: REPO_FULL_NAME,
+        targetBranch: TARGET_BRANCH,
+        headBranchPrefix: 'auto-sync/',
+        controlRoot: '.auto-sync',
+        proposalPath: '.auto-sync/proposal.json',
+        remoteUrl: nonRepairCand.bareRemote,
+      });
+      try {
+        const receipt = await publishCandidateRequest(nonRepairPub, {
+          runId: nonRepairCand.runId,
+          candidateDigest: nonRepairCand.candidateDigest,
+          baseSha: nonRepairCand.baseSha,
+          idempotencyKey: 'idem-non-repair-custom-chain',
+          title: 'chore: normal non-repair update',
+        });
+        assert.equal(receipt.outcome, 'succeeded', JSON.stringify(receipt));
+      } finally {
+        await nonRepairPub.close();
+      }
+    } finally {
+      await makeTreeWritableForCleanup(nonRepairCand.work).catch(() => undefined);
+      await rm(nonRepairCand.work, { recursive: true, force: true });
+    }
+
+    // 2a) Repair publication: nested forbidden key in .auto-sync/proposal.json fails closed
     const candJson = await createCandidateFixture({
       proposalRelPath: '.auto-sync/proposal.json',
       proposalContent: JSON.stringify({
@@ -771,7 +820,9 @@ describe('T8c: host-derived repairChain, streaming 302 ring-buffer log staging, 
           repositoryFullName: REPO_FULL_NAME,
           targetBranch: TARGET_BRANCH,
           headBranchPrefix: 'auto-sync/',
+          controlRoot: '.auto-sync',
           proposalPath: '.auto-sync/proposal.json',
+          repairChain: sampleRepairChain,
           remoteUrl: candJson.bareRemote,
           apiBaseUrl: apiServer.url,
           gitWriteToken: 'ghs_secret_123456',
@@ -787,10 +838,10 @@ describe('T8c: host-derived repairChain, streaming 302 ring-buffer log staging, 
           assert.equal(receipt.outcome, 'not_executed');
           assert.match(receipt.reason ?? '', /forbidden host-owned repairChain field/);
           assert.equal(postPullCalls, 0);
-          const refs = await git(candJson.repo, ['ls-remote', candJson.bareRemote, 'refs/heads/auto-sync/*']);
+          const refs = await git(candJson.repo, ['ls-remote', candJson.bareRemote, 'refs/heads/loopwright/repair/*']);
           assert.equal(refs.trim(), '');
 
-          // 3) Commit trailer smuggling in title
+          // 3) Commit trailer smuggling in title (still rejected even on non-repair publications)
           const cleanCand = await createCandidateFixture({
             proposalRelPath: '.auto-sync/proposal.json',
             proposalContent: JSON.stringify({ schema_version: 1, summary: 'Clean JSON.' }) + '\n',
@@ -802,6 +853,7 @@ describe('T8c: host-derived repairChain, streaming 302 ring-buffer log staging, 
               repositoryFullName: REPO_FULL_NAME,
               targetBranch: TARGET_BRANCH,
               headBranchPrefix: 'auto-sync/',
+              controlRoot: '.auto-sync',
               proposalPath: '.auto-sync/proposal.json',
               remoteUrl: cleanCand.bareRemote,
               apiBaseUrl: apiServer.url,
@@ -836,10 +888,11 @@ describe('T8c: host-derived repairChain, streaming 302 ring-buffer log staging, 
       await rm(candJson.work, { recursive: true, force: true });
     }
 
-    // 2b) YAML file inside .auto-sync/ containing forbidden repairAttempt key
+    // 2b) Repair publication: YAML file inside dynamic controlRoot containing forbidden repairAttempt key fails closed
     const candYaml = await createCandidateFixture({
-      proposalRelPath: '.auto-sync/proposal.yaml',
+      proposalRelPath: '.custom-ctrl/state.yaml',
       proposalContent: 'schema_version: 1\nsummary: YAML tamper\nrepairAttempt: 1\n',
+      writable: ['.custom-ctrl/**', '.auto-sync/**', 'pack/**'],
     });
     try {
       const pubServer = await startNativePullRequestPublisherServer({
@@ -848,7 +901,9 @@ describe('T8c: host-derived repairChain, streaming 302 ring-buffer log staging, 
         repositoryFullName: REPO_FULL_NAME,
         targetBranch: TARGET_BRANCH,
         headBranchPrefix: 'auto-sync/',
+        controlRoot: '.custom-ctrl',
         proposalPath: '.auto-sync/proposal.json',
+        repairChain: sampleRepairChain,
         remoteUrl: candYaml.bareRemote,
       });
       try {
@@ -2102,7 +2157,11 @@ describe('T8c: host-derived repairChain, streaming 302 ring-buffer log staging, 
           env: ghHostedEnv,
           sandboxHost: ISOLATED_HOST,
         }),
-        (err: unknown) => err instanceof Error && 'code' in err && err.code === 'SANDBOX_CAPABILITY_INSUFFICIENT',
+        (err: unknown) => err instanceof Error
+          && 'code' in err
+          && err.code === 'SANDBOX_CAPABILITY_INSUFFICIENT'
+          && err.message.includes('allowPrivileged')
+          && err.message.includes('allowUnisolatedWeb'),
       );
 
       let fetchCalls = 0;
@@ -2454,6 +2513,583 @@ describe('T8c: host-derived repairChain, streaming 302 ring-buffer log staging, 
     } finally {
       await makeTreeWritableForCleanup(work).catch(() => undefined);
       await rm(work, { recursive: true, force: true });
+    }
+  });
+
+  it('14. S2 broker mode: discovers installationId & appSlug via App JWT (GET /installation + GET /app) for Attempt 2 & rerun supersede without unscoped fallback', async () => {
+    const rawWork = await mkdtemp(join(tmpdir(), 'lw-rc-s2-'));
+    const work = await realpath(rawWork);
+    const repo = join(work, 'repo');
+    const runRoot = join(work, 'runs');
+    await mkdir(repo, { recursive: true });
+    await mkdir(runRoot, { recursive: true, mode: 0o700 });
+    await chmod(runRoot, 0o700);
+    await git(repo, ['init', '--initial-branch=main']);
+    await git(repo, ['config', 'user.name', 'Test User']);
+    await git(repo, ['config', 'user.email', 'test@example.com']);
+    await mkdir(join(repo, '.loopwright'), { recursive: true });
+    await mkdir(join(repo, '.auto-sync'), { recursive: true });
+    await writeFile(join(repo, '.auto-sync', 'proposal.json'), JSON.stringify({ schema_version: 1, summary: 'Init' }) + '\n');
+    const manifestObj = {
+      apiVersion: 'loopwright.dev/v1alpha1',
+      kind: 'Taskpack',
+      metadata: { name: 'repair-s2' },
+      spec: {
+        goal: { candidate: 'Fix failed workflow.', noChange: 'No change.' },
+        scope: { writable: ['.auto-sync/proposal.json', 'pack/**'], protected: [] },
+        proposal: { path: '.auto-sync/proposal.json', requiredFields: ['schema_version', 'summary'], schemaVersion: 1 },
+        execution: { mode: 'privileged', capabilities: { allowUnisolatedWeb: true } },
+        upstreams: [],
+        models: [{ provider: 'openai', id: 'gpt-4.1-mini', apiKeyEnv: 'OPENAI_API_KEY' }],
+        verification: { localChecks: [{ id: 'scope-ok', implementation: 'scope.v1' }], externalGates: [] },
+        publication: {
+          mode: 'pull_request',
+          targetBranch: TARGET_BRANCH,
+          headBranchPrefix: 'auto-sync/',
+          titleTemplate: 'fix(repair): resolve workflow_run failure',
+        },
+        memory: { directory: '.loopwright/memory/repair-s2', apply: 'disabled', onNoModelBudget: 'deterministic-observations-only' },
+        triggers: {
+          schedule: false,
+          workflowDispatch: true,
+          releasePublished: false,
+          commentCommands: ['status'],
+          events: [{
+            on: 'workflow_run.completed',
+            where: {
+              workflowPaths: [WORKFLOW_PATH],
+              events: ['push', 'workflow_dispatch'],
+              conclusions: ['failure'],
+              branches: [TARGET_BRANCH],
+            },
+          }],
+        },
+        repairChain: {
+          enabled: true,
+          maxRepairIterations: 3,
+          maxRepairPrsPer24h: 6,
+          branchPrefix: 'loopwright/repair/',
+          requireDisplayTitleChain: true,
+          emitBreakoutArtifact: true,
+        },
+      },
+    };
+    await writeFile(join(repo, '.loopwright', 'taskpack.yaml'), serializePrettyYaml(manifestObj), 'utf8');
+    await git(repo, ['add', '.']);
+    await git(repo, ['commit', '-m', 'M0']);
+    const m0Sha = (await git(repo, ['rev-parse', 'HEAD'])).trim();
+    await writeFile(join(repo, 'pack.txt'), 'attempt 1 merged\n');
+    await git(repo, ['add', '.']);
+    await git(repo, ['commit', '-m', 'M1']);
+    const m1Sha = (await git(repo, ['rev-parse', 'HEAD'])).trim();
+
+    const chainId0 = computeRepairChainId(REPO_FULL_NAME, m0Sha, WORKFLOW_PATH);
+    const appSlug = 'acme-loopwright';
+    const appBotLogin = `${appSlug}[bot]`;
+    const appBotEmail = `12345+${appBotLogin}@users.noreply.github.com`;
+    const pr1Sha = 'a'.repeat(40);
+    const openPr2Sha = 'b'.repeat(40);
+
+    let installLookups = 0;
+    let appLookups = 0;
+    const mintedPermissions: Array<Record<string, unknown>> = [];
+    const supersededComments: string[] = [];
+    const closedPrs: Array<Record<string, unknown>> = [];
+    let mode: 'attempt2' | 'supersede' = 'attempt2';
+
+    try {
+      const apiServer = await startHttpServer(async (req, res) => {
+        const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/installation`) {
+          installLookups += 1;
+          assert.match(req.headers.authorization ?? '', /^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          // Intentionally omit app_slug here to force GET /app discovery!
+          res.end(JSON.stringify({ id: 88 }));
+          return;
+        }
+        if (req.method === 'GET' && path === '/app') {
+          appLookups += 1;
+          assert.match(req.headers.authorization ?? '', /^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ id: 12345, slug: appSlug }));
+          return;
+        }
+        if (req.method === 'POST' && path === '/app/installations/88/access_tokens') {
+          const body = await readJsonBody(req);
+          const perms = (body['permissions'] ?? {}) as Record<string, unknown>;
+          mintedPermissions.push(perms);
+          res.writeHead(201, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            token: `ghs_broker_${Object.keys(perms).sort().join('_')}`,
+            expires_at: new Date(Date.now() + 900_000).toISOString(),
+          }));
+          return;
+        }
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/commits/${m1Sha}/pulls`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([{
+            number: 501,
+            state: 'closed',
+            merged_at: new Date().toISOString(),
+            title: 'fix: attempt 1',
+            created_at: new Date().toISOString(),
+            head: { ref: `loopwright/repair/${chainId0}/1`, sha: pr1Sha, repo: { full_name: REPO_FULL_NAME, fork: false } },
+            base: { ref: TARGET_BRANCH },
+            user: { login: appBotLogin },
+          }]));
+          return;
+        }
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/commits/${m0Sha}/pulls`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([]));
+          return;
+        }
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/pulls/501/commits`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([{
+            sha: pr1Sha,
+            parents: [{ sha: m0Sha }],
+            commit: {
+              committer: { name: appBotLogin, email: appBotEmail },
+              message: [
+                'fix: attempt 1',
+                '',
+                `Loopwright-Repair-Chain: ${chainId0}`,
+                'Loopwright-Repair-Attempt: 1',
+                'Loopwright-Failed-Run-Id: 9801',
+                'Loopwright-Failed-Run-Attempt: 1',
+                `Loopwright-Failed-Head-Sha: ${m0Sha}`,
+                `Loopwright-Root-Commit: ${m0Sha}`,
+                `Loopwright-Workflow-Path: ${WORKFLOW_PATH}`,
+              ].join('\n'),
+            },
+          }]));
+          return;
+        }
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/pulls/502/commits`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([{
+            sha: openPr2Sha,
+            parents: [{ sha: m1Sha }],
+            commit: {
+              committer: { name: appBotLogin, email: appBotEmail },
+              message: [
+                'fix: attempt 2',
+                '',
+                `Loopwright-Repair-Chain: ${chainId0}`,
+                'Loopwright-Repair-Attempt: 2',
+                'Loopwright-Failed-Run-Id: 9802',
+                'Loopwright-Failed-Run-Attempt: 1',
+                `Loopwright-Failed-Head-Sha: ${m1Sha}`,
+                `Loopwright-Root-Commit: ${m0Sha}`,
+                `Loopwright-Workflow-Path: ${WORKFLOW_PATH}`,
+              ].join('\n'),
+            },
+          }]));
+          return;
+        }
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/pulls`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          if (mode === 'attempt2') {
+            res.end(JSON.stringify([{
+              number: 501,
+              state: 'closed',
+              merged_at: new Date().toISOString(),
+              title: 'fix: attempt 1',
+              created_at: new Date().toISOString(),
+              head: { ref: `loopwright/repair/${chainId0}/1`, sha: pr1Sha, repo: { full_name: REPO_FULL_NAME, fork: false } },
+              base: { ref: TARGET_BRANCH },
+              user: { login: appBotLogin },
+            }]));
+          } else {
+            res.end(JSON.stringify([{
+              number: 502,
+              state: 'open',
+              merged_at: null,
+              title: 'fix: attempt 2',
+              created_at: new Date().toISOString(),
+              head: { ref: `loopwright/repair/${chainId0}/2`, sha: openPr2Sha, repo: { full_name: REPO_FULL_NAME, fork: false } },
+              base: { ref: TARGET_BRANCH },
+              user: { login: appBotLogin },
+            }]));
+          }
+          return;
+        }
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/actions/runs/9802/attempts/1/jobs`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ jobs: [{ id: 8801, name: 'build', conclusion: 'failure' }] }));
+          return;
+        }
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/actions/jobs/8801/logs`) {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end('ERROR: attempt 2 broker test\n');
+          return;
+        }
+        if (req.method === 'POST' && path === `/repos/${REPO_FULL_NAME}/issues/502/comments`) {
+          const body = await readJsonBody(req);
+          supersededComments.push(String(body['body'] ?? ''));
+          res.writeHead(201, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ id: 1 }));
+          return;
+        }
+        if (req.method === 'PATCH' && path === `/repos/${REPO_FULL_NAME}/pulls/502`) {
+          const body = await readJsonBody(req);
+          closedPrs.push(body);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ number: 502, state: 'closed' }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      try {
+        // Part A: Attempt 2 intake in broker mode WITHOUT githubAppInstallationId or payload.installation
+        const attempt2Payload = makeWorkflowRunWebhook({
+          runId: 9802,
+          runAttempt: 1,
+          headSha: m1Sha,
+          displayTitle: `Pack [loopwright_chain:${chainId0}]`,
+        });
+        delete attempt2Payload['installation'];
+        const attempt2Res = await runGitHubActionEntrypoint({
+          repositoryRoot: repo,
+          taskpackPath: '.loopwright/taskpack.yaml',
+          repositoryFullName: REPO_FULL_NAME,
+          baseRevision: m1Sha,
+          mode: 'candidate',
+          eventName: 'workflow_run',
+          eventPayload: attempt2Payload,
+          runRoot,
+          runId: 'rc-s2-attempt2',
+          allowPrivilegedExecution: true,
+          allowUnisolatedWeb: true,
+          githubApiBaseUrl: apiServer.url,
+          githubAppId: 12345,
+          githubAppPrivateKey: TEST_PRIVATE_KEY_PEM,
+          repositoryId: 42,
+          publicationEndpoint: {
+            id: 'pub-s2',
+            url: 'http://127.0.0.1:1/publish',
+            signingCredentialRef: '${PUB_SIGNING_SECRET}',
+            authCredentialRef: '${PUB_AUTH_TOKEN}',
+          },
+          probeFetch: async (url, init) => await fetch(url, init),
+          delegate: async () => ({ ok: true, detail: 'attempt 2 compiled cleanly' }),
+          env: {
+            OPENAI_API_KEY: 'sk-test-fake',
+            PUB_SIGNING_SECRET: 's2-signing-secret',
+            PUB_AUTH_TOKEN: 's2-auth-token',
+          },
+        });
+        assert.equal(attempt2Res.kind, 'compiled', JSON.stringify(attempt2Res));
+        if (attempt2Res.kind === 'compiled') {
+          assert.equal(attempt2Res.intake.kind, 'run-url');
+          assert.match(attempt2Res.taskpack.registryBytes.toString('utf8'), /attempt=2\/3/);
+        }
+        assert.ok(installLookups >= 1, 'must discover installationId via GET /repos/.../installation');
+        assert.ok(appLookups >= 1, 'must discover appSlug via GET /app');
+        assert.ok(
+          mintedPermissions.every(p => Object.keys(p).length > 0),
+          'must mint scoped broker profiles, never unscoped installation tokens',
+        );
+
+        // Part B: Rerun conclusion=success supersedes open repair PR #502 authored by acme-loopwright[bot]
+        mode = 'supersede';
+        const supersedePayload = makeWorkflowRunWebhook({
+          runId: 9802,
+          runAttempt: 2,
+          headSha: m1Sha,
+          conclusion: 'success',
+          displayTitle: `Pack [loopwright_chain:${chainId0}]`,
+        });
+        delete supersedePayload['installation'];
+        const supersedeRes = await runGitHubActionEntrypoint({
+          repositoryRoot: repo,
+          taskpackPath: '.loopwright/taskpack.yaml',
+          repositoryFullName: REPO_FULL_NAME,
+          baseRevision: m1Sha,
+          mode: 'candidate',
+          eventName: 'workflow_run',
+          eventPayload: supersedePayload,
+          runRoot,
+          runId: 'rc-s2-supersede',
+          allowPrivilegedExecution: true,
+          allowUnisolatedWeb: true,
+          githubApiBaseUrl: apiServer.url,
+          githubAppId: 12345,
+          githubAppPrivateKey: TEST_PRIVATE_KEY_PEM,
+          repositoryId: 42,
+          probeFetch: async (url, init) => await fetch(url, init),
+          env: { OPENAI_API_KEY: 'sk-test-fake' },
+        });
+        assert.equal(supersedeRes.kind, 'no_change', JSON.stringify(supersedeRes));
+        assert.equal(supersededComments.length, 1);
+        assert.equal(closedPrs.length, 1);
+        assert.equal(closedPrs[0]?.['state'], 'closed');
+      } finally {
+        await apiServer.close();
+      }
+    } finally {
+      await makeTreeWritableForCleanup(work).catch(() => undefined);
+      await rm(work, { recursive: true, force: true });
+    }
+  });
+
+  it('15. P3 resilient chain traversal: handles concurrent merge on main AND maintainer human follow-up commits on repair branch while blocking forged trailers', async () => {
+    const rawWork = await mkdtemp(join(tmpdir(), 'lw-rc-p3-'));
+    const work = await realpath(rawWork);
+    const repo = join(work, 'repo');
+    const runRoot = join(work, 'runs');
+    await mkdir(repo, { recursive: true });
+    await mkdir(runRoot, { recursive: true, mode: 0o700 });
+    await chmod(runRoot, 0o700);
+    const tenant: TenantIdentity = {
+      installationId: 77,
+      repositoryId: 42,
+      repositoryFullName: REPO_FULL_NAME,
+      taskpackId: 'runner-repair',
+    };
+    const manifest = buildRepairTaskpackManifest({
+      sandbox: { preferredBackends: ['linux-landlock'], networkMode: 'none' },
+    });
+
+    const m0Sha = '1'.repeat(40);
+    const mOtherSha = '2'.repeat(40); // concurrent unrelated PR merged on main before Attempt 1 was branched
+    const pr1HostSha = '3'.repeat(40); // host-authored repair commit (parent = mOtherSha, Root-Commit = m0Sha)
+    const pr1HumanSha = '4'.repeat(40); // maintainer follow-up commit on top of repair branch (pr.headSha!)
+    const m1Sha = '5'.repeat(40); // squash-merge commit of PR #1 on main
+    const chainId0 = computeRepairChainId(REPO_FULL_NAME, m0Sha, WORKFLOW_PATH);
+
+    let smuggleHumanTrailer = false;
+
+    try {
+      const apiServer = await startHttpServer((req, res) => {
+        const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/commits/${m1Sha}/pulls`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([{
+            number: 601,
+            state: 'closed',
+            merged_at: new Date().toISOString(),
+            title: 'fix: attempt 1',
+            created_at: new Date().toISOString(),
+            head: { ref: `loopwright/repair/${chainId0}/1`, sha: pr1HumanSha, repo: { full_name: REPO_FULL_NAME, fork: false } },
+            base: { ref: TARGET_BRANCH },
+            user: { login: TEST_BOT_NAME },
+          }]));
+          return;
+        }
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/commits/${mOtherSha}/pulls`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([]));
+          return;
+        }
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/commits/${m0Sha}/pulls`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([]));
+          return;
+        }
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/pulls/601/commits`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([
+            {
+              sha: pr1HostSha,
+              parents: [{ sha: mOtherSha }],
+              commit: {
+                committer: { name: TEST_BOT_NAME, email: TEST_BOT_EMAIL },
+                message: [
+                  'fix: attempt 1',
+                  '',
+                  `Loopwright-Repair-Chain: ${chainId0}`,
+                  'Loopwright-Repair-Attempt: 1',
+                  'Loopwright-Failed-Run-Id: 9701',
+                  'Loopwright-Failed-Run-Attempt: 1',
+                  `Loopwright-Failed-Head-Sha: ${m0Sha}`,
+                  `Loopwright-Root-Commit: ${m0Sha}`,
+                  `Loopwright-Workflow-Path: ${WORKFLOW_PATH}`,
+                ].join('\n'),
+              },
+            },
+            {
+              sha: pr1HumanSha,
+              parents: [{ sha: pr1HostSha }],
+              commit: {
+                committer: { name: 'Alice Maintainer', email: 'alice@example.com' },
+                message: smuggleHumanTrailer
+                  ? 'fix: manual tweak\n\nLoopwright-Repair-Attempt: 99\n'
+                  : 'fix: manual tweak on repair branch',
+              },
+            },
+          ]));
+          return;
+        }
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/pulls`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([{
+            number: 601,
+            state: 'closed',
+            merged_at: new Date().toISOString(),
+            title: 'fix: attempt 1',
+            created_at: new Date().toISOString(),
+            head: { ref: `loopwright/repair/${chainId0}/1`, sha: pr1HumanSha, repo: { full_name: REPO_FULL_NAME, fork: false } },
+            base: { ref: TARGET_BRANCH },
+            user: { login: TEST_BOT_NAME },
+          }]));
+          return;
+        }
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/actions/runs/9702/attempts/1/jobs`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ jobs: [{ id: 7701, name: 'build', conclusion: 'failure' }] }));
+          return;
+        }
+        if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/actions/jobs/7701/logs`) {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end('ERROR: second failure after concurrent merge + human commit\n');
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      try {
+        // Legitimate case: concurrent merge M_other + maintainer follow-up commit on PR #601 -> Attempt 2 succeeds!
+        const outcome = await evaluateWorkflowRunRepairIntake({
+          manifest,
+          taskpackPath: '.loopwright/taskpack.yaml',
+          repositoryRoot: repo,
+          runRoot,
+          runId: 'rc-p3-ok',
+          repository: REPO_FULL_NAME,
+          targetBranch: TARGET_BRANCH,
+          tenant,
+          eventPayload: makeWorkflowRunWebhook({
+            runId: 9702,
+            headSha: m1Sha,
+            displayTitle: `Pack [loopwright_chain:${chainId0}]`,
+          }),
+          auth: { kind: 'token', token: 'ghs_p3_token' },
+          sandboxHost: ISOLATED_HOST,
+          apiBaseUrl: apiServer.url,
+          fetchImpl: async (url, init) => await fetch(url, init),
+        });
+        assert.equal(outcome.disposition, 'ready', JSON.stringify(outcome));
+        if (outcome.disposition === 'ready') {
+          assert.equal(outcome.staged.publicationContext.chainId, chainId0);
+          assert.equal(outcome.staged.publicationContext.repairAttempt, 2);
+          assert.equal(outcome.staged.publicationContext.rootCommitSha, m0Sha);
+        }
+
+        // Security negative case: untrusted commit smuggling a Loopwright-Repair-* trailer still triggers tamper!
+        smuggleHumanTrailer = true;
+        const tampered = await evaluateWorkflowRunRepairIntake({
+          manifest,
+          taskpackPath: '.loopwright/taskpack.yaml',
+          repositoryRoot: repo,
+          runRoot,
+          runId: 'rc-p3-tamper',
+          repository: REPO_FULL_NAME,
+          targetBranch: TARGET_BRANCH,
+          tenant,
+          eventPayload: makeWorkflowRunWebhook({
+            runId: 9702,
+            headSha: m1Sha,
+            displayTitle: `Pack [loopwright_chain:${chainId0}]`,
+          }),
+          auth: { kind: 'token', token: 'ghs_p3_token' },
+          sandboxHost: ISOLATED_HOST,
+          apiBaseUrl: apiServer.url,
+          fetchImpl: async (url, init) => await fetch(url, init),
+        });
+        assert.equal(tampered.disposition, 'blocked');
+        if (tampered.disposition === 'blocked') {
+          assert.equal(tampered.reason, 'repair_chain_tamper_detected');
+        }
+      } finally {
+        await apiServer.close();
+      }
+    } finally {
+      await makeTreeWritableForCleanup(work).catch(() => undefined);
+      await rm(work, { recursive: true, force: true });
+    }
+  });
+
+  it('16. P9-github-app: paginates GET /actions/runs/{runId}/jobs across same-origin Link rel="next" past 100 jobs and refuses cross-origin Link', async () => {
+    let crossOriginMode = false;
+    let jobsPageHits = 0;
+
+    const apiServer = await startHttpServer((req, res) => {
+      const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && parsed.pathname === `/repos/${REPO_FULL_NAME}/actions/runs/9601/attempts/1/jobs`) {
+        jobsPageHits += 1;
+        const page = Number(parsed.searchParams.get('page') ?? '1');
+        if (page === 1) {
+          const nextLink = crossOriginMode
+            ? '<https://evil.example/jobs?page=2>; rel="next"'
+            : `<${apiServer.url}/repos/${REPO_FULL_NAME}/actions/runs/9601/attempts/1/jobs?per_page=100&page=2>; rel="next"`;
+          res.writeHead(200, {
+            'content-type': 'application/json',
+            link: nextLink,
+          });
+          const page1Jobs = Array.from({ length: 100 }, (_, idx) => ({
+            id: 1000 + idx,
+            name: `matrix-job-${idx + 1}`,
+            conclusion: 'success',
+          }));
+          res.end(JSON.stringify({ total_count: 105, jobs: page1Jobs }));
+          return;
+        }
+        if (page === 2) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          const page2Jobs = [
+            { id: 1100, name: 'matrix-job-101', conclusion: 'success' },
+            { id: 1101, name: 'matrix-job-102', conclusion: 'success' },
+            { id: 1102, name: 'matrix-job-103', conclusion: 'success' },
+            { id: 1103, name: 'matrix-job-104', conclusion: 'success' },
+            { id: 1104, name: 'matrix-job-105-failed', conclusion: 'failure' },
+          ];
+          res.end(JSON.stringify({ total_count: 105, jobs: page2Jobs }));
+          return;
+        }
+      }
+      if (req.method === 'GET' && parsed.pathname === `/repos/${REPO_FULL_NAME}/actions/jobs/1104/logs`) {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end('ERROR: failure in job 105 on page 2\n');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const downloaded = await downloadWorkflowJobLogTail({
+        repository: REPO_FULL_NAME,
+        workflowRunId: 9601,
+        runAttempt: 1,
+        auth: { kind: 'token', token: 'ghs_page_token' },
+        apiBaseUrl: apiServer.url,
+        fetchImpl: async (url, init) => await fetch(url, init),
+      });
+      assert.equal(jobsPageHits, 2);
+      assert.equal(downloaded.jobId, 1104);
+      assert.equal(downloaded.jobName, 'matrix-job-105-failed');
+      assert.match(downloaded.rawTailText, /failure in job 105 on page 2/);
+
+      crossOriginMode = true;
+      await assert.rejects(
+        () => downloadWorkflowJobLogTail({
+          repository: REPO_FULL_NAME,
+          workflowRunId: 9601,
+          runAttempt: 1,
+          auth: { kind: 'token', token: 'ghs_page_token' },
+          apiBaseUrl: apiServer.url,
+          fetchImpl: async (url, init) => await fetch(url, init),
+        }),
+        (err: unknown) => err instanceof Error && 'code' in err && err.code === 'TASKPACK_SCOPE_VIOLATION',
+      );
+    } finally {
+      await apiServer.close();
     }
   });
 });

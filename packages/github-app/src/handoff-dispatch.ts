@@ -32,7 +32,7 @@ const HANDOFF_INPUT_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
 const SAFE_GIT_REF_PATTERN = /^[A-Za-z0-9_./@^~{}-]{1,256}$/;
 const SAFE_CHAIN_ID_PATTERN = /^[A-Za-z0-9._-]{1,256}$/;
 
-export type WorkflowDispatchHandoffStatus = 'dispatched' | 'unknown' | 'failed';
+export type WorkflowDispatchHandoffStatus = 'dispatched' | 'deduplicated' | 'unknown' | 'failed';
 
 /** Alias for `@loopwright/taskpack`'s resolved suite handoff plan. */
 export type ResolvedSuiteHandoffPlan = SuiteHandoffPlan;
@@ -544,9 +544,38 @@ export async function dispatchSuiteHandoffs(
     });
   }
 
+  const scrubAndValidateTargets = (
+    targets: readonly PreparedDispatchTarget[],
+  ): readonly PreparedDispatchTarget[] => targets.map(target => {
+    const scrubbedPayloads: Readonly<Record<string, string>>[] = [];
+    for (const rawPayload of target.payloads) {
+      const scrubbedInputs: Record<string, string> = {};
+      for (const [key, val] of Object.entries(rawPayload)) {
+        const scrubbedVal = scrubText(val);
+        if (scrubbedVal.length > MAX_WORKFLOW_DISPATCH_INPUT_VALUE_CHARS) {
+          throw new GitHubAppError(
+            'ACTION_INPUT_INVALID',
+            `scrubbed workflow_dispatch input "${key}" exceeds ${MAX_WORKFLOW_DISPATCH_INPUT_VALUE_CHARS} characters`,
+            `/handoffs/${target.handoffId}/inputs/${key}`,
+          );
+        }
+        scrubbedInputs[key] = scrubbedVal;
+      }
+      scrubbedPayloads.push(Object.freeze(scrubbedInputs));
+    }
+    return {
+      ...target,
+      payloads: Object.freeze(scrubbedPayloads),
+    };
+  });
+
+  // Pre-validate post-scrub input lengths BEFORE minting tokens or making any HTTP dispatch call
+  // so mid-loop errors never discard earlier 204 dispatch receipts.
+  let validatedTargets = scrubAndValidateTargets(preparedTargets);
+
   const nowFn = options.now ?? (() => new Date());
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
-  const needsNetworkDispatch = preparedTargets.some(target => target.payloads.length > 0);
+  const needsNetworkDispatch = validatedTargets.some(target => target.payloads.length > 0);
 
   let bearerToken: string | undefined;
   if (needsNetworkDispatch) {
@@ -563,6 +592,8 @@ export async function dispatchSuiteHandoffs(
         }
         throw new GitHubAppError('TOKEN_BROKER_CONFIG_INVALID', safeMessage, '/auth');
       }
+      // Re-scrub with the newly registered minted token BEFORE any HTTP dispatch.
+      validatedTargets = scrubAndValidateTargets(validatedTargets);
     } else {
       bearerToken = options.auth.token;
     }
@@ -570,7 +601,7 @@ export async function dispatchSuiteHandoffs(
 
   const receipts: WorkflowDispatchHandoffReceipt[] = [];
 
-  for (const target of preparedTargets) {
+  for (const target of validatedTargets) {
     if (target.payloads.length === 0) {
       receipts.push(Object.freeze({
         version: WORKFLOW_DISPATCH_HANDOFF_RECEIPT_VERSION,
@@ -598,21 +629,7 @@ export async function dispatchSuiteHandoffs(
     let lastHttpStatus: number | null = null;
     let reason = 'dispatched';
 
-    for (const rawPayload of target.payloads) {
-      // Scrub every dispatched input value with the active scrubbers (including minted token) and enforce length ceiling.
-      const scrubbedInputs: Record<string, string> = {};
-      for (const [key, val] of Object.entries(rawPayload)) {
-        const scrubbedVal = scrubText(val);
-        if (scrubbedVal.length > MAX_WORKFLOW_DISPATCH_INPUT_VALUE_CHARS) {
-          throw new GitHubAppError(
-            'ACTION_INPUT_INVALID',
-            `scrubbed workflow_dispatch input "${key}" exceeds ${MAX_WORKFLOW_DISPATCH_INPUT_VALUE_CHARS} characters`,
-            `/handoffs/${target.handoffId}/inputs/${key}`,
-          );
-        }
-        scrubbedInputs[key] = scrubbedVal;
-      }
-
+    for (const scrubbedInputs of target.payloads) {
       const timeoutSignal = AbortSignal.timeout(timeoutMs);
       const signal = options.signal !== undefined
         ? AbortSignal.any([options.signal, timeoutSignal])

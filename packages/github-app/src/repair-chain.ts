@@ -622,6 +622,45 @@ interface GitHubApiJsonResult {
   readonly data: unknown;
   readonly detail: string;
   readonly kind: 'ok' | 'http_4xx' | 'http_5xx' | 'redirect' | 'network';
+  readonly linkHeader?: string | null | undefined;
+}
+
+const MAX_WORKFLOW_JOBS_PAGES = 10;
+const MAX_WORKFLOW_JOBS_TOTAL = 1_000;
+const MAX_LINK_HEADER_URL_CHARS = 2_048;
+const RESERVED_REPAIR_TRAILER_LINE_PATTERN = /^\s*Loopwright-(?:Repair|Failed|Root|Workflow)[A-Za-z0-9-]*\s*:/im;
+
+function parseNextSameOriginLinkHeader(
+  linkHeader: string | null | undefined,
+  expectedOrigin: string,
+): { readonly ok: true; readonly nextUrl: string | null } | { readonly ok: false; readonly detail: string } {
+  if (linkHeader === null || linkHeader === undefined || linkHeader.trim().length === 0) {
+    return { ok: true, nextUrl: null };
+  }
+  for (const part of linkHeader.split(',')) {
+    const match = /^\s*<([^>]+)>\s*(.*)$/.exec(part);
+    if (match === null) continue;
+    const rawUrl = match[1]!;
+    const params = match[2]!;
+    if (!/;\s*rel=(?:"next"|next)(?:\s*;|\s*$)/i.test(params)) continue;
+    if (rawUrl.length > MAX_LINK_HEADER_URL_CHARS || /[\r\n\0]/.test(rawUrl)) {
+      return { ok: false, detail: 'malformed pagination Link header URL' };
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl, expectedOrigin);
+    } catch {
+      return { ok: false, detail: 'malformed pagination Link header URL' };
+    }
+    if (parsed.username !== '' || parsed.password !== '') {
+      return { ok: false, detail: 'pagination Link header URL must not embed credentials' };
+    }
+    if (parsed.origin !== expectedOrigin) {
+      return { ok: false, detail: 'refused cross-origin pagination Link header' };
+    }
+    return { ok: true, nextUrl: parsed.toString() };
+  }
+  return { ok: true, nextUrl: null };
 }
 
 async function fetchGitHubApiJson(options: {
@@ -693,7 +732,14 @@ async function fetchGitHubApiJson(options: {
         kind: 'network',
       };
     }
-    return { ok: true, status: response.status, data: parsed, detail: '', kind: 'ok' };
+    return {
+      ok: true,
+      status: response.status,
+      data: parsed,
+      detail: '',
+      kind: 'ok',
+      linkHeader: response.headers.get('link'),
+    };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     return {
@@ -786,7 +832,7 @@ export function assertWorkflowRepairSandboxPosture(
     if (!(manifestAllowed && hostAllowed)) {
       throw new GitHubAppError(
         'SANDBOX_CAPABILITY_INSUFFICIENT',
-        `workflow_run repairChain execution requires a sandbox backend enforcing networkIsolation (networkMode != "allow-outbound"); negotiated "${negotiated.backendId}" (networkMode="${negotiated.networkMode}") lacks outbound network isolation and dual-key allowUnisolatedWeb unlock is not enabled`,
+        `workflow_run repairChain execution requires a sandbox backend enforcing networkIsolation (networkMode != "allow-outbound"); negotiated "${negotiated.backendId}" (networkMode="${negotiated.networkMode}") lacks outbound network isolation and dual-key host authorization (allowPrivileged and allowUnisolatedWeb) is not enabled`,
         '/spec/repairChain',
       );
     }
@@ -1007,6 +1053,36 @@ function isTrustedCommitterIdentity(
   return false;
 }
 
+function parseGitHubCommitSummaryRecord(raw: unknown, fallbackSha?: string): GitHubCommitSummary | null {
+  if (!isPlainOrNullProtoRecord(raw)) return null;
+  const rawSha = typeof raw['sha'] === 'string' && COMMIT_SHA_PATTERN.test(raw['sha'])
+    ? raw['sha'].toLowerCase()
+    : fallbackSha;
+  if (rawSha === undefined || !COMMIT_SHA_PATTERN.test(rawSha)) return null;
+  const commitObj = isPlainOrNullProtoRecord(raw['commit']) ? raw['commit'] : null;
+  const committerObj = commitObj !== null && isPlainOrNullProtoRecord(commitObj['committer'])
+    ? commitObj['committer']
+    : null;
+  const committerName = typeof committerObj?.['name'] === 'string' ? committerObj['name'] : '';
+  const committerEmail = typeof committerObj?.['email'] === 'string' ? committerObj['email'] : '';
+  const message = typeof commitObj?.['message'] === 'string' ? commitObj['message'] : '';
+  let parentSha: string | null = null;
+  const parents = raw['parents'];
+  if (Array.isArray(parents) && parents.length > 0 && isPlainOrNullProtoRecord(parents[0])) {
+    const pSha = parents[0]['sha'];
+    if (typeof pSha === 'string' && COMMIT_SHA_PATTERN.test(pSha)) {
+      parentSha = pSha.toLowerCase();
+    }
+  }
+  return Object.freeze({
+    sha: rawSha,
+    committerName,
+    committerEmail,
+    message,
+    parentSha,
+  });
+}
+
 class GitHubRepairApiClient {
   readonly #baseUrl: string;
   readonly #owner: string;
@@ -1018,6 +1094,7 @@ class GitHubRepairApiClient {
   readonly #scrub: (text: string) => string;
   readonly #commitCache = new Map<string, GitHubCommitSummary>();
   readonly #commitPullsCache = new Map<string, readonly RawGitHubPullRequest[]>();
+  readonly #pullCommitsCache = new Map<number, readonly GitHubCommitSummary[] | null>();
 
   constructor(options: {
     readonly baseUrl: string;
@@ -1052,30 +1129,46 @@ class GitHubRepairApiClient {
     if (!res.ok || !isPlainOrNullProtoRecord(res.data)) {
       throw new GitHubAppError('ACTION_INPUT_INVALID', `failed to fetch commit ${normalizedSha}: ${res.detail}`);
     }
-    const commitObj = isPlainOrNullProtoRecord(res.data['commit']) ? res.data['commit'] : null;
-    const committerObj = commitObj !== null && isPlainOrNullProtoRecord(commitObj['committer'])
-      ? commitObj['committer']
-      : null;
-    const committerName = typeof committerObj?.['name'] === 'string' ? committerObj['name'] : '';
-    const committerEmail = typeof committerObj?.['email'] === 'string' ? committerObj['email'] : '';
-    const message = typeof commitObj?.['message'] === 'string' ? commitObj['message'] : '';
-    let parentSha: string | null = null;
-    const parents = res.data['parents'];
-    if (Array.isArray(parents) && parents.length > 0 && isPlainOrNullProtoRecord(parents[0])) {
-      const pSha = parents[0]['sha'];
-      if (typeof pSha === 'string' && COMMIT_SHA_PATTERN.test(pSha)) {
-        parentSha = pSha.toLowerCase();
-      }
+    const summary = parseGitHubCommitSummaryRecord(res.data, normalizedSha);
+    if (summary === null) {
+      throw new GitHubAppError('ACTION_INPUT_INVALID', `invalid commit payload for ${normalizedSha}`);
     }
-    const summary: GitHubCommitSummary = Object.freeze({
-      sha: normalizedSha,
-      committerName,
-      committerEmail,
-      message,
-      parentSha,
-    });
     this.#commitCache.set(normalizedSha, summary);
     return summary;
+  }
+
+  async fetchPullCommits(prNumber: number): Promise<readonly GitHubCommitSummary[] | null> {
+    if (this.#pullCommitsCache.has(prNumber)) {
+      return this.#pullCommitsCache.get(prNumber) ?? null;
+    }
+    const res = await fetchGitHubApiJson({
+      url: `${this.#baseUrl}/repos/${this.#owner}/${this.#repo}/pulls/${prNumber}/commits?per_page=100`,
+      token: this.#token,
+      fetchImpl: this.#fetchImpl,
+      timeoutMs: this.#timeoutMs,
+      scrub: this.#scrub,
+    });
+    if (!res.ok) {
+      if (res.status === 404) {
+        this.#pullCommitsCache.set(prNumber, null);
+        return null;
+      }
+      throw new GitHubAppError('ACTION_INPUT_INVALID', `failed to list commits for pull request #${prNumber}: ${res.detail}`);
+    }
+    if (!Array.isArray(res.data)) {
+      throw new GitHubAppError('ACTION_INPUT_INVALID', `pull request #${prNumber} commits response must be an array`);
+    }
+    const commits: GitHubCommitSummary[] = [];
+    for (const item of res.data) {
+      const parsed = parseGitHubCommitSummaryRecord(item);
+      if (parsed !== null) {
+        this.#commitCache.set(parsed.sha, parsed);
+        commits.push(parsed);
+      }
+    }
+    const frozen = Object.freeze(commits);
+    this.#pullCommitsCache.set(prNumber, frozen);
+    return frozen;
   }
 
   async fetchCommitPulls(sha: string): Promise<readonly RawGitHubPullRequest[]> {
@@ -1178,13 +1271,61 @@ async function verifyCandidateRepairPullRequest(
     return null;
   }
 
-  const commit = await client.fetchCommit(pr.headSha);
-  if (!isTrustedCommitterIdentity(commit.committerName, commit.committerEmail, allowedLogins, trustedIdentities)) {
-    return null;
+  let verifiedCommit: GitHubCommitSummary | null = null;
+  let verifiedTrailers: HostRepairCommitTrailers | null = null;
+
+  const prCommits = await client.fetchPullCommits(pr.number);
+  if (prCommits !== null) {
+    if (prCommits.length === 0) return null;
+    for (const candidateCommit of prCommits) {
+      const isTrusted = isTrustedCommitterIdentity(
+        candidateCommit.committerName,
+        candidateCommit.committerEmail,
+        allowedLogins,
+        trustedIdentities,
+      );
+      if (!isTrusted) {
+        if (RESERVED_REPAIR_TRAILER_LINE_PATTERN.test(candidateCommit.message)) {
+          return null;
+        }
+        continue;
+      }
+      const parsedTrailers = parseRepairCommitTrailers(candidateCommit.message, branchChainId, branchAttempt);
+      if (parsedTrailers === null) continue;
+      // When a human follow-up commit sits on top of the host-authored repair commit (so candidateCommit !== pr.headSha),
+      // require Loopwright-Root-Commit in addition to Loopwright-Repair-Chain and Loopwright-Repair-Attempt.
+      if (candidateCommit.sha !== pr.headSha && parsedTrailers.rootCommitSha === null) {
+        continue;
+      }
+      if (verifiedTrailers !== null) {
+        if (
+          verifiedTrailers.chainId !== parsedTrailers.chainId
+          || verifiedTrailers.repairAttempt !== parsedTrailers.repairAttempt
+          || (
+            verifiedTrailers.rootCommitSha !== null
+            && parsedTrailers.rootCommitSha !== null
+            && verifiedTrailers.rootCommitSha !== parsedTrailers.rootCommitSha
+          )
+        ) {
+          return null;
+        }
+      }
+      verifiedCommit = candidateCommit;
+      verifiedTrailers = parsedTrailers;
+    }
+  } else {
+    const commit = await client.fetchCommit(pr.headSha);
+    if (!isTrustedCommitterIdentity(commit.committerName, commit.committerEmail, allowedLogins, trustedIdentities)) {
+      return null;
+    }
+    const trailers = parseRepairCommitTrailers(commit.message, branchChainId, branchAttempt);
+    if (trailers !== null) {
+      verifiedCommit = commit;
+      verifiedTrailers = trailers;
+    }
   }
 
-  const trailers = parseRepairCommitTrailers(commit.message, branchChainId, branchAttempt);
-  if (trailers === null) return null;
+  if (verifiedCommit === null || verifiedTrailers === null) return null;
 
   const state: 'open' | 'closed' | 'merged' = pr.mergedAt !== null
     ? 'merged'
@@ -1196,13 +1337,13 @@ async function verifyCandidateRepairPullRequest(
     branchName: pr.headRef,
     headSha: pr.headSha,
     baseRef: pr.baseRef,
-    parentCommitSha: commit.parentSha,
+    parentCommitSha: verifiedCommit.parentSha,
     title: pr.title,
     htmlUrl: pr.htmlUrl,
     createdAtMs: pr.createdAtMs,
     createdAtIso: pr.createdAtIso,
     mergedAtIso: pr.mergedAt,
-    trailers,
+    trailers: verifiedTrailers,
   });
 }
 
@@ -1485,18 +1626,20 @@ export async function downloadWorkflowJobLogTail(
   const deadline = createDeadlineSignal(timeoutMs, options.signal);
 
   try {
+    const baseOrigin = new URL(baseUrl).origin;
     const attemptJobsUrl = `${baseUrl}/repos/${owner}/${repo}/actions/runs/${options.workflowRunId}/attempts/${options.runAttempt}/jobs?per_page=100`;
+    let currentJobsUrl: string | null = attemptJobsUrl;
     let jobsRes = await fetchGitHubApiJson({
-      url: attemptJobsUrl,
+      url: currentJobsUrl,
       token,
       fetchImpl,
       timeoutMs: Math.max(1, deadline.remainingMs()),
       scrub,
     });
     if (!jobsRes.ok && jobsRes.status === 404) {
-      const latestJobsUrl = `${baseUrl}/repos/${owner}/${repo}/actions/runs/${options.workflowRunId}/jobs?filter=latest&per_page=100`;
+      currentJobsUrl = `${baseUrl}/repos/${owner}/${repo}/actions/runs/${options.workflowRunId}/jobs?filter=latest&per_page=100`;
       jobsRes = await fetchGitHubApiJson({
-        url: latestJobsUrl,
+        url: currentJobsUrl,
         token,
         fetchImpl,
         timeoutMs: Math.max(1, deadline.remainingMs()),
@@ -1507,7 +1650,42 @@ export async function downloadWorkflowJobLogTail(
       throw new GitHubAppError('ACTION_INPUT_INVALID', `failed to list workflow run jobs: ${jobsRes.detail}`);
     }
 
-    const failedJob = selectPrimaryFailedJob(jobsRes.data);
+    const allJobs: unknown[] = [];
+    const visitedJobUrls = new Set<string>([currentJobsUrl]);
+    let pageCount = 0;
+
+    while (true) {
+      pageCount += 1;
+      if (isPlainOrNullProtoRecord(jobsRes.data) && Array.isArray(jobsRes.data['jobs'])) {
+        for (const item of jobsRes.data['jobs']) {
+          if (allJobs.length >= MAX_WORKFLOW_JOBS_TOTAL) break;
+          allJobs.push(item);
+        }
+      }
+      if (pageCount >= MAX_WORKFLOW_JOBS_PAGES || allJobs.length >= MAX_WORKFLOW_JOBS_TOTAL) {
+        break;
+      }
+      const nextLink = parseNextSameOriginLinkHeader(jobsRes.linkHeader, baseOrigin);
+      if (!nextLink.ok) {
+        throw new GitHubAppError('TASKPACK_SCOPE_VIOLATION', scrub(nextLink.detail));
+      }
+      if (nextLink.nextUrl === null || visitedJobUrls.has(nextLink.nextUrl)) {
+        break;
+      }
+      visitedJobUrls.add(nextLink.nextUrl);
+      jobsRes = await fetchGitHubApiJson({
+        url: nextLink.nextUrl,
+        token,
+        fetchImpl,
+        timeoutMs: Math.max(1, deadline.remainingMs()),
+        scrub,
+      });
+      if (!jobsRes.ok) {
+        throw new GitHubAppError('ACTION_INPUT_INVALID', `failed to list workflow run jobs: ${jobsRes.detail}`);
+      }
+    }
+
+    const failedJob = selectPrimaryFailedJob({ jobs: allJobs });
     if (failedJob === null) {
       throw new GitHubAppError(
         'ACTION_INPUT_INVALID',
@@ -2399,16 +2577,31 @@ export async function evaluateWorkflowRunRepairIntake(
     let rootCommitSha = cursorSha;
     let walkChainId: string | undefined;
     let prevHopAttempt = Number.POSITIVE_INFINITY;
+    let lastHopFailedHeadSha: string | null = null;
     const ancestorChainPrs: VerifiedRepairPullRequestRecord[] = [];
     const seenShas = new Set<string>();
     let reachedRoot = false;
 
     for (let hop = 0; hop < MAX_REPAIR_CHAIN_WALK_HOPS; hop += 1) {
-      const pullsForCursor = await client.fetchCommitPulls(cursorSha);
-      const candidateRepairPulls = pullsForCursor.filter(
+      let pullsForCursor = await client.fetchCommitPulls(cursorSha);
+      let candidateRepairPulls = pullsForCursor.filter(
         pr => pr.headRef.startsWith(repairChain.branchPrefix)
           && (pr.mergedAt !== null || pr.headSha === cursorSha),
       );
+      if (
+        candidateRepairPulls.length === 0
+        && lastHopFailedHeadSha !== null
+        && lastHopFailedHeadSha !== cursorSha
+        && !seenShas.has(lastHopFailedHeadSha)
+      ) {
+        seenShas.add(cursorSha);
+        cursorSha = lastHopFailedHeadSha;
+        pullsForCursor = await client.fetchCommitPulls(cursorSha);
+        candidateRepairPulls = pullsForCursor.filter(
+          pr => pr.headRef.startsWith(repairChain.branchPrefix)
+            && (pr.mergedAt !== null || pr.headSha === cursorSha),
+        );
+      }
       if (candidateRepairPulls.length === 0) {
         rootCommitSha = cursorSha;
         reachedRoot = true;
@@ -2467,6 +2660,7 @@ export async function evaluateWorkflowRunRepairIntake(
       }
       walkChainId ??= hopPr.trailers.chainId;
       prevHopAttempt = hopPr.trailers.repairAttempt;
+      lastHopFailedHeadSha = hopPr.trailers.failedHeadSha;
       ancestorChainPrs.push(hopPr);
 
       if (hopPr.parentCommitSha === null || seenShas.has(hopPr.parentCommitSha)) {
@@ -2488,6 +2682,26 @@ export async function evaluateWorkflowRunRepairIntake(
         reason: 'repair_chain_tamper_detected',
         detail: `repair chain ancestor walk exceeded ${MAX_REPAIR_CHAIN_WALK_HOPS} hops without reaching root commit`,
       };
+    }
+
+    // Anchor chain identity on verified host-authored Loopwright-Root-Commit trailers when present
+    // so concurrent merges on main (moving parentCommitSha past workflow_run.head_sha) do not false-positive.
+    const verifiedRootCommits = new Set<string>();
+    for (const ancPr of ancestorChainPrs) {
+      if (ancPr.trailers.rootCommitSha !== null) {
+        verifiedRootCommits.add(ancPr.trailers.rootCommitSha);
+      }
+    }
+    if (verifiedRootCommits.size > 1) {
+      return {
+        disposition: 'blocked',
+        code: 'TASKPACK_SCOPE_VIOLATION',
+        reason: 'repair_chain_tamper_detected',
+        detail: scrub('ancestor repair PRs disagree on Loopwright-Root-Commit'),
+      };
+    }
+    if (verifiedRootCommits.size === 1) {
+      rootCommitSha = verifiedRootCommits.values().next().value!;
     }
 
     // Step 2: Cryptographically bind rootCommitSha <-> authoritativeChainId.

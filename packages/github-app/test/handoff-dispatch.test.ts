@@ -692,4 +692,68 @@ describe('dispatchSuiteHandoffs (T8b)', () => {
       await closeServer(server);
     }
   });
+
+  it('S6: pre-validates post-scrub input lengths BEFORE minting tokens or dispatching any HTTP call', async () => {
+    let httpCalls = 0;
+    let mintCalls = 0;
+    const broker = new InstallationTokenBroker({
+      appId: 999,
+      privateKeyPem: PRIVATE_KEY_PEM,
+      nowSeconds: () => NOW,
+      transport: {
+        createInstallationToken: async () => {
+          mintCalls += 1;
+          return { token: `ghs_${'s'.repeat(28)}`, expiresAtMs: (NOW + 3_600) * 1000 };
+        },
+      },
+    });
+    const { server, baseUrl } = await startServer((_req, res) => {
+      httpCalls += 1;
+      res.writeHead(204);
+      res.end();
+    });
+
+    try {
+      const scrubber = new SecretScrubber();
+      // Register a short secret (6 chars) so replacing it with "[REDACTED]" (10 chars) expands
+      // a 255-char value to 259 chars (> 256 limit) on slice #2 while slice #1 is short and valid.
+      const shortSecret = 'sec123';
+      scrubber.register(shortSecret);
+      const nearLimitWithSecret = `${'a'.repeat(249)}${shortSecret}`; // raw length 255 <= 256; scrubbed length 259 > 256
+
+      await assert.rejects(
+        () => dispatchSuiteHandoffs({
+          repository: REPO,
+          handoffs: [
+            makePlan({
+              handoffId: 'pack-ok-first',
+              slices: [{ backend: 'vllm', arch: 'amd64' }],
+            }),
+            makePlan({
+              handoffId: 'pack-oversized-after-scrub',
+              staticInputs: { note: nearLimitWithSecret },
+              slices: [{ backend: 'sglang', arch: 'arm64' }],
+            }),
+          ],
+          prNumber: 32,
+          mergeCommitSha: MERGE_SHA,
+          auth: { kind: 'broker', broker, tenant: TENANT },
+          apiBaseUrl: baseUrl,
+          scrubber,
+          now: () => new Date(FIXED_ISO),
+        }),
+        (err: unknown) => {
+          assert.ok(err instanceof GitHubAppError);
+          assert.equal(err.code, 'ACTION_INPUT_INVALID');
+          assert.match(err.message, /exceeds 256 characters/);
+          return true;
+        },
+      );
+
+      assert.equal(mintCalls, 0, 'must not mint broker token when post-scrub input length exceeds 256');
+      assert.equal(httpCalls, 0, 'must not dispatch target #1 before validating target #2 post-scrub length');
+    } finally {
+      await closeServer(server);
+    }
+  });
 });
