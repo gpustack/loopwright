@@ -14,6 +14,7 @@ export type { GateVerdict } from './gate.js';
 export {
   signBenchmarkVerdict,
   verifyBenchmarkSignature,
+  verifyBenchmarkVerdictSignature,
   checkedBenchmarkVerdict,
   checkedBenchmarkCandidateArtifacts,
   sealBenchmarkBaseTreeBundle,
@@ -21,6 +22,7 @@ export {
   LWTREE01_MAGIC,
   BENCHMARK_REQUEST_BYTES,
   BENCHMARK_RESPONSE_BYTES,
+  MAX_RECEIPT_FILE_BYTES,
   BENCHMARK_OUTPUT_BYTES,
 } from './benchmark-gate.js';
 export type {
@@ -31,6 +33,7 @@ export type {
   BenchmarkCandidateArtifacts,
   BenchmarkRequest,
   BenchmarkVerdict,
+  SignedBenchmarkVerdictReceipt,
 } from './benchmark-gate.js';
 export { CONTROLLER_CLEANUP_STATES } from './finalize.js';
 export type { ControllerIncident } from './finalize.js';
