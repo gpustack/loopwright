@@ -23,7 +23,9 @@ import {
   isPlainRecord,
   listTreeEntriesAtRevision,
   MAX_REASON_CODEPOINTS,
+  MAX_REPAIR_CHAIN_ITERATIONS_CEILING,
   normalizeCandidateRelativePath,
+  parseYamlDocument,
   removePathsFromIndex,
   resolveGitExecutable,
   SAFE_BRANCH_PATTERN,
@@ -35,6 +37,7 @@ import {
   validateGitRemoteSource,
   verifyBaseTreeAnchor,
   verifyCandidateBaselinePrePublication,
+  WORKFLOW_FILE_PATH_PATTERN,
   type CarryDeltaEntry,
   type GitCommitIdentity,
   type HostPublicationEndpointPlan,
@@ -43,6 +46,38 @@ import {
   type ManagedPullRequestInfo,
 } from '@loopwright/taskpack';
 import { GitHubAppError } from './types.js';
+
+export const FORBIDDEN_AGENT_REPAIR_CHAIN_KEYS: ReadonlySet<string> = new Set([
+  'repairChain',
+  'repair_chain',
+  'repairAttempt',
+  'repair_attempt',
+  'chainId',
+  'chain_id',
+  'loopwrightChain',
+  'loopwright_chain',
+  'maxRepairIterations',
+  'max_repair_iterations',
+  'maxRepairPrsPer24h',
+  'max_repair_prs_per_24h',
+  'failedWorkflowRunId',
+  'failed_workflow_run_id',
+  'failedRunAttempt',
+  'failed_run_attempt',
+  'rootMergeCommitSha',
+  'root_merge_commit_sha',
+]);
+
+export interface HostRepairChainPublicationContext {
+  readonly chainId: string;
+  readonly repairAttempt: number;
+  readonly branchPrefix: string;
+  readonly failedWorkflowRunId: number;
+  readonly failedRunAttempt: number;
+  readonly failedHeadSha: string;
+  readonly rootCommitSha: string;
+  readonly workflowPath: string;
+}
 
 export interface NativePullRequestPublisherOptions {
   readonly runRoot: string;
@@ -53,6 +88,7 @@ export interface NativePullRequestPublisherOptions {
   readonly proposalPath?: string | undefined;
   readonly titleTemplate?: string | undefined;
   readonly openManagedPr?: ManagedPullRequestInfo | null | undefined;
+  readonly repairChain?: HostRepairChainPublicationContext | undefined;
   readonly remoteUrl?: string | undefined;
   readonly apiBaseUrl?: string | undefined;
   readonly gitWriteToken?: string | undefined;
@@ -87,6 +123,201 @@ const CAS_STREAM_CHUNK_BYTES = 1_048_576; // 1 MiB
 const MAX_REQUEST_BODY_BYTES = 262_144;
 const LOCAL_GATE_HTTP_HEADERS_TIMEOUT_MS = 60_000;
 const MAX_PROPOSAL_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_AUTHORITY_WALK_DEPTH = 32;
+const MAX_AUTHORITY_WALK_NODES = 10_000;
+const REPAIR_CHAIN_HEX_PATTERN = /^[0-9a-f]{16}$/;
+const RESERVED_REPAIR_TRAILER_LINE_PATTERN = /^\s*Loopwright-(?:Repair|Failed|Root|Workflow)[A-Za-z0-9-]*\s*:/i;
+
+function isValidRepairBranchPrefix(bp: unknown): bp is string {
+  if (typeof bp !== 'string' || bp.length < 2 || bp.length > 64) return false;
+  if (!bp.endsWith('/') || bp.includes('//') || bp.startsWith('/')) return false;
+  const trimmed = bp.replace(/\/$/, '');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}$/.test(trimmed)) return false;
+  const segments = trimmed.split('/');
+  return !segments.some(seg => seg.length === 0 || seg === '.' || seg === '..' || seg.startsWith('.') || seg.endsWith('.lock'));
+}
+
+function validateHostRepairChainPublicationContext(
+  ctx: HostRepairChainPublicationContext,
+  openManagedPr: ManagedPullRequestInfo | null | undefined,
+): HostRepairChainPublicationContext {
+  if (!isPlainRecord(ctx)) {
+    throw new GitHubAppError('ACTION_INPUT_INVALID', 'repairChain publication context must be a plain object');
+  }
+  if (openManagedPr !== undefined && openManagedPr !== null) {
+    throw new GitHubAppError('ACTION_INPUT_INVALID', 'repairChain publication must not reuse an openManagedPr');
+  }
+  if (typeof ctx.chainId !== 'string' || !REPAIR_CHAIN_HEX_PATTERN.test(ctx.chainId)) {
+    throw new GitHubAppError('ACTION_INPUT_INVALID', `invalid repairChain.chainId "${String(ctx.chainId)}"`);
+  }
+  if (
+    typeof ctx.repairAttempt !== 'number'
+    || !Number.isSafeInteger(ctx.repairAttempt)
+    || ctx.repairAttempt < 1
+    || ctx.repairAttempt > MAX_REPAIR_CHAIN_ITERATIONS_CEILING
+  ) {
+    throw new GitHubAppError(
+      'ACTION_INPUT_INVALID',
+      `repairChain.repairAttempt must be an integer within 1..${MAX_REPAIR_CHAIN_ITERATIONS_CEILING}`,
+    );
+  }
+  if (!isValidRepairBranchPrefix(ctx.branchPrefix)) {
+    throw new GitHubAppError(
+      'ACTION_INPUT_INVALID',
+      `repairChain.branchPrefix "${String(ctx.branchPrefix)}" must be a valid slash-terminated git branch prefix`,
+    );
+  }
+  const branchName = `${ctx.branchPrefix}${ctx.chainId}/${ctx.repairAttempt}`;
+  if (!SAFE_BRANCH_PATTERN.test(branchName) || branchName.includes('..') || branchName.startsWith('-')) {
+    throw new GitHubAppError('ACTION_INPUT_INVALID', `unsafe repairChain branch name "${branchName}"`);
+  }
+  if (
+    typeof ctx.failedWorkflowRunId !== 'number'
+    || !Number.isSafeInteger(ctx.failedWorkflowRunId)
+    || ctx.failedWorkflowRunId <= 0
+  ) {
+    throw new GitHubAppError('ACTION_INPUT_INVALID', 'repairChain.failedWorkflowRunId must be a positive integer');
+  }
+  if (
+    typeof ctx.failedRunAttempt !== 'number'
+    || !Number.isSafeInteger(ctx.failedRunAttempt)
+    || ctx.failedRunAttempt <= 0
+  ) {
+    throw new GitHubAppError('ACTION_INPUT_INVALID', 'repairChain.failedRunAttempt must be a positive integer');
+  }
+  if (typeof ctx.failedHeadSha !== 'string' || !COMMIT_SHA_PATTERN.test(ctx.failedHeadSha)) {
+    throw new GitHubAppError('ACTION_INPUT_INVALID', 'repairChain.failedHeadSha must be a 40-hex commit SHA');
+  }
+  if (typeof ctx.rootCommitSha !== 'string' || !COMMIT_SHA_PATTERN.test(ctx.rootCommitSha)) {
+    throw new GitHubAppError('ACTION_INPUT_INVALID', 'repairChain.rootCommitSha must be a 40-hex commit SHA');
+  }
+  if (typeof ctx.workflowPath !== 'string' || !WORKFLOW_FILE_PATH_PATTERN.test(ctx.workflowPath)) {
+    throw new GitHubAppError(
+      'ACTION_INPUT_INVALID',
+      'repairChain.workflowPath must match .github/workflows/<file>.yml|yaml',
+    );
+  }
+  return Object.freeze({
+    chainId: ctx.chainId,
+    repairAttempt: ctx.repairAttempt,
+    branchPrefix: ctx.branchPrefix,
+    failedWorkflowRunId: ctx.failedWorkflowRunId,
+    failedRunAttempt: ctx.failedRunAttempt,
+    failedHeadSha: ctx.failedHeadSha.toLowerCase(),
+    rootCommitSha: ctx.rootCommitSha.toLowerCase(),
+    workflowPath: ctx.workflowPath,
+  });
+}
+
+function shouldInspectRepairAuthorityFile(
+  fileName: string,
+  cleanProposalPath: string | undefined,
+): boolean {
+  const isProposalPath = cleanProposalPath !== undefined && fileName === cleanProposalPath;
+  const isProposalFilename = /(?:^|\/)proposal\.(?:json|ya?ml)$/i.test(fileName);
+  const isControlDirStructured = (fileName.startsWith('.auto-sync/') || fileName.startsWith('.loopwright/'))
+    && /\.(?:json|ya?ml)$/i.test(fileName);
+  return isProposalPath || isProposalFilename || isControlDirStructured;
+}
+
+function scanValueForForbiddenRepairChainKeys(
+  root: unknown,
+  fileName: string,
+): void {
+  const stack: Array<{ readonly node: unknown; readonly depth: number; readonly pointer: string }> = [
+    { node: root, depth: 0, pointer: '' },
+  ];
+  let visited = 0;
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    visited += 1;
+    if (visited > MAX_AUTHORITY_WALK_NODES) {
+      throw new GitHubAppError(
+        'TASKPACK_SCOPE_VIOLATION',
+        `candidate file "${fileName}" exceeds ${MAX_AUTHORITY_WALK_NODES} nodes during repairChain authority inspection`,
+      );
+    }
+    if (current.depth > MAX_AUTHORITY_WALK_DEPTH) {
+      throw new GitHubAppError(
+        'TASKPACK_SCOPE_VIOLATION',
+        `candidate file "${fileName}" exceeds nesting depth ${MAX_AUTHORITY_WALK_DEPTH} during repairChain authority inspection`,
+      );
+    }
+    const { node, depth, pointer } = current;
+    if (node === null || typeof node !== 'object') {
+      continue;
+    }
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        stack.push({ node: node[i], depth: depth + 1, pointer: `${pointer}/${i}` });
+      }
+      continue;
+    }
+    for (const key of Object.keys(node as Record<string, unknown>)) {
+      const childPointer = `${pointer}/${key}`;
+      if (FORBIDDEN_AGENT_REPAIR_CHAIN_KEYS.has(key)) {
+        throw new GitHubAppError(
+          'TASKPACK_SCOPE_VIOLATION',
+          `candidate file "${fileName}" contains forbidden host-owned repairChain field "${key}" at "${childPointer}"`,
+        );
+      }
+      stack.push({
+        node: (node as Record<string, unknown>)[key],
+        depth: depth + 1,
+        pointer: childPointer,
+      });
+    }
+  }
+}
+
+function assertNoAgentRepairChainAuthorityFields(
+  fileName: string,
+  bytes: Uint8Array,
+): void {
+  if (bytes.byteLength > MAX_PROPOSAL_JSON_BYTES) {
+    throw new GitHubAppError(
+      'TASKPACK_SCOPE_VIOLATION',
+      `candidate file "${fileName}" exceeds ${MAX_PROPOSAL_JSON_BYTES} bytes during repairChain authority inspection`,
+    );
+  }
+  if (bytes.byteLength === 0) return;
+  let decoded: string;
+  try {
+    decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new GitHubAppError(
+      'TASKPACK_SCOPE_VIOLATION',
+      `candidate file "${fileName}" is not valid UTF-8`,
+    );
+  }
+  const lowerName = fileName.toLowerCase();
+  if (lowerName.endsWith('.json')) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(decoded);
+    } catch {
+      throw new GitHubAppError(
+        'TASKPACK_SCOPE_VIOLATION',
+        `candidate file "${fileName}" is not valid JSON`,
+      );
+    }
+    scanValueForForbiddenRepairChainKeys(parsed, fileName);
+    return;
+  }
+  if (lowerName.endsWith('.yaml') || lowerName.endsWith('.yml')) {
+    let parsed: unknown;
+    try {
+      parsed = parseYamlDocument(decoded);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new GitHubAppError(
+        'TASKPACK_SCOPE_VIOLATION',
+        `candidate file "${fileName}" is not valid YAML: ${detail}`,
+      );
+    }
+    scanValueForForbiddenRepairChainKeys(parsed, fileName);
+  }
+}
 const MAX_PR_BODY_CODEPOINTS = 32_000;
 const MAX_PR_TABLE_CELL_CODEPOINTS = 500;
 const MAX_PR_NOTES_CODEPOINTS = 2_000;
@@ -1048,6 +1279,9 @@ export function buildNativePullRequestBody(options: {
 export async function startNativePullRequestPublisherServer(
   options: NativePullRequestPublisherOptions,
 ): Promise<NativePullRequestPublisherServer> {
+  const validatedRepairChain = options.repairChain !== undefined
+    ? validateHostRepairChainPublicationContext(options.repairChain, options.openManagedPr)
+    : undefined;
   const commitIdentity = options.gitCommitIdentity !== undefined
     ? validateGitCommitIdentity(options.gitCommitIdentity)
     : DEFAULT_GIT_COMMIT_IDENTITY;
@@ -1280,7 +1514,9 @@ export async function startNativePullRequestPublisherServer(
         throw new GitHubAppError('ACTION_INPUT_INVALID', 'baseRevision and sourceRevision must be 40-hex commit SHAs');
       }
 
-      const branchName = options.openManagedPr?.headRef ?? `${options.headBranchPrefix}${targetBranch}`;
+      const branchName = validatedRepairChain !== undefined
+        ? `${validatedRepairChain.branchPrefix}${validatedRepairChain.chainId}/${validatedRepairChain.repairAttempt}`
+        : (options.openManagedPr?.headRef ?? `${options.headBranchPrefix}${targetBranch}`);
       if (!SAFE_BRANCH_PATTERN.test(branchName) || branchName.includes('..') || branchName.startsWith('-')) {
         throw new GitHubAppError('ACTION_INPUT_INVALID', `unsafe target branch name "${branchName}"`);
       }
@@ -1379,9 +1615,18 @@ export async function startNativePullRequestPublisherServer(
         }
 
         const isTargetProposal = cleanProposalPath !== undefined && file.name === cleanProposalPath;
+        const mustInspectRepairAuthority = shouldInspectRepairAuthorityFile(file.name, cleanProposalPath);
         let blobOid: string;
         if (file.kind === 'cas') {
-          const captureProposalBytes = isTargetProposal && file.byteLength > 0 && file.byteLength <= MAX_PROPOSAL_JSON_BYTES;
+          if (mustInspectRepairAuthority && file.byteLength > MAX_PROPOSAL_JSON_BYTES) {
+            throw new GitHubAppError(
+              'TASKPACK_SCOPE_VIOLATION',
+              `candidate file "${file.name}" exceeds ${MAX_PROPOSAL_JSON_BYTES} bytes during repairChain authority inspection`,
+            );
+          }
+          const captureProposalBytes = (isTargetProposal || mustInspectRepairAuthority)
+            && file.byteLength > 0
+            && file.byteLength <= MAX_PROPOSAL_JSON_BYTES;
           const streamed = await streamVerifiedCasBlobToGitObject({
             realRunRoot,
             runId,
@@ -1392,7 +1637,10 @@ export async function startNativePullRequestPublisherServer(
             captureProposalBytes,
           });
           blobOid = streamed.oid;
-          if (streamed.proposalBytes !== undefined) {
+          if (mustInspectRepairAuthority && streamed.proposalBytes !== undefined) {
+            assertNoAgentRepairChainAuthorityFields(file.name, streamed.proposalBytes);
+          }
+          if (isTargetProposal && streamed.proposalBytes !== undefined) {
             candidateProposalBytes = streamed.proposalBytes;
           }
         } else {
@@ -1400,6 +1648,9 @@ export async function startNativePullRequestPublisherServer(
             .update(`blob ${file.bytes.byteLength}\0`)
             .update(file.bytes)
             .digest('hex');
+          if (mustInspectRepairAuthority) {
+            assertNoAgentRepairChainAuthorityFields(file.name, file.bytes);
+          }
           blobOid = (
             await gitRepo(['hash-object', '-w', '--stdin'], { input: Buffer.from(file.bytes) })
           ).toString('utf8').trim();
@@ -1461,10 +1712,33 @@ export async function startNativePullRequestPublisherServer(
       if (treeOid !== baseTreeOid) {
         const signoffLine = `Signed-off-by: ${commitIdentity.name} <${commitIdentity.email}>`;
         const normalizedTitle = title.replace(/\r\n?/g, '\n').trimEnd();
-        const hasExactSignoff = normalizedTitle.split('\n').some(line => line.trim() === signoffLine);
-        const commitMessage = hasExactSignoff
-          ? `${normalizedTitle}\n`
-          : `${normalizedTitle}\n\n${signoffLine}\n`;
+        const titleLines = normalizedTitle.split('\n');
+        if (titleLines.some(line => RESERVED_REPAIR_TRAILER_LINE_PATTERN.test(line))) {
+          throw new GitHubAppError(
+            'TASKPACK_SCOPE_VIOLATION',
+            'publication commit message must not contain reserved Loopwright-Repair-* trailers',
+          );
+        }
+        let commitMessage: string;
+        if (validatedRepairChain !== undefined) {
+          const repairTrailerLines = [
+            `Loopwright-Repair-Chain: ${validatedRepairChain.chainId}`,
+            `Loopwright-Repair-Attempt: ${validatedRepairChain.repairAttempt}`,
+            `Loopwright-Failed-Run-Id: ${validatedRepairChain.failedWorkflowRunId}`,
+            `Loopwright-Failed-Run-Attempt: ${validatedRepairChain.failedRunAttempt}`,
+            `Loopwright-Failed-Head-Sha: ${validatedRepairChain.failedHeadSha}`,
+            `Loopwright-Root-Commit: ${validatedRepairChain.rootCommitSha}`,
+            `Loopwright-Workflow-Path: ${validatedRepairChain.workflowPath}`,
+          ];
+          const bodyText = titleLines.filter(line => line.trim() !== signoffLine).join('\n').trimEnd();
+          const leadText = bodyText.length > 0 ? bodyText : fallbackTitle;
+          commitMessage = `${leadText}\n\n${[...repairTrailerLines, signoffLine].join('\n')}\n`;
+        } else {
+          const hasExactSignoff = titleLines.some(line => line.trim() === signoffLine);
+          commitMessage = hasExactSignoff
+            ? `${normalizedTitle}\n`
+            : `${normalizedTitle}\n\n${signoffLine}\n`;
+        }
         headOid = (
           await gitRepo(
             [

@@ -63,6 +63,14 @@ import {
 } from './preflight.js';
 import { startNativePullRequestPublisherServer, type NativePullRequestPublisherServer } from './publisher.js';
 import { validateMcpAuthConfiguration, qualifyDeploymentHostProfile } from './qualification.js';
+import {
+  assertWorkflowRepairSandboxPosture,
+  evaluateWorkflowRunRepairIntake,
+  matchWorkflowRunStructuralFilters,
+  supersedeOpenRepairPullRequests,
+  type RepairChainAuth,
+  type StagedWorkflowRunRepairContext,
+} from './repair-chain.js';
 import { negotiateSandboxBackend, resolveEffectiveTaskpackSandboxPolicy } from './sandbox.js';
 import { collectMcpReferencedEnvNames, hasAnyDeclaredGitHubTrigger, isGitHubTriggerDeclared } from './schema.js';
 import {
@@ -1507,6 +1515,76 @@ export async function runGitHubActionEntrypoint(
         };
       }
       resolvedWorkflowRunHeadSha = wrCheck.headSha;
+      if (manifest.spec.repairChain?.enabled === true && wrCheck.conclusion === 'success') {
+        if (!matchWorkflowRunStructuralFilters(manifest.spec.triggers, input.eventPayload, input.repositoryFullName)) {
+          return {
+            kind: 'refused',
+            code: 'TASKPACK_TRIGGER_UNSUPPORTED',
+            reason: 'workflow_run event did not match spec.triggers.events (trigger_filter_mismatch)',
+          };
+        }
+        const hasAmbientToken = typeof (
+          input.githubToken
+          ?? runtimeEnv['GITHUB_TOKEN']
+          ?? runtimeEnv['GH_TOKEN']
+          ?? runtimeEnv['INPUT_GITHUB-TOKEN']
+        ) === 'string';
+        if (
+          input.dryRun === true
+          && effectiveApiBaseUrl === undefined
+          && input.probeFetch === undefined
+          && !hasAmbientToken
+          && input.githubAppId === undefined
+        ) {
+          return { kind: 'no_change', reason: 'dry-run: skipped open repair pull request supersede check' };
+        }
+        const supersedeAuth = await resolveActionRepairChainAuth({
+          input,
+          runtimeEnv,
+          taskpackName: manifest.metadata.name,
+          effectiveApiBaseUrl,
+          effectiveInstallationId: input.installationId ?? 0,
+          effectiveRepositoryId: input.repositoryId ?? 0,
+          explicitGitAuthorName,
+          explicitGitAuthorEmail,
+          scrubber: turnkeyScrubber,
+        });
+        if (!supersedeAuth.ok) {
+          return blocked(supersedeAuth.code, turnkeyScrubber.scrub(supersedeAuth.detail));
+        }
+        const trustedIdentities = [
+          DEFAULT_GIT_COMMIT_IDENTITY,
+          ...(supersedeAuth.gitCommitIdentity !== undefined ? [supersedeAuth.gitCommitIdentity] : []),
+        ];
+        const supersedeOutcome = await supersedeOpenRepairPullRequests({
+          manifest,
+          repository: input.repositoryFullName,
+          targetBranch: manifest.spec.publication.targetBranch ?? 'main',
+          eventPayload: input.eventPayload,
+          auth: supersedeAuth.auth,
+          trustedCommitIdentities: trustedIdentities,
+          appSlug: supersedeAuth.appSlug,
+          apiBaseUrl: effectiveApiBaseUrl,
+          fetchImpl: input.probeFetch,
+          scrubber: turnkeyScrubber,
+        });
+        if (supersedeOutcome.disposition === 'superseded') {
+          const summary = supersedeOutcome.receipts
+            .map(r => `#${r.prNumber}:${r.status}`)
+            .join(', ');
+          return {
+            kind: 'no_change',
+            reason: `open repair pull request(s) superseded by successful workflow_run (${summary})`,
+          };
+        }
+        if (supersedeOutcome.disposition === 'ignored') {
+          return { kind: 'no_change', reason: supersedeOutcome.detail };
+        }
+        if (supersedeOutcome.disposition === 'blocked') {
+          return blocked(supersedeOutcome.code, supersedeOutcome.detail);
+        }
+        return { kind: 'no_change', reason: 'no open repair pull request to supersede' };
+      }
       const match = matchTaskpackTriggerEvent(manifest.spec.triggers, {
         eventName: 'workflow_run',
         payload: input.eventPayload,
@@ -1689,6 +1767,28 @@ export async function runGitHubActionEntrypoint(
       }
     }
 
+    if (input.eventName === 'workflow_run' && manifest.spec.repairChain?.enabled === true) {
+      try {
+        assertWorkflowRepairSandboxPosture({
+          manifest,
+          repositoryRoot: input.repositoryRoot,
+          relativeTaskpackPath: effectiveTaskpackPath,
+          policyProfile: 'github',
+          hostPolicy,
+          env: runtimeEnv,
+          sandboxHost: {
+            platform: process.platform,
+            arch: process.arch,
+          },
+        });
+      } catch (error) {
+        if (error instanceof GitHubAppError) {
+          return blocked(error.code, turnkeyScrubber.scrub(error.message));
+        }
+        throw error;
+      }
+    }
+
     if (turnkeyEnabled) {
       try {
         const effectivePolicy = resolveEffectiveTaskpackSandboxPolicy(manifest, {
@@ -1746,6 +1846,100 @@ export async function runGitHubActionEntrypoint(
     }
     if (triggerHeadCheck.resolvedSourceRevision !== undefined) {
       effectiveSourceRevision = triggerHeadCheck.resolvedSourceRevision;
+    }
+
+    let stagedRepair: StagedWorkflowRunRepairContext | undefined;
+    if (input.eventName === 'workflow_run' && manifest.spec.repairChain?.enabled === true) {
+      const repairAuth = await resolveActionRepairChainAuth({
+        input,
+        runtimeEnv,
+        taskpackName: manifest.metadata.name,
+        effectiveApiBaseUrl,
+        effectiveInstallationId,
+        effectiveRepositoryId,
+        explicitGitAuthorName,
+        explicitGitAuthorEmail,
+        scrubber: turnkeyScrubber,
+      });
+      if (!repairAuth.ok) {
+        return blocked(repairAuth.code, turnkeyScrubber.scrub(repairAuth.detail));
+      }
+      const repairTrustedIdentities = [
+        DEFAULT_GIT_COMMIT_IDENTITY,
+        ...(repairAuth.gitCommitIdentity !== undefined ? [repairAuth.gitCommitIdentity] : []),
+      ];
+      const repairOutcome = await evaluateWorkflowRunRepairIntake({
+        manifest,
+        taskpackPath: effectiveTaskpackPath ?? '.loopwright/taskpack.yaml',
+        repositoryRoot: input.repositoryRoot,
+        runRoot: input.runRoot,
+        runId: input.runId,
+        repository: input.repositoryFullName,
+        targetBranch: manifest.spec.publication.targetBranch ?? 'main',
+        tenant: {
+          installationId: repairAuth.auth.kind === 'broker' ? repairAuth.auth.tenant.installationId : effectiveInstallationId,
+          repositoryId: repairAuth.auth.kind === 'broker' ? repairAuth.auth.tenant.repositoryId : effectiveRepositoryId,
+          repositoryFullName: input.repositoryFullName,
+          taskpackId: manifest.metadata.name,
+        },
+        eventPayload: effectiveEventPayload,
+        auth: repairAuth.auth,
+        trustedCommitIdentities: repairTrustedIdentities,
+        appSlug: repairAuth.appSlug,
+        policyProfile: 'github',
+        hostPolicy,
+        runtimeEnv,
+        sandboxHost: {
+          platform: process.platform,
+          arch: process.arch,
+        },
+        apiBaseUrl: effectiveApiBaseUrl,
+        fetchImpl: input.probeFetch,
+        scrubber: turnkeyScrubber,
+      });
+      if (repairOutcome.disposition === 'exhausted') {
+        input.onTurnkeyReport?.({
+          manifest,
+          scrubber: turnkeyScrubber,
+          report: {
+            runId: normalizeControllerRunId(input.runId),
+            status: 'blocked',
+            reasonCode: 'REPAIR_CHAIN_EXHAUSTED',
+            detail: repairOutcome.detail,
+            discovery: null,
+            scrub: text => turnkeyScrubber.scrub(text),
+          },
+        });
+        return blocked('REPAIR_CHAIN_EXHAUSTED', repairOutcome.detail);
+      }
+      if (repairOutcome.disposition === 'deduplicated' || repairOutcome.disposition === 'ignored') {
+        return { kind: 'no_change', reason: repairOutcome.detail };
+      }
+      if (repairOutcome.disposition === 'blocked') {
+        input.onTurnkeyReport?.({
+          manifest,
+          scrubber: turnkeyScrubber,
+          report: {
+            runId: normalizeControllerRunId(input.runId),
+            status: 'blocked',
+            reasonCode: repairOutcome.code,
+            detail: repairOutcome.detail,
+            discovery: null,
+            scrub: text => turnkeyScrubber.scrub(text),
+          },
+        });
+        return blocked(repairOutcome.code, repairOutcome.detail);
+      }
+      if (repairOutcome.disposition === 'superseded') {
+        return {
+          kind: 'no_change',
+          reason: 'open repair pull request(s) superseded by successful workflow_run',
+        };
+      }
+      stagedRepair = repairOutcome.staged;
+      if (repairAuth.auth.kind === 'token' && githubToken === undefined) {
+        githubToken = repairAuth.auth.token;
+      }
     }
 
     if (turnkeyEnabled) {
@@ -1957,7 +2151,8 @@ export async function runGitHubActionEntrypoint(
       }
 
       if (
-        manifest.spec.publication.mode === 'pull_request'
+        stagedRepair === undefined
+        && manifest.spec.publication.mode === 'pull_request'
         && input.publicationEndpoint === undefined
         && (input.mode === 'candidate' || input.mode === 'auto')
         && (effectiveApiBaseUrl !== undefined || githubToken !== undefined)
@@ -2114,7 +2309,14 @@ export async function runGitHubActionEntrypoint(
       }
       return { ok: true as const, intake: outcome };
     };
-    if (eventNameIsTrigger(input.eventName)) {
+    if (stagedRepair !== undefined) {
+      openManagedPr = null;
+      intake = {
+        kind: 'run-url',
+        disposition: 'ready',
+        diagnostic: stagedRepair.diagnostic,
+      };
+    } else if (eventNameIsTrigger(input.eventName)) {
       const discovered = runDiscoverIntake(forceDiscovery);
       if (!discovered.ok) return discovered.exit;
       intake = discovered.intake;
@@ -2244,6 +2446,7 @@ export async function runGitHubActionEntrypoint(
         upstreamRecords: effectiveUpstreamRecords,
         openManagedPr,
         reviseGuidance,
+        ...(stagedRepair !== undefined ? { workflowRunDiagnostic: stagedRepair.promptSummary } : {}),
         externalMcpTools,
         acceptanceCheckIds,
         runtimeEnv,
@@ -2309,7 +2512,13 @@ export async function runGitHubActionEntrypoint(
         ...(trackedSourceTokenEnvNames.length > 0 ? { sourceTokenEnvNames: trackedSourceTokenEnvNames } : {}),
         resourceVersion: input.resourceVersion,
         authorPrompt,
-        preflightPromptResources: preflightResult?.promptResources,
+        preflightPromptResources: (() => {
+          const combined = [
+            ...(preflightResult?.promptResources ?? []),
+            ...(stagedRepair !== undefined ? [stagedRepair.preflightDocumentResource] : []),
+          ];
+          return combined.length > 0 ? combined : undefined;
+        })(),
         preflightWorkspaceResources: preflightResult?.workspaceResources,
         scrubber,
         onMemoryWarning: message => {
@@ -2778,6 +2987,7 @@ export async function runGitHubActionEntrypoint(
             proposalPath: manifest.spec.proposal?.path,
             titleTemplate: manifest.spec.publication.titleTemplate,
             openManagedPr,
+            ...(stagedRepair !== undefined ? { repairChain: stagedRepair.publicationContext } : {}),
             remoteUrl: input.gitRemoteUrl,
             apiBaseUrl: effectiveApiBaseUrl,
             gitWriteToken: githubToken,
@@ -3132,6 +3342,119 @@ function eventNameIsTrigger(eventName: string): boolean {
     || eventName === 'pull_request'
     || eventName === 'push'
     || eventName === 'workflow_run';
+}
+
+async function resolveActionRepairChainAuth(options: {
+  readonly input: TurnkeyActionEntrypointInput;
+  readonly runtimeEnv: NodeJS.ProcessEnv;
+  readonly taskpackName: string;
+  readonly effectiveApiBaseUrl: string | undefined;
+  readonly effectiveInstallationId: number;
+  readonly effectiveRepositoryId: number;
+  readonly explicitGitAuthorName: string | undefined;
+  readonly explicitGitAuthorEmail: string | undefined;
+  readonly scrubber: SecretScrubber;
+}): Promise<
+  | {
+      readonly ok: true;
+      readonly auth: RepairChainAuth;
+      readonly appSlug?: string | undefined;
+      readonly gitCommitIdentity?: GitCommitIdentity | undefined;
+    }
+  | { readonly ok: false; readonly code: string; readonly detail: string }
+> {
+  const effectiveAppIdRaw = options.input.githubAppId ?? options.runtimeEnv['INPUT_GITHUB-APP-ID']?.trim();
+  const effectiveAppKey = (options.input.githubAppPrivateKey ?? options.runtimeEnv['INPUT_GITHUB-APP-PRIVATE-KEY'])?.trim();
+  const hasAppCreds = effectiveAppIdRaw !== undefined
+    && String(effectiveAppIdRaw).trim().length > 0
+    && effectiveAppKey !== undefined
+    && effectiveAppKey.length > 0;
+
+  if (hasAppCreds) {
+    const parsedAppId = Number.parseInt(String(effectiveAppIdRaw).trim(), 10);
+    const payloadObj = isPlainRecord(options.input.eventPayload) ? options.input.eventPayload : undefined;
+    const installationObj = readObject(payloadObj, 'installation');
+    const payloadInstId = readNumber(installationObj, 'id');
+    const payloadAppSlug = typeof installationObj?.['app_slug'] === 'string' && installationObj['app_slug'].trim().length > 0
+      ? installationObj['app_slug'].trim()
+      : undefined;
+    const payloadRepoId = readNumber(readObject(payloadObj, 'repository'), 'id');
+    const envInstRaw = (options.input.githubAppInstallationId ?? options.runtimeEnv['INPUT_GITHUB-APP-INSTALLATION-ID'])?.toString().trim();
+    const envInstId = envInstRaw !== undefined && /^\d+$/.test(envInstRaw) ? Number.parseInt(envInstRaw, 10) : undefined;
+    const envRepoIdRaw = options.runtimeEnv['GITHUB_REPOSITORY_ID']?.trim();
+    const envRepoId = envRepoIdRaw !== undefined && /^\d+$/.test(envRepoIdRaw) ? Number.parseInt(envRepoIdRaw, 10) : undefined;
+    const resolvedInstId = (options.effectiveInstallationId > 0 ? options.effectiveInstallationId : undefined)
+      ?? envInstId
+      ?? (payloadInstId !== null && payloadInstId > 0 ? payloadInstId : undefined);
+    const resolvedRepoId = (options.effectiveRepositoryId > 0 ? options.effectiveRepositoryId : undefined)
+      ?? envRepoId
+      ?? (payloadRepoId !== null && payloadRepoId > 0 ? payloadRepoId : undefined);
+
+    if (Number.isSafeInteger(parsedAppId) && parsedAppId > 0 && resolvedInstId !== undefined && resolvedRepoId !== undefined) {
+      options.scrubber.register(effectiveAppKey);
+      const transport = createGitHubRestTokenTransport({
+        appId: parsedAppId,
+        privateKeyPem: effectiveAppKey,
+        apiBaseUrl: options.effectiveApiBaseUrl,
+        fetchImpl: options.input.probeFetch,
+      });
+      const broker = new InstallationTokenBroker({
+        appId: parsedAppId,
+        privateKeyPem: effectiveAppKey,
+        transport,
+        scrubber: options.scrubber,
+      });
+      return {
+        ok: true,
+        auth: {
+          kind: 'broker',
+          broker,
+          tenant: {
+            installationId: resolvedInstId,
+            repositoryId: resolvedRepoId,
+            repositoryFullName: options.input.repositoryFullName,
+            taskpackId: options.taskpackName,
+          },
+        },
+        ...(payloadAppSlug !== undefined ? { appSlug: payloadAppSlug } : {}),
+      };
+    }
+  }
+
+  try {
+    const resolved = await resolveGitHubAuth({
+      apiBaseUrl: options.effectiveApiBaseUrl,
+      repositoryFullName: options.input.repositoryFullName,
+      repositoryId: options.effectiveRepositoryId > 0 ? options.effectiveRepositoryId : undefined,
+      githubToken: options.input.githubToken,
+      appId: options.input.githubAppId,
+      appPrivateKey: options.input.githubAppPrivateKey,
+      appInstallationId: options.input.githubAppInstallationId,
+      gitAuthorName: options.explicitGitAuthorName,
+      gitAuthorEmail: options.explicitGitAuthorEmail,
+      fetchImpl: options.input.probeFetch,
+      scrubber: options.scrubber,
+      env: options.runtimeEnv,
+    });
+    if (resolved.token !== undefined && resolved.token.trim().length > 0) {
+      return {
+        ok: true,
+        auth: { kind: 'token', token: resolved.token },
+        ...(resolved.appSlug !== undefined ? { appSlug: resolved.appSlug } : {}),
+        gitCommitIdentity: resolved.gitCommitIdentity,
+      };
+    }
+    return {
+      ok: false,
+      code: 'ACTION_INPUT_INVALID',
+      detail: 'workflow_run repairChain requires GitHub App credentials or github-token',
+    };
+  } catch (error) {
+    if (error instanceof GitHubAppError) {
+      return { ok: false, code: error.code, detail: error.message };
+    }
+    throw error;
+  }
 }
 
 function formatTriggerTargetMismatchDetail(options: {

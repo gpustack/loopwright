@@ -23,8 +23,8 @@ export type {
 } from './compile-taskpack.js';
 export {
   AUTHORIZED_ASSOCIATIONS, GUIDANCE_CONTRACT_PREFIXES, GUIDANCE_MAX_BYTES, GUIDANCE_MAX_LINES,
-  GUIDANCE_SENTINEL, JOB_LOG_LIMIT, PACK_RUN_URL_PATTERN, authorizeCommenter, boundJobLog,
-  parsePackRunUrl, prepareRunnerIntake, validateGuidance,
+  GUIDANCE_SENTINEL, JOB_LOG_LIMIT, PACK_RUN_URL_PATTERN, WORKFLOW_RUN_JOB_LOG_LIMIT,
+  authorizeCommenter, boundJobLog, parsePackRunUrl, prepareRunnerIntake, validateGuidance,
 } from './intake.js';
 export type {
   DiscoverIntakeInput, DiscoveryTables, PackRunUrlIntakeInput, ReviseIntakeInput, RunnerDiscoveryResult,

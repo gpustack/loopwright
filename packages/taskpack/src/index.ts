@@ -387,11 +387,13 @@ export {
   serializeActionResultSummary,
   stageCompiledInstructionResources,
   validateCommentGuidance,
+  WORKFLOW_RUN_DIAGNOSTIC_LOG_LIMIT,
   type BuildDefaultAuthorPromptOptions,
   type CreateTaskpackDecisionPortOptions,
   type LoadDeclarativeTaskpackInput,
   type ResolvedTaskpackMemoryLocation,
   type ResolveExternalMcpConfigsOptions,
+  type WorkflowRunDiagnosticPromptSummary,
 } from './taskpack.js';
 
 export {
