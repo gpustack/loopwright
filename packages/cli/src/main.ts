@@ -1473,9 +1473,10 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
           'LOOPWRIGHT_PUBLICATION_SIGNING_SECRET',
           'LOOPWRIGHT_PUBLICATION_AUTH_TOKEN',
           DEFAULT_LOCAL_COMMAND_GATE_ENV,
+          // Local CLI runs only bind the single local command gate using DEFAULT_LOCAL_COMMAND_GATE_ENV (listed above).
           ...collectHostCredentialEnvNames({
             credentialEnvMap: buildBindings(activeCandidate).credentialEnvMap,
-            gateEndpoints: activeGateEndpoints,
+            gateEndpoints: [],
           }),
           ...nonWebManifestSecretEnvs,
           ...collectMcpReferencedEnvNames(effectiveMcpDecls),
@@ -1622,20 +1623,22 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
           const failedObserved = snapResult.records.filter(record => record.status === 'failed');
           if (failedObserved.length > 0) {
             const detail = scrubber.scrub(
-              failedObserved.map(record => `${record.upstreamId}: ${record.reason ?? 'snapshot write failed'}`).join('; '),
+              failedObserved.map(record => `${record.upstreamId}: ${record.reason ?? 'upstream discovery failed during snapshot refresh'}`).join('; '),
             );
             await emit(
               'diagnostic',
-              { version: 1, code: 'UPSTREAM_SNAPSHOT_WRITE_FAILED', message: detail },
-              `UPSTREAM_SNAPSHOT_WRITE_FAILED: ${detail}`,
+              { version: 1, code: 'UPSTREAM_SNAPSHOT_FETCH_FAILED', message: detail },
+              `UPSTREAM_SNAPSHOT_FETCH_FAILED: ${detail}`,
             );
           }
         } catch (err) {
+          const isAbort = signal.aborted || (err instanceof Error && err.message === 'Aborted by signal');
+          const code = isAbort ? 'UPSTREAM_SNAPSHOT_ABORTED' : 'UPSTREAM_SNAPSHOT_WRITE_FAILED';
           const detail = scrubber.scrub(err instanceof Error ? err.message : String(err));
           await emit(
             'diagnostic',
-            { version: 1, code: 'UPSTREAM_SNAPSHOT_WRITE_FAILED', message: detail },
-            `UPSTREAM_SNAPSHOT_WRITE_FAILED: ${detail}`,
+            { version: 1, code, message: detail },
+            `${code}: ${detail}`,
           );
         }
       });

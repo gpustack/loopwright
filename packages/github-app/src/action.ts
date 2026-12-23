@@ -515,6 +515,12 @@ export function buildSuiteHandoffMatrix(
       }
       for (const key of Object.keys(plan.staticInputs).sort()) {
         validateHandoffMatrixInputKey(key, `handoff "${plan.handoffId}" staticInputs`);
+        if (RESERVED_HANDOFF_MATRIX_KEYS.has(key)) {
+          throw new GitHubAppError(
+            'ACTION_INPUT_INVALID',
+            `handoff "${plan.handoffId}" staticInputs key "${key}" collides with reserved matrix metadata key`,
+          );
+        }
         if (key === plan.chainInputName) {
           throw new GitHubAppError(
             'ACTION_INPUT_INVALID',
@@ -543,6 +549,12 @@ export function buildSuiteHandoffMatrix(
         }
         for (const key of Object.keys(slice).sort()) {
           validateHandoffMatrixInputKey(key, `handoff "${plan.handoffId}" slice`);
+          if (RESERVED_HANDOFF_MATRIX_KEYS.has(key)) {
+            throw new GitHubAppError(
+              'ACTION_INPUT_INVALID',
+              `handoff "${plan.handoffId}" slice key "${key}" collides with reserved matrix metadata key`,
+            );
+          }
           if (key === plan.chainInputName) {
             throw new GitHubAppError(
               'ACTION_INPUT_INVALID',

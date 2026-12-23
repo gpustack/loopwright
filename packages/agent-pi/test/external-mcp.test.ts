@@ -890,7 +890,7 @@ test('HostMcpRegistry emits placeholder for non-text in-process MCP blocks and l
     // 1. Non-text block from InProcessMcpServer produces explicit placeholder
     const imgRes = await registry.callTool('mcp__mock__probe', {}, { maxResultBytes: 16_384 });
     assert.notEqual(imgRes.isError, true);
-    assert.equal(imgRes.content[0]?.text, 'before\n[non-text MCP content block omitted in text-only session]');
+    assert.equal(imgRes.content[0]?.text, 'before\n[1 non-text MCP content block(s) omitted in text-only session]');
 
     // 2. PiFailure logs elapsed time and rethrows
     mode = 'pi_failure';

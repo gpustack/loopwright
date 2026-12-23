@@ -1279,9 +1279,9 @@ export function buildStageScopedTaskpack(
       return gate;
     }
     if (targetCellId === undefined) {
-      return Object.fromEntries(
-        Object.entries(gate).filter(([k]) => k !== 'heldOutWorkloadId'),
-      ) as typeof gate;
+      const { heldOutWorkloadId: _omitted, ...trainingGate } = gate;
+      void _omitted;
+      return Object.freeze(trainingGate) as typeof gate;
     }
     if (gate.targetCellId !== targetCellId) {
       return gate;
@@ -1855,13 +1855,10 @@ export function createControllerChildRunEvaluator(
         url: new URL(ep.url).href,
       }));
 
-      const evaluatorHostPolicy: ExecutionHostPolicy = {
-        policyProfile: options.hostPolicy?.policyProfile ?? options.policyProfile ?? 'local',
+      const evaluatorHostPolicy = normalizeExecutionHostPolicy(options.hostPolicy, {
+        policyProfile: options.policyProfile ?? 'local',
         allowWorkflowWrites: false,
-        ...(options.hostPolicy?.allowPrivileged !== undefined ? { allowPrivileged: options.hostPolicy.allowPrivileged } : {}),
-        ...(options.hostPolicy?.allowUnisolatedWeb !== undefined ? { allowUnisolatedWeb: options.hostPolicy.allowUnisolatedWeb } : {}),
-        ...(options.hostPolicy?.allowedHostMounts !== undefined ? { allowedHostMounts: options.hostPolicy.allowedHostMounts } : {}),
-      };
+      });
       const webToolNames = collectWebToolNames(scopedTaskpack, evaluatorHostPolicy, {
         repositoryRoot: childRepoDir,
         relativeTaskpackPath: proposal.manifest.spec.taskpack,
@@ -2335,6 +2332,22 @@ function deriveHypervolumeReferencePoint(
  * Validate `spec.web` sandbox posture against `hostPolicy` and return the enabled `mcp__web__*`
  * tool names for child compilation and baseline lock hashing.
  */
+export function normalizeExecutionHostPolicy(
+  hostPolicy?: ExecutionHostPolicy | undefined,
+  defaults?: {
+    readonly policyProfile?: ExecutionHostPolicy['policyProfile'] | undefined;
+    readonly allowWorkflowWrites?: boolean | undefined;
+  } | undefined,
+): ExecutionHostPolicy {
+  return Object.freeze({
+    policyProfile: hostPolicy?.policyProfile ?? defaults?.policyProfile ?? 'local',
+    allowWorkflowWrites: defaults?.allowWorkflowWrites ?? hostPolicy?.allowWorkflowWrites ?? false,
+    ...(hostPolicy?.allowPrivileged !== undefined ? { allowPrivileged: hostPolicy.allowPrivileged } : {}),
+    ...(hostPolicy?.allowUnisolatedWeb !== undefined ? { allowUnisolatedWeb: hostPolicy.allowUnisolatedWeb } : {}),
+    ...(hostPolicy?.allowedHostMounts !== undefined ? { allowedHostMounts: hostPolicy.allowedHostMounts } : {}),
+  });
+}
+
 export function collectWebToolNames(
   taskpack: TaskpackManifest,
   hostPolicy?: ExecutionHostPolicy | undefined,
@@ -2347,20 +2360,21 @@ export function collectWebToolNames(
   if (!isWebEnabled(taskpack.spec.web)) {
     return Object.freeze([]);
   }
-  const effectiveHostPolicy: ExecutionHostPolicy = {
-    policyProfile: hostPolicy?.policyProfile ?? 'local',
-    allowWorkflowWrites: hostPolicy?.allowWorkflowWrites ?? false,
-    ...(hostPolicy?.allowPrivileged !== undefined ? { allowPrivileged: hostPolicy.allowPrivileged } : {}),
-    ...(hostPolicy?.allowUnisolatedWeb !== undefined ? { allowUnisolatedWeb: hostPolicy.allowUnisolatedWeb } : {}),
-    ...(hostPolicy?.allowedHostMounts !== undefined ? { allowedHostMounts: hostPolicy.allowedHostMounts } : {}),
-  };
+  if (options?.repositoryRoot === undefined) {
+    throw new EvolutionError(
+      'EVOLUTION_SCHEMA_INVALID',
+      'repositoryRoot is required when evaluating sandbox posture for a taskpack with spec.web enabled',
+      '/spec/web',
+    );
+  }
+  const effectiveHostPolicy = normalizeExecutionHostPolicy(hostPolicy);
   assertWebSandboxPosture({
     manifest: taskpack,
-    repositoryRoot: options?.repositoryRoot ?? process.cwd(),
-    ...(options?.relativeTaskpackPath !== undefined ? { relativeTaskpackPath: options.relativeTaskpackPath } : {}),
+    repositoryRoot: options.repositoryRoot,
+    ...(options.relativeTaskpackPath !== undefined ? { relativeTaskpackPath: options.relativeTaskpackPath } : {}),
     policyProfile: effectiveHostPolicy.policyProfile ?? 'local',
     hostPolicy: effectiveHostPolicy,
-    env: options?.env ?? process.env,
+    env: options.env ?? process.env,
   });
   const names: string[] = [];
   if (taskpack.spec.web?.fetch?.enabled === true) names.push('mcp__web__fetch');
@@ -2376,13 +2390,7 @@ async function computeBaselineCampaignLockHash(
   hostPolicy?: ExecutionHostPolicy | undefined,
   relativeTaskpackPath?: string | undefined,
 ): Promise<{ readonly lockHash: Digest; readonly baseTaskContract: TaskContract }> {
-  const effectiveHostPolicy: ExecutionHostPolicy = {
-    policyProfile: hostPolicy?.policyProfile ?? 'local',
-    allowWorkflowWrites: false,
-    ...(hostPolicy?.allowPrivileged !== undefined ? { allowPrivileged: hostPolicy.allowPrivileged } : {}),
-    ...(hostPolicy?.allowUnisolatedWeb !== undefined ? { allowUnisolatedWeb: hostPolicy.allowUnisolatedWeb } : {}),
-    ...(hostPolicy?.allowedHostMounts !== undefined ? { allowedHostMounts: hostPolicy.allowedHostMounts } : {}),
-  };
+  const effectiveHostPolicy = normalizeExecutionHostPolicy(hostPolicy, { allowWorkflowWrites: false });
   const webToolNames = collectWebToolNames(taskpack, effectiveHostPolicy, {
     ...(repositoryRoot !== undefined ? { repositoryRoot } : {}),
     ...(relativeTaskpackPath !== undefined ? { relativeTaskpackPath } : {}),
@@ -3960,7 +3968,10 @@ export async function runEvolutionCampaign(
     await assertDisjointCampaignAndRepositoryRoots(options.campaignRoot, dirname(resolve(options.manifestPath)));
   }
 
-  const evaluator = resolveCampaignEvaluator(options.evaluator, options.controllerEvaluatorOptions);
+  const effectiveControllerEvaluatorOptions = options.controllerEvaluatorOptions !== undefined && effectiveHostPolicy !== undefined
+    ? { ...options.controllerEvaluatorOptions, hostPolicy: effectiveHostPolicy }
+    : options.controllerEvaluatorOptions;
+  const evaluator = resolveCampaignEvaluator(options.evaluator, effectiveControllerEvaluatorOptions);
   const campaignId = options.campaignId ?? `camp-${checked.manifest.metadata.name}-${randomBytes(4).toString('hex')}`;
   const baseRevision = options.baseRevision ?? await resolveGitHeadRevision(effectiveRepoRoot);
   const { lockHash, baseTaskContract } = await computeBaselineCampaignLockHash(
@@ -4062,7 +4073,11 @@ export async function resumeEvolutionCampaign(
   const effectiveRepoRoot = options.repositoryRoot ?? options.controllerEvaluatorOptions?.repositoryRoot;
   await assertDisjointCampaignAndRepositoryRoots(options.campaignRoot, effectiveRepoRoot);
 
-  const evaluator = resolveCampaignEvaluator(options.evaluator, options.controllerEvaluatorOptions);
+  const effectiveHostPolicy = options.hostPolicy ?? options.controllerEvaluatorOptions?.hostPolicy;
+  const effectiveControllerEvaluatorOptions = options.controllerEvaluatorOptions !== undefined && effectiveHostPolicy !== undefined
+    ? { ...options.controllerEvaluatorOptions, hostPolicy: effectiveHostPolicy }
+    : options.controllerEvaluatorOptions;
+  const evaluator = resolveCampaignEvaluator(options.evaluator, effectiveControllerEvaluatorOptions);
 
   const store = await EvolutionCampaignStore.open({
     campaignRoot: options.campaignRoot,
@@ -4100,7 +4115,6 @@ export async function resumeEvolutionCampaign(
       });
     }
 
-    const effectiveHostPolicy = options.hostPolicy ?? options.controllerEvaluatorOptions?.hostPolicy;
     const checked = await checkEvolutionCampaign({
       manifest: existingCampaign.manifest,
       ...(effectiveRepoRoot !== undefined ? { repositoryRoot: effectiveRepoRoot } : {}),
@@ -4109,7 +4123,7 @@ export async function resumeEvolutionCampaign(
       scrubber,
     });
 
-    const { baseTaskContract } = await computeBaselineCampaignLockHash(
+    const { lockHash: recomputedLockHash, baseTaskContract } = await computeBaselineCampaignLockHash(
       checked.taskpack,
       existingCampaign.campaignId,
       existingCampaign.baseRevision,
@@ -4117,6 +4131,13 @@ export async function resumeEvolutionCampaign(
       effectiveHostPolicy,
       checked.manifest.spec.taskpack,
     );
+    if (recomputedLockHash.hex !== existingCampaign.lockHash.hex) {
+      throw new EvolutionError(
+        'EVOLUTION_CONFLICT',
+        `resume baseline lockHash (${recomputedLockHash.hex}) disagrees with persisted campaign lockHash (${existingCampaign.lockHash.hex}); verify hostPolicy and taskpack match the original run`,
+        '/spec/taskpack',
+      );
+    }
     const driverConstraint = resolveTargetDriverConstraint(checked.taskpack, checked.targetCellId)
       ?? existingCampaign.driverConstraint;
 

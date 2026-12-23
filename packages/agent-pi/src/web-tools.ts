@@ -121,8 +121,13 @@ export function stripGuidanceSentinels(text: string): string {
   return text.replace(/===[^\r\n]*?===/g, '[stripped-sentinel]');
 }
 
+export function escapeUntrustedDelimiters(text: string, tagName: string): string {
+  const escapedTag = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return text.replace(new RegExp(`<(\\/?)\\s*${escapedTag}\\b`, 'gi'), `&lt;$1${tagName}`);
+}
+
 export function escapeUntrustedWebDelimiters(text: string): string {
-  return text.replace(/<(\/?)\s*untrusted_web_content\b/gi, '&lt;$1untrusted_web_content');
+  return escapeUntrustedDelimiters(text, 'untrusted_web_content');
 }
 
 export function frameUntrustedWebContent(

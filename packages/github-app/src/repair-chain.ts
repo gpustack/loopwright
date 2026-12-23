@@ -1225,10 +1225,12 @@ class GitHubRepairApiClient {
     readonly page: number;
     readonly perPage: number;
     readonly base?: string | undefined;
+    readonly head?: string | undefined;
   }): Promise<readonly RawGitHubPullRequest[]> {
     const baseQuery = options.base !== undefined ? `&base=${encodeURIComponent(options.base)}` : '';
+    const headQuery = options.head !== undefined ? `&head=${encodeURIComponent(options.head)}` : '';
     const sortQuery = options.state === 'all' ? '&sort=created&direction=desc' : '';
-    const url = `${this.#baseUrl}/repos/${this.#owner}/${this.#repo}/pulls?state=${options.state}${sortQuery}${baseQuery}&per_page=${options.perPage}&page=${options.page}`;
+    const url = `${this.#baseUrl}/repos/${this.#owner}/${this.#repo}/pulls?state=${options.state}${sortQuery}${baseQuery}${headQuery}&per_page=${options.perPage}&page=${options.page}`;
     const res = await fetchGitHubApiJson({
       url,
       token: this.#token,
@@ -2867,12 +2869,15 @@ export async function evaluateWorkflowRunRepairIntake(
       if (pageItems.length < REPAIR_PR_PAGE_SIZE) break;
     }
 
-    // Dedicated open-PR scan so a long-lived open repair PR pushed past the newest
-    // `MAX_REPAIR_PR_LIST_PAGES * REPAIR_PR_PAGE_SIZE` PRs is still detected for deduplication.
-    for (let page = 1; page <= MAX_REPAIR_PR_LIST_PAGES; page += 1) {
+    // Targeted open-PR scan scoped by exact chain branch head (`<owner>:<branchPrefix><chainId>/<attempt>`)
+    // so long-lived open repair PRs are always found without being blocked by >500 unrelated open PRs.
+    const repoOwner = options.repository.split('/')[0]!;
+    for (let attempt = 1; attempt <= repairChain.maxRepairIterations; attempt += 1) {
+      const targetHead = `${repoOwner}:${chainBranchPrefix}${attempt}`;
       const openPageItems = await client.fetchPullRequestsPage({
         state: 'open',
-        page,
+        head: targetHead,
+        page: 1,
         perPage: REPAIR_PR_PAGE_SIZE,
       });
       for (const pr of openPageItems) {
@@ -2882,15 +2887,6 @@ export async function evaluateWorkflowRunRepairIntake(
         if (!checked.ok) return checked.blocked;
         chainHistoryByNumber.set(checked.verified.prNumber, checked.verified);
       }
-      if (page === MAX_REPAIR_PR_LIST_PAGES && openPageItems.length === REPAIR_PR_PAGE_SIZE) {
-        return {
-          disposition: 'blocked',
-          code: 'ACTION_INPUT_INVALID',
-          reason: 'repair_open_pr_listing_truncated',
-          detail: `open pull request listing truncated at ${MAX_REPAIR_PR_LIST_PAGES * REPAIR_PR_PAGE_SIZE} open PRs`,
-        };
-      }
-      if (openPageItems.length < REPAIR_PR_PAGE_SIZE) break;
     }
 
     const repairPrsLast24h = counted24hPrNumbers.size;

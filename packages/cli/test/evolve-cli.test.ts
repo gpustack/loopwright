@@ -2618,7 +2618,7 @@ test('evolve-cli: local run --taskpack persists observed snapshot only after cle
     const snapFailLines = snapFailRun.stdout.trim().split('\n').map(line => JSON.parse(line) as { kind: string; data: { code?: string; status?: string; message?: string } });
     const diagLine = snapFailLines.find(e => e.kind === 'diagnostic');
     const resultLine = snapFailLines.find(e => e.kind === 'result');
-    assert.equal(diagLine?.data.code, 'UPSTREAM_SNAPSHOT_WRITE_FAILED');
+    assert.equal(diagLine?.data.code, 'UPSTREAM_SNAPSHOT_FETCH_FAILED');
     assert.equal(diagLine?.data.message?.includes(LOCAL_OAI_KEY), false);
     assert.equal(resultLine?.data.status, 'completed');
   } finally {

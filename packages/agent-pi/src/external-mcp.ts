@@ -721,12 +721,16 @@ export class HostMcpRegistry {
           options,
         );
         const textParts: string[] = [];
+        let nonTextCount = 0;
         for (const block of rawResult.content) {
           if (block.type === 'text') {
             textParts.push(this.#scrub(block.text));
           } else {
-            textParts.push('[non-text MCP content block omitted in text-only session]');
+            nonTextCount += 1;
           }
+        }
+        if (nonTextCount > 0) {
+          textParts.push(`[${nonTextCount} non-text MCP content block(s) omitted in text-only session]`);
         }
         if (textParts.length === 0) {
           textParts.push(rawResult.isError ? 'MCP tool returned an empty error response.' : '(empty MCP tool response)');
@@ -819,6 +823,7 @@ export {
   DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS,
   countPersistedWebCalls,
   createWebMcpServer,
+  escapeUntrustedDelimiters,
   escapeUntrustedWebDelimiters,
   frameUntrustedWebContent,
   renderSearchBodyTemplate,

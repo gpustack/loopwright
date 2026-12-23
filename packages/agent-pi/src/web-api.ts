@@ -63,6 +63,7 @@ export {
   WEB_LEDGER_SCAN_PAGE_SIZE,
   countPersistedWebCalls,
   createWebMcpServer,
+  escapeUntrustedDelimiters,
   escapeUntrustedWebDelimiters,
   frameUntrustedWebContent,
   renderSearchBodyTemplate,

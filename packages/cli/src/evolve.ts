@@ -22,7 +22,7 @@ import {
   HostMcpRegistry,
   type InProcessMcpServer,
 } from '@loopwright/agent-pi/mcp';
-import { stripGuidanceSentinels } from '@loopwright/agent-pi/web';
+import { escapeUntrustedDelimiters, stripGuidanceSentinels } from '@loopwright/agent-pi/web';
 import {
   assertWebSandboxPosture,
   buildDefaultAuthorPrompt,
@@ -704,11 +704,17 @@ function createEvolutionOpenAdapter(options: {
 
     mcpRegistry?.bindRunStore(host.store);
     const roleAllowedMcpServers = writtenTaskpack.roleMcpServers?.[adapterInput.roleId];
-    const opened = await openPiHostSessionAdapterV2(wrappedHost, adapterInput, {
-      ...(mcpRegistry !== undefined ? { mcpRegistry } : {}),
-      ...(roleAllowedMcpServers !== undefined ? { allowedMcpServers: roleAllowedMcpServers } : {}),
-      scrub: text => scrubber.scrub(text),
-    });
+    let opened: Awaited<ReturnType<typeof openPiHostSessionAdapterV2>>;
+    try {
+      opened = await openPiHostSessionAdapterV2(wrappedHost, adapterInput, {
+        ...(mcpRegistry !== undefined ? { mcpRegistry } : {}),
+        ...(roleAllowedMcpServers !== undefined ? { allowedMcpServers: roleAllowedMcpServers } : {}),
+        scrub: text => scrubber.scrub(text),
+      });
+    } catch (err) {
+      mcpRegistry?.bindRunStore(null);
+      throw err;
+    }
     if (!opened.ok) {
       mcpRegistry?.bindRunStore(null);
       return opened;
@@ -930,8 +936,10 @@ export function createCliEvolutionEvaluator(options: {
             ...(seedContext.failureSummary.length > 0 ? [`failureSummary: ${seedContext.failureSummary}`] : []),
           ].join('\n');
           const scrubbedBody = taskpackScrubber.scrub(coreScrubber.scrub(rawBody));
-          const safeBody = stripGuidanceSentinels(scrubbedBody)
-            .replace(/<(\/?)\s*untrusted_breakout_seed\b/gi, '&lt;$1untrusted_breakout_seed');
+          const safeBody = escapeUntrustedDelimiters(
+            stripGuidanceSentinels(scrubbedBody),
+            'untrusted_breakout_seed',
+          );
           return [
             '',
             '',
