@@ -280,9 +280,9 @@ export function isAllowedWebDomain(rawHostname: string, allowedDomains: readonly
 
 #### Phase 2 — Shared SSRF Guard, Deterministic Web/Doc Upstreams, and Reserved `mcp__web__*` Tools
 
-- [ ] **T4 · Implement connection-time SSRF guard and deterministic HTML/Markdown extractor in `@loopwright/agent-pi`**
+- [x] **T4 · Implement connection-time SSRF guard and deterministic HTML/Markdown extractor in `@loopwright/agent-pi`**
       Blocked by: None *(review input from T0 before locking table-extraction defaults)*
-      Owns: `packages/agent-pi/src/ssrf-guard.ts`, `packages/agent-pi/src/html-extract.ts`, `packages/agent-pi/src/index.ts`, `packages/agent-pi/test/ssrf-guard.test.ts`, `packages/agent-pi/test/html-extract.test.ts`
+      Owns: `packages/agent-pi/src/ssrf-guard.ts`, `packages/agent-pi/src/html-extract.ts`, `packages/agent-pi/src/web-api.ts`, `packages/agent-pi/package.json` (`./web` subpath), `packages/agent-pi/test/ssrf-guard.test.ts`, `packages/agent-pi/test/html-extract.test.ts`
       Gate: review
       Acceptance: `ssrf-guard.ts` implements `https.request({ lookup })` DNS pinning blocking all private/loopback/CGNAT (`100.64.0.0/10`)/link-local/IPv4-mapped/ULA/multicast CIDRs, manual redirects (`<= 3` hops, re-checking scheme + `allowedDomains` + SSRF + stripping `Authorization` cross-origin), `zlib` decompression-bomb limits, proxy fail-closed check, and strict `isAllowedWebDomain`. `html-extract.ts` implements deterministic HTML noise stripping, `headerContains`/`afterHeading`/`columns` table extraction, GBK/UTF-8 `TextDecoder`, worker-isolated safe-subset regex extraction, and `sha256:<64hex>` canonical fingerprinting.
       Verify: `npm run build && npm run typecheck && node --test .test-build/packages/agent-pi/test/ssrf-guard.test.js .test-build/packages/agent-pi/test/html-extract.test.js`

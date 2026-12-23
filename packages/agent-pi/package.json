@@ -32,6 +32,10 @@
     "./mcp": {
       "types": "./dist/external-mcp.d.ts",
       "import": "./dist/external-mcp.js"
+    },
+    "./web": {
+      "types": "./dist/web-api.d.ts",
+      "import": "./dist/web-api.js"
     }
   }
 }
