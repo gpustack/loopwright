@@ -9,7 +9,7 @@ import { SecretScrubber as CoreSecretScrubber } from '@loopwright/core';
 import { STANDARD_PI_PROVIDER_ENV } from '@loopwright/agent-pi/catalog';
 import { createWebMcpServer, HostMcpRegistry, type InProcessMcpServer } from '@loopwright/agent-pi/mcp';
 import { compilePlan, formatRunReport, inspectRun, loadTrustedConfiguration, parseReportOutputFormats, readStatus, reconcileCycle, resumeCycle, resumeCycleWithPorts, runCycle, runCycleWithPorts, stepCancel, stepNext, stepSubmit, type ControllerDiagnostic, type ControllerPorts, type CycleExecution, type InspectRunValue, type LoadedConfiguration, type ReportCheckItem, type ReportModelInfo, type ReportOutputFormat, type RoleModelOverride, type RunReportInput, type StepTickResult } from '@loopwright/controller';
-import { alignBaselineRevisions, assertCleanArtifact, BASELINE_CONFLICT_REASON, buildDefaultAuthorPrompt, checkTaskpackSuite, collectManifestSecretEnvNames, collectMcpReferencedEnvNames, collectWebReferencedEnvNames, compileDeclarativeTaskpack, computeTaskpackDigests, createTaskpackDecisionPort, DEFAULT_HOST_BUDGETS, DEFAULT_LOCAL_COMMAND_GATE_ENV, discoverTaskpackUpstreamsV2, evaluateUpstreamIntakeDisposition, executeTurnkeyCycle, finalizeLocalTurnkeyMemory, formatWorkspaceResourcesManifest, insideRoot, loadDeclarativeTaskpack, loadPiModelsJson, LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV, negotiateSandboxBackend, normalizeRelativePath, openStagedTaskpackStepGate, parseActionInputLimits, parseAllowedHostMounts, parseBaselineAlignmentPolicy, parseLoopwrightEnvLimits, REPOSITORY_FULL_NAME_PATTERN, resolveDefaultProviderTokenEnv, resolveDigestLockfilePath, resolveEffectiveTaskpackSandboxPolicy, resolveExternalMcpConfigs, resolveRepositoryAndRevisions, resolveTaskpackModelCandidates, resolveTaskpackModelSelection, resolveTaskpackSuite, runTaskpackPreflight, SecretScrubber, selectHealthyModelCandidate, serializePrettyYaml, stageCompiledInstructionResources, stageTaskpackForStep, startLocalCommandGateServer, TaskpackError, validateGateToolchainPath, verifyDigestLockfile, writeDigestLockfile, type BaselineAlignmentOverride, type BaselineAlignmentResult, type CompiledTaskpack, type ExecutionHostPolicy, type HostGateEndpointPlan, type HostRoleSelection, type HostTaskpackBindings, type LoadedTaskpackSuite, type LocalCommandGateServer, type ParsedPiModelsJson, type PiThinkingLevel, type ResolvedModelCandidate, type RunTaskpackPreflightResult, type StagedTaskpackStepGateHandle, type SuiteResolutionResult, type TaskpackErrorCode, type TaskpackManifest, type TaskpackUpstreamRecord, type TurnkeyCycleAttemptSummary, type WrittenCompiledTaskpack } from '@loopwright/taskpack';
+import { alignBaselineRevisions, assertCleanArtifact, assertWebSandboxPosture, BASELINE_CONFLICT_REASON, buildDefaultAuthorPrompt, checkTaskpackSuite, collectManifestSecretEnvNames, collectMcpReferencedEnvNames, collectWebReferencedEnvNames, compileDeclarativeTaskpack, computeTaskpackDigests, createTaskpackDecisionPort, DEFAULT_HOST_BUDGETS, DEFAULT_LOCAL_COMMAND_GATE_ENV, discoverTaskpackUpstreamsV2, evaluateUpstreamIntakeDisposition, executeTurnkeyCycle, finalizeLocalTurnkeyMemory, formatWorkspaceResourcesManifest, insideRoot, isWebEnabled, loadDeclarativeTaskpack, loadPiModelsJson, LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV, normalizeRelativePath, openStagedTaskpackStepGate, parseActionInputLimits, parseAllowedHostMounts, parseBaselineAlignmentPolicy, parseLoopwrightEnvLimits, readBoundedRegularFile, REPOSITORY_FULL_NAME_PATTERN, resolveDefaultProviderTokenEnv, resolveDigestLockfilePath, resolveExternalMcpConfigs, resolveRepositoryAndRevisions, resolveTaskpackModelCandidates, resolveTaskpackModelSelection, resolveTaskpackSuite, runTaskpackPreflight, SecretScrubber, selectHealthyModelCandidate, serializePrettyYaml, stageCompiledInstructionResources, stageTaskpackForStep, startLocalCommandGateServer, TaskpackError, validateGateToolchainPath, verifyDigestLockfile, writeDigestLockfile, type BaselineAlignmentOverride, type BaselineAlignmentResult, type CompiledTaskpack, type ExecutionHostPolicy, type HostGateEndpointPlan, type HostRoleSelection, type HostTaskpackBindings, type LoadedTaskpackSuite, type LocalCommandGateServer, type ParsedPiModelsJson, type PiThinkingLevel, type ResolvedModelCandidate, type RunTaskpackPreflightResult, type StagedTaskpackStepGateHandle, type SuiteResolutionResult, type TaskpackErrorCode, type TaskpackManifest, type TaskpackUpstreamRecord, type TurnkeyCycleAttemptSummary, type WrittenCompiledTaskpack } from '@loopwright/taskpack';
 import { EVOLVE_ACTIONS, parseArguments, UsageError, type Arguments } from './arguments.js';
 import { appendStepSummary, initDraft, writeOutput } from './draft.js';
 import { evaluateClosureMatrix, CLOSURE_FALSIFICATION_FORBIDDEN, type ClosureMatrixReport } from './closure.js';
@@ -21,7 +21,7 @@ function resolveCliVersion(): string {
   return '0.0.0';
 }
 const CLI_VERSION = resolveCliVersion();
-const HELP = `loopwright ${CLI_VERSION}\ninit --directory DIR [--force] [--json]\ncheck --config FILE --registry FILE --registry-sha256 HEX [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--json] [--output FILE]\nrun --dry-run --config FILE --registry FILE --registry-sha256 HEX [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--json] [--output FILE]\nrun --config FILE --registry FILE --registry-sha256 HEX --repo DIR --run-root DIR --run-id ID [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nrun --dry-run --taskpack FILE --repo DIR [--mode candidate|no-change|auto] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output FILE]\nrun --taskpack FILE --repo DIR --run-root DIR --run-id ID [--mode candidate|no-change|auto] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nresume --run-root DIR --run-id ID --config FILE --registry FILE --registry-sha256 HEX --repo DIR [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep next --run-root DIR --run-id ID (--taskpack FILE --repo DIR | --config FILE --registry FILE --registry-sha256 HEX --repo DIR | [--repo DIR]) [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--mode candidate|no-change] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--reissue-lease] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep submit --run-root DIR --run-id ID --lease TOKEN [--submission-file FILE] [--status completed|no_change|failed|blocked] [--reason TEXT] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep cancel --run-root DIR --run-id ID [--json] [--output-format FORMATS] [--step-summary-file FILE]\ndigest sync --taskpack FILE [--repo DIR] [--check] [--json]\nsuite check --suite FILE [--repo DIR] [--verify-digests] [--json]\nsuite resolve --suite FILE [--repo DIR] [--event NAME] [--schedule KEY] [--comment-body TEXT] [--pr-head-ref REF] [--pr-base-ref REF] [--domain ID] [--json]\nreconcile --config FILE --registry FILE --registry-sha256 HEX --repo DIR --run-root DIR --run-id ID --receipt FILE [--allow-workflow-writes] [--json] [--output FILE] [--output-format FORMATS] [--step-summary-file FILE]\nstatus --run-root DIR --run-id ID [--json]\ninspect --run-root DIR --run-id ID [--json] [--output DIR]\nclosure [--repo DIR] [--output FILE] [--json] [--verify-failures]\napp-serve --config FILE [--repo DIR] [--json]\nevolve check --campaign FILE [--repo DIR] [--json]\nevolve check --bundle DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\nevolve run --campaign FILE --state DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve resume --campaign DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve status --campaign DIR [--json]\nevolve inspect --campaign DIR [--island ID] [--individual ID] [--json]\nevolve summary --campaign DIR --out FILE [--overwrite] [--json]\nevolve export --campaign DIR --out DIR [--format dir|oci-layout] [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve export --campaign DIR --snapshot --out DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve import --bundle DIR --state DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\nConfig and registry files accept YAML (.yaml, .yml) or JSON (.json); init writes controller.draft.yaml and registry.draft.yaml.\nStatic plans do not establish execution readiness. Strict proven_bound is the default.\nJSON verification requires both complete manifests and framing to fit the 16384-byte header; selected file <=1032184 bytes.\n`;
+const HELP = `loopwright ${CLI_VERSION}\ninit --directory DIR [--force] [--json]\ncheck --config FILE --registry FILE --registry-sha256 HEX [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--json] [--output FILE]\nrun --dry-run --config FILE --registry FILE --registry-sha256 HEX [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--json] [--output FILE]\nrun --config FILE --registry FILE --registry-sha256 HEX --repo DIR --run-root DIR --run-id ID [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nrun --dry-run --taskpack FILE --repo DIR [--mode candidate|no-change|auto] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--allow-unisolated-web] [--allow-host-mounts PATHS] [--json] [--output FILE]\nrun --taskpack FILE --repo DIR --run-root DIR --run-id ID [--mode candidate|no-change|auto] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--allow-unisolated-web] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nresume --run-root DIR --run-id ID --config FILE --registry FILE --registry-sha256 HEX --repo DIR [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep next --run-root DIR --run-id ID (--taskpack FILE --repo DIR | --config FILE --registry FILE --registry-sha256 HEX --repo DIR | [--repo DIR]) [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--mode candidate|no-change] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--reissue-lease] [--allow-privileged] [--allow-workflow-writes] [--allow-unisolated-web] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep submit --run-root DIR --run-id ID --lease TOKEN [--submission-file FILE] [--status completed|no_change|failed|blocked] [--reason TEXT] [--allow-privileged] [--allow-workflow-writes] [--allow-unisolated-web] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep cancel --run-root DIR --run-id ID [--json] [--output-format FORMATS] [--step-summary-file FILE]\ndigest sync --taskpack FILE [--repo DIR] [--check] [--json]\nsuite check --suite FILE [--repo DIR] [--verify-digests] [--json]\nsuite resolve --suite FILE [--repo DIR] [--event NAME] [--event-path FILE] [--changed-files PATHS] [--schedule KEY] [--comment-body TEXT] [--pr-head-ref REF] [--pr-base-ref REF] [--domain ID] [--json]\nreconcile --config FILE --registry FILE --registry-sha256 HEX --repo DIR --run-root DIR --run-id ID --receipt FILE [--allow-workflow-writes] [--json] [--output FILE] [--output-format FORMATS] [--step-summary-file FILE]\nstatus --run-root DIR --run-id ID [--json]\ninspect --run-root DIR --run-id ID [--json] [--output DIR]\nclosure [--repo DIR] [--output FILE] [--json] [--verify-failures]\napp-serve --config FILE [--repo DIR] [--json]\nevolve check --campaign FILE [--repo DIR] [--json]\nevolve check --bundle DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\nevolve run --campaign FILE --state DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve resume --campaign DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve status --campaign DIR [--json]\nevolve inspect --campaign DIR [--island ID] [--individual ID] [--json]\nevolve summary --campaign DIR --out FILE [--overwrite] [--json]\nevolve export --campaign DIR --out DIR [--format dir|oci-layout] [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve export --campaign DIR --snapshot --out DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve import --bundle DIR --state DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\nConfig and registry files accept YAML (.yaml, .yml) or JSON (.json); init writes controller.draft.yaml and registry.draft.yaml.\nStatic plans do not establish execution readiness. Strict proven_bound is the default.\nJSON verification requires both complete manifests and framing to fit the 16384-byte header; selected file <=1032184 bytes.\n`;
 const EVOLVE_HELP = `loopwright ${CLI_VERSION} evolve\nevolve check --campaign FILE [--repo DIR] [--json]\nevolve check --bundle DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\nevolve run --campaign FILE --state DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve resume --campaign DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve status --campaign DIR [--json]\nevolve inspect --campaign DIR [--island ID] [--individual ID] [--json]\nevolve summary --campaign DIR --out FILE [--overwrite] [--json]\nevolve export --campaign DIR --out DIR [--format dir|oci-layout] [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve export --campaign DIR --snapshot --out DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve import --bundle DIR --state DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\n`;
 export interface Envelope { readonly version: 1; readonly kind: 'plan' | 'event' | 'status' | 'inspection' | 'result' | 'diagnostic' | 'incident' | 'closure' | 'step' | 'digest' | 'suite'; readonly sequence: number; readonly runId: string | null; readonly data: unknown }
 export function encoded(value: unknown): string {
@@ -468,12 +468,37 @@ async function runSuiteCommand(args: Arguments, emit: EmitFn): Promise<number> {
     const suiteEnv: NodeJS.ProcessEnv = (!hasExplicitLoopwrightRepo && matchesGithubWorkspace)
       ? process.env
       : { ...process.env, GITHUB_REPOSITORY: undefined };
+    let eventPayload: unknown;
+    if (args.values.has('event-path')) {
+      const eventFilePath = resolve(args.values.get('event-path')!);
+      const rawEventBytes = await readBoundedRegularFile(
+        eventFilePath,
+        1_048_576,
+        (message): never => {
+          throw new TaskpackError('ACTION_INPUT_INVALID', `--event-path: ${message}`, '/event-path');
+        },
+      );
+      try {
+        eventPayload = JSON.parse(Buffer.from(rawEventBytes).toString('utf8'));
+      } catch {
+        throw new TaskpackError('ACTION_INPUT_INVALID', '--event-path file must contain valid JSON', '/event-path');
+      }
+    }
+    let changedFiles: readonly string[] | undefined;
+    if (args.values.has('changed-files')) {
+      const rawFiles = args.values.get('changed-files')!;
+      changedFiles = Object.freeze(rawFiles.split(',').map(s => s.trim()).filter(s => s.length > 0));
+    }
+    const eventName = args.values.get('event');
     const resolution: SuiteResolutionResult = await resolveTaskpackSuite({
       repositoryRoot: repoRoot,
       suitePath,
       baseRevision: 'HEAD',
       ...(repositoryFullName !== undefined ? { repositoryFullName } : {}),
-      ...(args.values.has('event') ? { eventName: args.values.get('event') } : {}),
+      ...(eventName !== undefined ? { eventName } : {}),
+      ...(eventPayload !== undefined ? { eventPayload } : {}),
+      ...(changedFiles !== undefined ? { changedFiles, changedFilesCount: changedFiles.length } : {}),
+      ...(eventName === 'pull_request' || changedFiles !== undefined ? { evaluateHandoffSlices: true } : {}),
       ...(args.values.has('schedule') ? { schedule: args.values.get('schedule') } : {}),
       ...(args.values.has('comment-body') ? { commentBody: args.values.get('comment-body') } : {}),
       ...(args.values.has('pr-head-ref') ? { prHeadRef: args.values.get('pr-head-ref') } : {}),
@@ -966,37 +991,6 @@ async function validateManifestCommandToolchainPaths(
   }
 }
 
-function assertLocalWebSandboxPosture(options: {
-  readonly manifest: TaskpackManifest;
-  readonly repositoryRoot: string;
-  readonly relativeTaskpackPath: string;
-  readonly hostPolicy: ExecutionHostPolicy;
-  readonly env: NodeJS.ProcessEnv;
-}): void {
-  const webEnabled = options.manifest.spec.web?.fetch?.enabled === true
-    || options.manifest.spec.web?.search?.enabled === true;
-  if (!webEnabled) return;
-  const sandboxPolicy = resolveEffectiveTaskpackSandboxPolicy(options.manifest, {
-    workspaceRoot: options.repositoryRoot,
-    relativeTaskpackPath: options.relativeTaskpackPath,
-    policyProfile: 'local',
-    hostPolicy: options.hostPolicy,
-    env: options.env,
-  });
-  const negotiated = negotiateSandboxBackend(sandboxPolicy);
-  if (!negotiated.capabilities.includes('networkIsolation')) {
-    const manifestAllowed = options.manifest.spec.execution?.capabilities.allowUnisolatedWeb === true;
-    const hostAllowed = options.hostPolicy.allowUnisolatedWeb === true;
-    if (!(manifestAllowed && hostAllowed)) {
-      throw new TaskpackError(
-        'SANDBOX_CAPABILITY_INSUFFICIENT',
-        `spec.web requires a sandbox backend with networkIsolation capability; "${negotiated.backendId}" lacks networkIsolation and dual-key allowUnisolatedWeb unlock is not enabled`,
-        '/spec/web',
-      );
-    }
-  }
-}
-
 async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn): Promise<number> {
   const get = (key: string) => args.values.get(key)!;
   const dryRun = args.flags.has('dry-run');
@@ -1420,7 +1414,7 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
     }
 
     const effectiveMcpDecls = manifest.spec.mcp?.servers ?? [];
-    const webEnabled = manifest.spec.web?.fetch?.enabled === true || manifest.spec.web?.search?.enabled === true;
+    const webEnabled = isWebEnabled(manifest.spec.web);
     const webReferencedEnvs = collectWebReferencedEnvNames(manifest.spec.web);
     const forbiddenCommandEnvNames = new Set<string>([
       ...Object.values(STANDARD_PI_PROVIDER_ENV),
@@ -1444,10 +1438,11 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
 
     if (!isAutoNoChange && (effectiveMcpDecls.length > 0 || webEnabled)) {
       if (webEnabled) {
-        assertLocalWebSandboxPosture({
+        assertWebSandboxPosture({
           manifest,
           repositoryRoot: repoRoot,
           relativeTaskpackPath,
+          policyProfile: 'local',
           hostPolicy,
           env: process.env,
         });

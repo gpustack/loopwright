@@ -598,7 +598,7 @@ describe('Dual-key operator unlock, authorized preflight, mode: auto, and multi-
   });
 
   it('refuses self-granted privileged capabilities in multi-tenant service.ts', async () => {
-    assert.deepEqual(MULTI_TENANT_HOST_POLICY, { policyProfile: 'github', allowPrivileged: false, allowWorkflowWrites: false, allowedHostMounts: [] });
+    assert.deepEqual(MULTI_TENANT_HOST_POLICY, { policyProfile: 'github', allowPrivileged: false, allowWorkflowWrites: false, allowUnisolatedWeb: false, allowedHostMounts: [] });
     const privilegedManifest = validateTaskpackV2Manifest(
       {
         apiVersion: 'loopwright.dev/v1alpha1',

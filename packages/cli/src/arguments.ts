@@ -24,7 +24,7 @@ interface CommandRule {
 const commands: Record<Exclude<Arguments['command'], 'step' | 'digest' | 'suite' | 'evolve'>, CommandRule> = {
   init: { required: ['directory'], values: ['directory'], flags: ['force', 'json'] },
   check: { required: ['config', 'registry', 'registry-sha256'], values: ['config', 'registry', 'registry-sha256', 'output'], flags: ['json'], allowRoleModel: true },
-  run: { required: [], values: ['config', 'registry', 'registry-sha256', 'taskpack', 'mode', 'baseline-alignment', 'source-revision', 'repo', 'run-root', 'run-id', 'output', 'output-format', 'step-summary-file', 'allow-host-mounts'], flags: ['json', 'dry-run', 'allow-privileged', 'allow-workflow-writes'], allowRoleModel: true },
+  run: { required: [], values: ['config', 'registry', 'registry-sha256', 'taskpack', 'mode', 'baseline-alignment', 'source-revision', 'repo', 'run-root', 'run-id', 'output', 'output-format', 'step-summary-file', 'allow-host-mounts'], flags: ['json', 'dry-run', 'allow-privileged', 'allow-workflow-writes', 'allow-unisolated-web'], allowRoleModel: true },
   resume: { required: ['config', 'registry', 'registry-sha256', 'repo', 'run-root', 'run-id'], values: ['config', 'registry', 'registry-sha256', 'repo', 'run-root', 'run-id', 'output-format', 'step-summary-file'], flags: ['json', 'allow-privileged', 'allow-workflow-writes'], allowRoleModel: true },
   reconcile: { required: ['config', 'registry', 'registry-sha256', 'repo', 'run-root', 'run-id', 'receipt'], values: ['config', 'registry', 'registry-sha256', 'repo', 'run-root', 'run-id', 'receipt', 'output', 'output-format', 'step-summary-file'], flags: ['json', 'allow-workflow-writes'] },
   status: { required: ['run-root', 'run-id'], values: ['run-root', 'run-id'], flags: ['json'] },
@@ -47,7 +47,7 @@ const suiteRules: Record<SuiteAction, CommandRule> = {
   },
   resolve: {
     required: ['suite'],
-    values: ['suite', 'repo', 'event', 'schedule', 'comment-body', 'pr-head-ref', 'pr-base-ref', 'domain'],
+    values: ['suite', 'repo', 'event', 'event-path', 'changed-files', 'schedule', 'comment-body', 'pr-head-ref', 'pr-base-ref', 'domain'],
     flags: ['json'],
   },
 };
@@ -98,13 +98,13 @@ const stepRules: Record<StepAction, CommandRule> = {
   next: {
     required: ['run-root', 'run-id'],
     values: ['run-root', 'run-id', 'config', 'registry', 'registry-sha256', 'taskpack', 'repo', 'mode', 'baseline-alignment', 'source-revision', 'output-format', 'step-summary-file', 'allow-host-mounts'],
-    flags: ['reissue-lease', 'json', 'allow-privileged', 'allow-workflow-writes'],
+    flags: ['reissue-lease', 'json', 'allow-privileged', 'allow-workflow-writes', 'allow-unisolated-web'],
     allowRoleModel: true,
   },
   submit: {
     required: ['run-root', 'run-id', 'lease'],
     values: ['run-root', 'run-id', 'lease', 'submission-file', 'status', 'reason', 'output-format', 'step-summary-file', 'allow-host-mounts'],
-    flags: ['json', 'allow-privileged', 'allow-workflow-writes'],
+    flags: ['json', 'allow-privileged', 'allow-workflow-writes', 'allow-unisolated-web'],
   },
   cancel: {
     required: ['run-root', 'run-id'],
@@ -279,7 +279,7 @@ export function parseArguments(argv: readonly string[]): Arguments {
     parseOptions(2, key => rule.flags.includes(key), key => rule.values.includes(key), false);
     if (rule.required.some(key => !values.has(key))) throw new UsageError();
     if (values.get('suite')!.trim().length === 0) throw new UsageError();
-    for (const nonEmptyKey of ['repo', 'event', 'schedule', 'pr-head-ref', 'pr-base-ref', 'domain']) {
+    for (const nonEmptyKey of ['repo', 'event', 'event-path', 'schedule', 'pr-head-ref', 'pr-base-ref', 'domain']) {
       if (values.has(nonEmptyKey) && values.get(nonEmptyKey)!.trim().length === 0) throw new UsageError();
     }
     return {
@@ -377,6 +377,7 @@ export function parseArguments(argv: readonly string[]): Arguments {
         ['repo', 'run-root', 'run-id', 'output-format', 'step-summary-file', 'allow-host-mounts'].some(key => values.has(key))
         || flags.has('allow-privileged')
         || flags.has('allow-workflow-writes')
+        || flags.has('allow-unisolated-web')
       )) throw new UsageError();
     }
   }

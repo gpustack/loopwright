@@ -40,12 +40,16 @@ inputs:
     description: "Dual-key operator unlock allowing manifests declaring spec.execution.capabilities.allowWorkflowWrites: true to modify .github/workflows/** when 'true'."
     required: false
     default: 'false'
+  allow-unisolated-web:
+    description: "Dual-key operator unlock allowing manifests declaring spec.execution.capabilities.allowUnisolatedWeb: true to enable spec.web on sandboxes without networkIsolation when 'true'."
+    required: false
+    default: 'false'
   allow-host-mounts:
     description: "Dual-key operator allowlist (comma- or newline-separated absolute host paths, e.g. '/var/run/docker.sock') authorizing command.v1 parameters.mounts entries when combined with allow-privileged-execution: 'true'."
     required: false
     default: ''
   event-name:
-    description: 'Triggering event name (schedule, workflow_dispatch, repository_dispatch, release, issue_comment, pull_request_review).'
+    description: 'Triggering event name (schedule, workflow_dispatch, repository_dispatch, release, pull_request, push, workflow_run, issue_comment, pull_request_review).'
     required: false
     default: 'workflow_dispatch'
   event-path:
@@ -177,6 +181,9 @@ outputs:
   matrix:
     description: 'Deterministic JSON matrix ({ include: [...] }) emitted when suite resolution runs.'
     value: ${{ steps.loopwright-entrypoint.outputs.matrix }}
+  handoff-matrix:
+    description: 'Deterministic JSON post-merge handoff matrix ({ include: [...] }) emitted for matching matrix-output Suite handoffs.'
+    value: ${{ steps.loopwright-entrypoint.outputs.handoff-matrix }}
 
 runs:
   using: 'composite'
@@ -197,6 +204,7 @@ runs:
         INPUT_MODE: ${{ inputs.mode }}
         INPUT_ALLOW-PRIVILEGED-EXECUTION: ${{ inputs.allow-privileged-execution }}
         INPUT_ALLOW-WORKFLOW-WRITES: ${{ inputs.allow-workflow-writes }}
+        INPUT_ALLOW-UNISOLATED-WEB: ${{ inputs.allow-unisolated-web }}
         INPUT_ALLOW-HOST-MOUNTS: ${{ inputs.allow-host-mounts }}
         INPUT_EVENT-NAME: ${{ inputs.event-name }}
         INPUT_EVENT-PATH: ${{ inputs.event-path }}

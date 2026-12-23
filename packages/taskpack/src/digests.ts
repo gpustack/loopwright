@@ -375,8 +375,8 @@ export function resolveDigestLockfilePath(
 
 /**
  * Collect all deterministic runtime-hashed files and check-script parent directories referenced
- * by a Taskpack 2.0 manifest (`preflight.script`, `command.v1` parent directories, top-level and
- * per-role `instructions` and `skills`).
+ * by a Taskpack 2.0 manifest (`preflight.script`, `outputs.slices.script`, `command.v1` parent
+ * directories, top-level and per-role `instructions` and `skills`).
  */
 export function collectTaskpackDigestTargets(
   taskpack: TaskpackManifest | TaskpackV2Manifest,
@@ -396,6 +396,10 @@ export function collectTaskpackDigestTargets(
 
   if (taskpack.spec.preflight !== undefined) {
     addTarget(taskpack.spec.preflight.script, 'file', '/spec/preflight/script');
+  }
+
+  if (taskpack.spec.outputs?.slices?.kind === 'script') {
+    addTarget(taskpack.spec.outputs.slices.script, 'file', '/spec/outputs/slices/script');
   }
 
   for (const [idx, check] of taskpack.spec.verification.localChecks.entries()) {

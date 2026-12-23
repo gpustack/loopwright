@@ -16,10 +16,36 @@ export {
 } from './types.js';
 
 export {
+  fetchPullRequestChangedFiles,
   intakeWebhookDelivery,
+  validatePullRequestMergedPayload,
+  validateTagPushPayload,
+  validateWorkflowRunCompletedPayload,
   verifyWebhookSignature,
   WebhookDeliveryStore,
+  type FetchPullRequestChangedFilesOptions,
+  type FetchPullRequestChangedFilesResult,
+  type PullRequestMergedValidationResult,
+  type TagPushValidationResult,
+  type WorkflowRunCompletedValidationResult,
 } from './webhook.js';
+export {
+  DEFAULT_WORKFLOW_DISPATCH_TIMEOUT_MS,
+  dispatchSuiteHandoffs,
+  MAX_WORKFLOW_DISPATCH_INPUT_KEYS,
+  MAX_WORKFLOW_DISPATCH_INPUT_VALUE_CHARS,
+  MAX_WORKFLOW_DISPATCH_SLICES,
+  MAX_WORKFLOW_DISPATCH_TIMEOUT_MS,
+  WORKFLOW_DISPATCH_HANDOFF_RECEIPT_KIND,
+  WORKFLOW_DISPATCH_HANDOFF_RECEIPT_VERSION,
+  type DispatchSuiteHandoffsOptions,
+  type ResolvedSuiteHandoffPlan,
+  type SuiteHandoffDispatchEntry,
+  type SuiteHandoffInput,
+  type WorkflowDispatchAuth,
+  type WorkflowDispatchHandoffReceipt,
+  type WorkflowDispatchHandoffStatus,
+} from './handoff-dispatch.js';
 export { TenantAdmissionQueue } from './tenant-queue.js';
 export {
   assertCleanArtifact,
@@ -34,6 +60,7 @@ export {
 } from './token-broker.js';
 export {
   buildDefaultAuthorPrompt,
+  buildSuiteHandoffMatrix,
   createTaskpackDecisionPort,
   evaluateCommentPayload,
   mergeMcpServerDeclarations,
@@ -44,6 +71,8 @@ export {
   type CommentEvaluationOptions,
   type CreateTaskpackDecisionPortOptions,
   type SuiteActionEntrypointResult,
+  type SuiteHandoffMatrix,
+  type SuiteHandoffMatrixEntry,
   type TurnkeyActionEntrypointInput,
   type TurnkeyActionEntrypointResult,
   type TurnkeyActionExecutionReport,

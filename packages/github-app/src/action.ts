@@ -5,19 +5,25 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PI_THINKING_LEVELS, PI_WIRE_APIS, STANDARD_PI_PROVIDER_ENV, isOAuthOnlyPiProvider, resolveCatalogModel } from '@loopwright/agent-pi/catalog';
-import { HostMcpRegistry, type ExternalMcpServerConfig } from '@loopwright/agent-pi/mcp';
+import { HostMcpRegistry, type ExternalMcpServerConfig, type InProcessMcpServer } from '@loopwright/agent-pi/mcp';
 import { formatDurationMs, formatTokenCount, type AdvisoryDecisionPort, type ReportMcpServerInfo } from '@loopwright/controller';
 import { DECISION_PROVIDER_API_KEY_ENV, type DecisionTransport } from '@loopwright/decisions';
 import {
   alignBaselineRevisions,
+  assertWebSandboxPosture,
   BASELINE_CONFLICT_REASON,
   boundUtf8Lines,
   buildDefaultAuthorPrompt,
+  buildTaskpackWebMcpServer,
   collectHostCredentialEnvNames,
   collectHostGateCredentialEnvNames,
+  collectWebReferencedEnvNames,
   createTaskpackDecisionPort,
   insideRoot,
+  isWebEnabled,
   loadTaskpackSuite,
+  matchTaskpackTriggerEvent,
+  MAX_PULL_REQUEST_CHANGED_FILES,
   mergeMcpServerDeclarations,
   parseAllowedHostMounts,
   parseBaselineAlignmentPolicy,
@@ -33,10 +39,16 @@ import {
   type LoadedTaskpackSuite,
   type LoadedTaskpackSuiteDomain,
   type ResolvedBaselineAlignmentConfig,
+  type SuiteHandoffPlan,
   type SuiteMatrixCell,
   type SuiteResolutionResult,
   type TargetMatrixCell,
 } from '@loopwright/taskpack';
+import {
+  dispatchSuiteHandoffs,
+  type WorkflowDispatchAuth,
+  type WorkflowDispatchHandoffReceipt,
+} from './handoff-dispatch.js';
 import {
   LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV, loadPiModelsJson, resolveDefaultProviderTokenEnv, resolveTaskpackModelCandidates,
   resolveTaskpackModelSelection, selectHealthyModelCandidate,
@@ -64,7 +76,19 @@ import {
   parseLoopwrightEnvLimits, prepareTaskpackIntake, resolveTaskpackMemoryLocation, stageCompiledInstructionResources,
   validateCommentGuidance,
 } from './taskpack.js';
-import { assertCleanArtifact, SecretScrubber } from './token-broker.js';
+import {
+  assertCleanArtifact,
+  createGitHubRestTokenTransport,
+  InstallationTokenBroker,
+  SecretScrubber,
+} from './token-broker.js';
+import {
+  fetchPullRequestChangedFiles,
+  validatePullRequestMergedPayload,
+  validateTagPushPayload,
+  validateWorkflowRunCompletedPayload,
+  type PullRequestMergedValidationResult,
+} from './webhook.js';
 import {
   createTurnkeyCycleDelegate, normalizeControllerRunId,
   startLocalCommandGateServer, validateGateToolchainPath,
@@ -101,6 +125,12 @@ export {
   type CreateTaskpackDecisionPortOptions,
 };
 
+export type SuiteHandoffMatrixEntry = Readonly<Record<string, string>>;
+
+export interface SuiteHandoffMatrix {
+  readonly include: readonly SuiteHandoffMatrixEntry[];
+}
+
 export interface SuiteActionEntrypointResult {
   readonly kind: 'eligible' | 'deferred' | 'ignored';
   readonly disposition: 'eligible' | 'deferred' | 'ignored';
@@ -108,6 +138,8 @@ export interface SuiteActionEntrypointResult {
   readonly detail?: string | undefined;
   readonly suite: SuiteResolutionResult;
   readonly matrix: { readonly include: readonly SuiteMatrixCell[] };
+  readonly handoffMatrix?: SuiteHandoffMatrix | undefined;
+  readonly handoffReceipts?: readonly WorkflowDispatchHandoffReceipt[] | undefined;
 }
 
 export type TurnkeyActionEntrypointResult = ActionEntrypointResult | SuiteActionEntrypointResult;
@@ -128,6 +160,8 @@ export function serializeActionResultSummary(
       ...(result.detail !== undefined ? { detail: result.detail } : {}),
       suite: result.suite,
       matrix: result.matrix,
+      ...(result.handoffMatrix !== undefined ? { handoffMatrix: result.handoffMatrix } : {}),
+      ...(result.handoffReceipts !== undefined ? { handoffReceipts: result.handoffReceipts } : {}),
     };
     return scrubber.scrub(JSON.stringify(payload));
   }
@@ -145,6 +179,8 @@ export interface TurnkeyActionEntrypointInput extends ActionEntrypointInput {
   readonly suitePath?: string | undefined;
   readonly domain?: string | undefined;
   readonly resolveSuiteOnly?: boolean | undefined;
+  readonly allowUnisolatedWeb?: boolean | undefined;
+  readonly changedFiles?: readonly string[] | undefined;
   readonly schedule?: string | undefined;
   readonly githubOutputPath?: string | undefined;
   readonly turnkey?: boolean | undefined;
@@ -377,10 +413,74 @@ function serializeSuiteMatrixJson(
   return scrubber.scrub(JSON.stringify({ include })).replace(/[\r\n]/g, ' ');
 }
 
-async function writeSuiteMatrixGithubOutput(
-  githubOutputPath: string | undefined,
-  matrix: { readonly include: readonly SuiteMatrixCell[] },
+const FORBIDDEN_HANDOFF_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Deterministically build the GitHub Actions `handoff-matrix` (`{ include: [...] }`) payload from
+ * resolved `mode: 'matrix-output'` Suite handoff plans without colliding with suite resolution's `matrix`.
+ */
+export function buildSuiteHandoffMatrix(
+  handoffs: readonly SuiteHandoffPlan[] | undefined,
+): SuiteHandoffMatrix {
+  const include: SuiteHandoffMatrixEntry[] = [];
+  for (const plan of handoffs ?? []) {
+    if (plan.mode !== 'matrix-output') continue;
+    const makeRow = (slice?: Readonly<Record<string, string>>): SuiteHandoffMatrixEntry => {
+      const row: Record<string, string> = {};
+      if (plan.staticInputs !== undefined) {
+        for (const key of Object.keys(plan.staticInputs).sort()) {
+          if (FORBIDDEN_HANDOFF_KEYS.has(key)) continue;
+          const val = plan.staticInputs[key];
+          if (val !== undefined) row[key] = val;
+        }
+      }
+      if (slice !== undefined) {
+        for (const key of Object.keys(slice).sort()) {
+          if (FORBIDDEN_HANDOFF_KEYS.has(key) || key === plan.chainInputName) continue;
+          const val = slice[key];
+          if (val !== undefined) row[key] = val;
+        }
+      }
+      row['handoffId'] = plan.handoffId;
+      row['domainId'] = plan.domainId;
+      row['taskpackPath'] = plan.taskpackPath;
+      if (plan.workflow !== undefined) row['workflow'] = plan.workflow;
+      if (plan.ref !== undefined) row['ref'] = plan.ref;
+      if (plan.mergeCommitSha !== undefined) row['mergeCommitSha'] = plan.mergeCommitSha;
+      if (plan.chainId !== undefined) {
+        row['chainId'] = plan.chainId;
+        if (!FORBIDDEN_HANDOFF_KEYS.has(plan.chainInputName)) {
+          row[plan.chainInputName] = plan.chainId;
+        }
+      }
+      const sortedRow: Record<string, string> = {};
+      for (const key of Object.keys(row).sort()) {
+        sortedRow[key] = row[key]!;
+      }
+      return Object.freeze(sortedRow);
+    };
+    if (plan.slices === undefined) {
+      include.push(makeRow());
+    } else {
+      for (const slice of plan.slices) {
+        include.push(makeRow(slice));
+      }
+    }
+  }
+  return Object.freeze({ include: Object.freeze(include) });
+}
+
+function serializeSuiteHandoffMatrixJson(
+  handoffMatrix: SuiteHandoffMatrix,
   scrubber: SecretScrubber,
+): string {
+  return scrubber.scrub(JSON.stringify({ include: handoffMatrix.include })).replace(/[\r\n]/g, ' ');
+}
+
+async function writeGithubOutputEntry(
+  githubOutputPath: string | undefined,
+  key: 'matrix' | 'handoff-matrix',
+  serialized: string,
 ): Promise<void> {
   if (githubOutputPath === undefined || githubOutputPath.trim().length === 0) return;
   const resolved = resolve(githubOutputPath);
@@ -392,8 +492,7 @@ async function writeSuiteMatrixGithubOutput(
   }
   const realParentBefore = await realpath(parent);
   const noFollow = 'O_NOFOLLOW' in fsConstants ? fsConstants.O_NOFOLLOW : 0;
-  const serialized = serializeSuiteMatrixJson(matrix, scrubber);
-  const payload = `matrix<<LOOPWRIGHT_EOF\n${serialized}\nLOOPWRIGHT_EOF\n`;
+  const payload = `${key}<<LOOPWRIGHT_EOF\n${serialized}\nLOOPWRIGHT_EOF\n`;
   const handle = await open(
     resolved,
     fsConstants.O_CREAT | fsConstants.O_APPEND | fsConstants.O_WRONLY | noFollow,
@@ -421,6 +520,26 @@ async function writeSuiteMatrixGithubOutput(
   } finally {
     await handle.close();
   }
+}
+
+async function writeSuiteMatrixGithubOutput(
+  githubOutputPath: string | undefined,
+  matrix: { readonly include: readonly SuiteMatrixCell[] },
+  scrubber: SecretScrubber,
+): Promise<void> {
+  await writeGithubOutputEntry(githubOutputPath, 'matrix', serializeSuiteMatrixJson(matrix, scrubber));
+}
+
+async function writeSuiteHandoffMatrixGithubOutput(
+  githubOutputPath: string | undefined,
+  handoffMatrix: SuiteHandoffMatrix,
+  scrubber: SecretScrubber,
+): Promise<void> {
+  await writeGithubOutputEntry(
+    githubOutputPath,
+    'handoff-matrix',
+    serializeSuiteHandoffMatrixJson(handoffMatrix, scrubber),
+  );
 }
 
 /**
@@ -534,6 +653,9 @@ export async function runGitHubActionEntrypoint(
     allowWorkflowWrites: input.hostPolicy?.allowWorkflowWrites
       ?? input.allowWorkflowWrites
       ?? (runtimeEnv['INPUT_ALLOW-WORKFLOW-WRITES'] === 'true'),
+    allowUnisolatedWeb: input.hostPolicy?.allowUnisolatedWeb
+      ?? input.allowUnisolatedWeb
+      ?? (runtimeEnv['INPUT_ALLOW-UNISOLATED-WEB'] === 'true'),
     allowedHostMounts: parsedAllowedHostMounts,
   });
 
@@ -575,10 +697,11 @@ export async function runGitHubActionEntrypoint(
   const decisionApiKeyEnvs = Object.values(DECISION_PROVIDER_API_KEY_ENV).flat();
 
   let effectiveTaskpackPath = input.taskpackPath;
-  let effectiveBaseRevision = input.baseRevision.trim()
+  const rawInputBaseRevision = input.baseRevision.trim()
     || runtimeEnv['INPUT_BASE-REVISION']?.trim()
     || runtimeEnv['GITHUB_SHA']?.trim()
     || 'HEAD';
+  let effectiveBaseRevision = rawInputBaseRevision;
   const explicitSourceRevision = (input.sourceRevision ?? runtimeEnv['INPUT_SOURCE-REVISION'])?.trim() || undefined;
   let effectiveEventPayload: unknown = input.eventPayload;
   let effectiveTargetMatrix: readonly TargetMatrixCell[] | null | undefined = input.targetMatrix;
@@ -586,6 +709,8 @@ export async function runGitHubActionEntrypoint(
   let loadedSuite: LoadedTaskpackSuite | undefined;
   let suiteResolution: SuiteResolutionResult | undefined;
   let verifiedSuiteCommentMeta: VerifiedSuitePullRequestOwnership | undefined;
+  let resolvedPullRequestMergeSha: string | undefined;
+  let resolvedWorkflowRunHeadSha: string | undefined;
 
   if (effectiveSuitePath !== undefined) {
     try {
@@ -627,6 +752,7 @@ export async function runGitHubActionEntrypoint(
       ...loadedSuite.domains.flatMap(dom => [
         ...collectManifestSecretEnvNames(dom.manifest),
         ...collectMcpReferencedEnvNames(dom.manifest.spec.mcp?.servers),
+        ...collectWebReferencedEnvNames(dom.manifest.spec.web),
       ]),
     ]) {
       if (typeof secretEnvKey === 'string' && secretEnvKey.length > 0) {
@@ -646,30 +772,70 @@ export async function runGitHubActionEntrypoint(
       turnkeyScrubber.register(input.githubAppPrivateKey.trim());
     }
 
-    const suiteHeadCheck = await verifyTriggerEventHeadConsistency({
-      repositoryRoot: input.repositoryRoot,
-      eventName: input.eventName,
-      baseRevision: effectiveBaseRevision,
-      explicitSourceRevision,
-      scrubber: turnkeyScrubber,
-    });
-    if (!suiteHeadCheck.ok) {
-      try {
-        await writeSuiteMatrixGithubOutput(
+    const writeEmptySuiteOutputs = async (): Promise<void> => {
+      await writeSuiteMatrixGithubOutput(
+        effectiveGithubOutputPath,
+        { include: Object.freeze([]) },
+        turnkeyScrubber,
+      );
+      if (input.eventName === 'pull_request') {
+        await writeSuiteHandoffMatrixGithubOutput(
           effectiveGithubOutputPath,
-          { include: Object.freeze([]) },
+          Object.freeze({ include: Object.freeze([]) }),
           turnkeyScrubber,
         );
-      } catch (outErr) {
-        if (outErr instanceof GitHubAppError) {
-          return blocked(outErr.code, turnkeyScrubber.scrub(outErr.message));
-        }
-        throw outErr;
       }
-      return blocked(suiteHeadCheck.reason, suiteHeadCheck.detail);
+    };
+
+    let suitePrValidation: PullRequestMergedValidationResult | undefined;
+    let shouldVerifySuiteHead = true;
+    if (input.eventName === 'pull_request') {
+      suitePrValidation = validatePullRequestMergedPayload(input.eventPayload, input.repositoryFullName);
+      if (suitePrValidation.ok) {
+        resolvedPullRequestMergeSha = suitePrValidation.mergeCommitSha;
+        effectiveBaseRevision = suitePrValidation.mergeCommitSha;
+      } else {
+        shouldVerifySuiteHead = false;
+      }
+    } else if (input.eventName === 'push') {
+      const tagCheck = validateTagPushPayload(input.eventPayload);
+      if (!tagCheck.ok) {
+        shouldVerifySuiteHead = false;
+      }
+    } else if (input.eventName === 'workflow_run') {
+      const wrCheck = validateWorkflowRunCompletedPayload(input.eventPayload, input.repositoryFullName);
+      if (wrCheck.ok) {
+        resolvedWorkflowRunHeadSha = wrCheck.headSha;
+      } else {
+        shouldVerifySuiteHead = false;
+      }
     }
-    if (suiteHeadCheck.resolvedBaseRevision !== undefined) {
-      effectiveBaseRevision = suiteHeadCheck.resolvedBaseRevision;
+
+    if (shouldVerifySuiteHead) {
+      const suiteHeadCheck = await verifyTriggerEventHeadConsistency({
+        repositoryRoot: input.repositoryRoot,
+        eventName: input.eventName,
+        baseRevision: effectiveBaseRevision,
+        rawInputBaseRevision,
+        explicitSourceRevision,
+        pullRequestMergeSha: resolvedPullRequestMergeSha,
+        workflowRunHeadSha: resolvedWorkflowRunHeadSha,
+        scrubber: turnkeyScrubber,
+      });
+      if (!suiteHeadCheck.ok) {
+        try {
+          await writeEmptySuiteOutputs();
+        } catch (outErr) {
+          if (outErr instanceof GitHubAppError) {
+            return blocked(outErr.code, turnkeyScrubber.scrub(outErr.message));
+          }
+          throw outErr;
+        }
+        return blocked(suiteHeadCheck.reason, suiteHeadCheck.detail);
+      }
+      if (suiteHeadCheck.resolvedBaseRevision !== undefined) {
+        effectiveBaseRevision = suiteHeadCheck.resolvedBaseRevision;
+      }
     }
 
     let suiteGithubToken: string | undefined;
@@ -710,11 +876,7 @@ export async function runGitHubActionEntrypoint(
         verifiedSuiteCommentMeta = prLookup.value;
       } else if (prLookup.kind !== 'ignored') {
         try {
-          await writeSuiteMatrixGithubOutput(
-            effectiveGithubOutputPath,
-            { include: Object.freeze([]) },
-            turnkeyScrubber,
-          );
+          await writeEmptySuiteOutputs();
         } catch (outErr) {
           if (outErr instanceof GitHubAppError) {
             return blocked(outErr.code, turnkeyScrubber.scrub(outErr.message));
@@ -728,6 +890,70 @@ export async function runGitHubActionEntrypoint(
       }
     }
 
+    let suitePrChangedFiles: readonly string[] | undefined;
+    let suitePrChangedFilesCount: number | undefined;
+    if (input.eventName === 'pull_request' && suitePrValidation?.ok === true) {
+      if (input.changedFiles !== undefined) {
+        if (input.changedFiles.length > MAX_PULL_REQUEST_CHANGED_FILES) {
+          try {
+            await writeEmptySuiteOutputs();
+          } catch (outErr) {
+            if (outErr instanceof GitHubAppError) {
+              return blocked(outErr.code, turnkeyScrubber.scrub(outErr.message));
+            }
+            throw outErr;
+          }
+          return blocked(
+            'ACTION_INPUT_INVALID',
+            `pull_request changed files exceed fail-closed ceiling of ${MAX_PULL_REQUEST_CHANGED_FILES}`,
+          );
+        }
+        suitePrChangedFiles = input.changedFiles;
+        suitePrChangedFilesCount = Math.max(
+          input.changedFiles.length,
+          suitePrValidation.changedFilesCount ?? 0,
+        );
+      } else if (suitePrValidation.prNumber !== null) {
+        const anyDomainNeedsFiles = loadedSuite.domains.some(dom => (
+          dom.enabled && (
+            (dom.manifest.spec.triggers.events ?? []).some(
+              m => m.on === 'pull_request.merged' && m.where?.paths !== undefined,
+            )
+            || dom.manifest.spec.outputs?.slices !== undefined
+          )
+        ));
+        if (
+          anyDomainNeedsFiles
+          || effectiveApiBaseUrl !== undefined
+          || suiteGithubToken !== undefined
+          || input.probeFetch !== undefined
+        ) {
+          const filesRes = await fetchPullRequestChangedFiles({
+            repositoryFullName: input.repositoryFullName,
+            prNumber: suitePrValidation.prNumber,
+            apiBaseUrl: effectiveApiBaseUrl,
+            githubToken: suiteGithubToken,
+            expectedChangedFilesCount: suitePrValidation.changedFilesCount,
+            fetchImpl: input.probeFetch,
+            scrubber: turnkeyScrubber,
+          });
+          if (!filesRes.ok) {
+            try {
+              await writeEmptySuiteOutputs();
+            } catch (outErr) {
+              if (outErr instanceof GitHubAppError) {
+                return blocked(outErr.code, turnkeyScrubber.scrub(outErr.message));
+              }
+              throw outErr;
+            }
+            return blocked('ACTION_INPUT_INVALID', filesRes.detail);
+          }
+          suitePrChangedFiles = filesRes.files;
+          suitePrChangedFilesCount = filesRes.totalCount;
+        }
+      }
+    }
+
     const allowOfflineStagePrCheck = input.dryRun === true
       && !resolveSuiteOnly
       && effectiveApiBaseUrl === undefined
@@ -735,6 +961,18 @@ export async function runGitHubActionEntrypoint(
       && suiteGithubToken === undefined;
 
     const resolvedSuiteBaseRevision = verifiedSuiteCommentMeta?.prBaseSha ?? effectiveBaseRevision;
+    let remoteSuiteBaseRevision = false;
+    if (
+      resolvedPullRequestMergeSha !== undefined
+      && resolvedSuiteBaseRevision === resolvedPullRequestMergeSha
+      && existsSync(join(input.repositoryRoot, '.git'))
+    ) {
+      try {
+        await resolveGitCommitSha(input.repositoryRoot, resolvedPullRequestMergeSha);
+      } catch {
+        remoteSuiteBaseRevision = true;
+      }
+    }
     suiteResolution = await resolveTaskpackSuite({
       repositoryRoot: input.repositoryRoot,
       loadedSuite,
@@ -743,8 +981,12 @@ export async function runGitHubActionEntrypoint(
       hostPolicy,
       allowLoopbackHttp: input.allowManifestCustomBaseUrl === true,
       baseRevision: resolvedSuiteBaseRevision,
+      ...(remoteSuiteBaseRevision ? { remoteBaseRevision: true } : {}),
       eventName: input.eventName,
       eventPayload: input.eventPayload,
+      ...(suitePrChangedFiles !== undefined ? { changedFiles: suitePrChangedFiles } : {}),
+      ...(suitePrChangedFilesCount !== undefined ? { changedFilesCount: suitePrChangedFilesCount } : {}),
+      ...(input.eventName === 'pull_request' ? { evaluateHandoffSlices: true } : {}),
       schedule: input.schedule,
       domain: effectiveDomain,
       ...(input.commentPrefixes !== undefined ? { commentPrefixes: input.commentPrefixes } : {}),
@@ -815,12 +1057,27 @@ export async function runGitHubActionEntrypoint(
       };
     }
 
+    const matrixHandoffPlans = (suiteResolution.handoffs ?? []).filter(h => h.mode === 'matrix-output');
+    const dispatchHandoffPlans = (suiteResolution.handoffs ?? []).filter(h => h.mode === 'workflow-dispatch');
+    const handoffMatrix: SuiteHandoffMatrix | undefined = (
+      input.eventName === 'pull_request' || matrixHandoffPlans.length > 0
+    )
+      ? buildSuiteHandoffMatrix(suiteResolution.handoffs)
+      : undefined;
+
     try {
       await writeSuiteMatrixGithubOutput(
         effectiveGithubOutputPath,
         suiteResolution.matrix,
         turnkeyScrubber,
       );
+      if (handoffMatrix !== undefined) {
+        await writeSuiteHandoffMatrixGithubOutput(
+          effectiveGithubOutputPath,
+          handoffMatrix,
+          turnkeyScrubber,
+        );
+      }
     } catch (outErr) {
       if (outErr instanceof GitHubAppError) {
         return blocked(outErr.code, turnkeyScrubber.scrub(outErr.message));
@@ -837,8 +1094,96 @@ export async function runGitHubActionEntrypoint(
       );
     }
 
+    let handoffReceipts: readonly WorkflowDispatchHandoffReceipt[] | undefined;
+    if (dispatchHandoffPlans.length > 0 && input.dryRun !== true) {
+      const effectiveAppIdRaw = input.githubAppId ?? runtimeEnv['INPUT_GITHUB-APP-ID']?.trim();
+      const effectiveAppKey = (input.githubAppPrivateKey ?? runtimeEnv['INPUT_GITHUB-APP-PRIVATE-KEY'])?.trim();
+      const hasAppCreds = effectiveAppIdRaw !== undefined
+        && String(effectiveAppIdRaw).trim().length > 0
+        && effectiveAppKey !== undefined
+        && effectiveAppKey.length > 0;
+      let dispatchAuth: WorkflowDispatchAuth | undefined;
+      if (hasAppCreds) {
+        const parsedAppId = Number.parseInt(String(effectiveAppIdRaw).trim(), 10);
+        const payloadObj = isPlainRecord(input.eventPayload) ? input.eventPayload : undefined;
+        const payloadInstId = readNumber(readObject(payloadObj, 'installation'), 'id');
+        const payloadRepoId = readNumber(readObject(payloadObj, 'repository'), 'id');
+        const envInstRaw = (input.githubAppInstallationId ?? runtimeEnv['INPUT_GITHUB-APP-INSTALLATION-ID'])?.toString().trim();
+        const envInstId = envInstRaw !== undefined && /^\d+$/.test(envInstRaw) ? Number.parseInt(envInstRaw, 10) : undefined;
+        const envRepoIdRaw = runtimeEnv['GITHUB_REPOSITORY_ID']?.trim();
+        const envRepoId = envRepoIdRaw !== undefined && /^\d+$/.test(envRepoIdRaw) ? Number.parseInt(envRepoIdRaw, 10) : undefined;
+        const resolvedInstId = (input.installationId !== undefined && input.installationId > 0 ? input.installationId : undefined)
+          ?? envInstId
+          ?? (payloadInstId !== null && payloadInstId > 0 ? payloadInstId : undefined);
+        const resolvedRepoId = (input.repositoryId !== undefined && input.repositoryId > 0 ? input.repositoryId : undefined)
+          ?? envRepoId
+          ?? (payloadRepoId !== null && payloadRepoId > 0 ? payloadRepoId : undefined);
+        if (Number.isSafeInteger(parsedAppId) && parsedAppId > 0 && resolvedInstId !== undefined && resolvedRepoId !== undefined) {
+          const transport = createGitHubRestTokenTransport({
+            appId: parsedAppId,
+            privateKeyPem: effectiveAppKey,
+            apiBaseUrl: effectiveApiBaseUrl,
+            fetchImpl: input.probeFetch,
+          });
+          const broker = new InstallationTokenBroker({
+            appId: parsedAppId,
+            privateKeyPem: effectiveAppKey,
+            transport,
+            scrubber: turnkeyScrubber,
+          });
+          dispatchAuth = {
+            kind: 'broker',
+            broker,
+            tenant: {
+              installationId: resolvedInstId,
+              repositoryId: resolvedRepoId,
+              repositoryFullName: input.repositoryFullName,
+              taskpackId: loadedSuite.manifest.metadata.name,
+            },
+          };
+        } else {
+          return blocked(
+            'ACTION_INPUT_INVALID',
+            'workflow-dispatch handoff with GitHub App credentials requires valid appId, installationId, and repositoryId to mint a least-privilege dispatch_workflow token',
+          );
+        }
+      }
+      if (!hasAppCreds && suiteGithubToken !== undefined && suiteGithubToken.trim().length > 0) {
+        dispatchAuth = { kind: 'token', token: suiteGithubToken.trim() };
+      }
+      if (dispatchAuth === undefined) {
+        return blocked(
+          'ACTION_INPUT_INVALID',
+          'workflow-dispatch handoff requires GitHub App credentials or github-token',
+        );
+      }
+      try {
+        handoffReceipts = await dispatchSuiteHandoffs({
+          repository: input.repositoryFullName,
+          handoffs: dispatchHandoffPlans,
+          prNumber: suitePrValidation?.ok === true ? suitePrValidation.prNumber : null,
+          mergeCommitSha: resolvedPullRequestMergeSha ?? null,
+          defaultRef: (suitePrValidation?.ok === true && suitePrValidation.baseRef !== null)
+            ? suitePrValidation.baseRef
+            : 'main',
+          auth: dispatchAuth,
+          apiBaseUrl: effectiveApiBaseUrl,
+          fetchImpl: input.probeFetch,
+          scrubber: turnkeyScrubber,
+        });
+      } catch (error) {
+        if (error instanceof GitHubAppError) {
+          return blocked(error.code, turnkeyScrubber.scrub(error.message));
+        }
+        throw error;
+      }
+    }
+
+    const pureHandoffsReady = suiteResolution.eligibleCells.length === 0
+      && (suiteResolution.handoffs?.length ?? 0) > 0;
     if (
       resolveSuiteOnly
+      || pureHandoffsReady
       || suiteResolution.disposition === 'deferred'
       || suiteResolution.disposition === 'ignored'
     ) {
@@ -850,6 +1195,8 @@ export async function runGitHubActionEntrypoint(
         ...(scrubbedSuite.detail !== undefined ? { detail: scrubbedSuite.detail } : {}),
         suite: scrubbedSuite,
         matrix: scrubbedSuite.matrix,
+        ...(handoffMatrix !== undefined ? { handoffMatrix } : {}),
+        ...(handoffReceipts !== undefined ? { handoffReceipts } : {}),
       };
     }
 
@@ -969,6 +1316,7 @@ export async function runGitHubActionEntrypoint(
 
   // Register known host secrets onto turnkeyScrubber BEFORE any preflight script or external call runs.
   const manifestSecretEnvs = collectManifestSecretEnvNames(manifest);
+  const webReferencedEnvs = collectWebReferencedEnvNames(manifest.spec.web);
   for (const secretEnvKey of [
     'GITHUB_TOKEN',
     'GH_TOKEN',
@@ -984,6 +1332,7 @@ export async function runGitHubActionEntrypoint(
     ...decisionApiKeyEnvs,
     ...manifestSecretEnvs,
     ...collectMcpReferencedEnvNames(effectiveMcpDecls),
+    ...webReferencedEnvs,
   ]) {
     if (typeof secretEnvKey === 'string' && secretEnvKey.length > 0) {
       const val = runtimeEnv[secretEnvKey];
@@ -1033,6 +1382,141 @@ export async function runGitHubActionEntrypoint(
           reason: releaseAction === undefined
             ? 'release event payload is missing required action "published"'
             : `release action "${releaseAction}" is not enabled in spec.triggers`,
+        };
+      }
+    } else if (input.eventName === 'pull_request') {
+      const prCheck = validatePullRequestMergedPayload(input.eventPayload, input.repositoryFullName);
+      if (!prCheck.ok) {
+        if (prCheck.kind === 'cross_fork' || prCheck.kind === 'repository_mismatch') {
+          return blocked('TASKPACK_SCOPE_VIOLATION', turnkeyScrubber.scrub(prCheck.reason));
+        }
+        if (prCheck.kind === 'changed_files_exceeded' || prCheck.kind === 'invalid_payload') {
+          return blocked('ACTION_INPUT_INVALID', turnkeyScrubber.scrub(prCheck.reason));
+        }
+        return {
+          kind: 'refused',
+          code: 'TASKPACK_TRIGGER_UNSUPPORTED',
+          reason: turnkeyScrubber.scrub(prCheck.reason),
+        };
+      }
+      resolvedPullRequestMergeSha = prCheck.mergeCommitSha;
+      effectiveBaseRevision = prCheck.mergeCommitSha;
+
+      let singlePrChangedFiles: readonly string[] | undefined;
+      let singlePrChangedFilesCount: number | undefined = prCheck.changedFilesCount ?? undefined;
+      if (input.changedFiles !== undefined) {
+        if (input.changedFiles.length > MAX_PULL_REQUEST_CHANGED_FILES) {
+          return blocked(
+            'ACTION_INPUT_INVALID',
+            `pull_request changed files exceed fail-closed ceiling of ${MAX_PULL_REQUEST_CHANGED_FILES}`,
+          );
+        }
+        singlePrChangedFiles = input.changedFiles;
+        singlePrChangedFilesCount = Math.max(input.changedFiles.length, prCheck.changedFilesCount ?? 0);
+      } else if (prCheck.prNumber !== null) {
+        const needsPaths = (manifest.spec.triggers.events ?? []).some(
+          m => m.on === 'pull_request.merged' && m.where?.paths !== undefined,
+        );
+        if (
+          needsPaths
+          || effectiveApiBaseUrl !== undefined
+          || input.githubToken !== undefined
+          || input.githubAppId !== undefined
+          || input.probeFetch !== undefined
+        ) {
+          let prLookupToken: string | undefined;
+          try {
+            prLookupToken = await resolveGitHubToken({
+              apiBaseUrl: effectiveApiBaseUrl,
+              repositoryFullName: input.repositoryFullName,
+              githubToken: input.githubToken,
+              appId: input.githubAppId,
+              appPrivateKey: input.githubAppPrivateKey,
+              appInstallationId: input.githubAppInstallationId,
+              fetchImpl: input.probeFetch,
+              scrubber: turnkeyScrubber,
+              env: runtimeEnv,
+            });
+          } catch (error) {
+            if (error instanceof GitHubAppError) {
+              return blocked(error.code, turnkeyScrubber.scrub(error.message));
+            }
+            throw error;
+          }
+          const filesRes = await fetchPullRequestChangedFiles({
+            repositoryFullName: input.repositoryFullName,
+            prNumber: prCheck.prNumber,
+            apiBaseUrl: effectiveApiBaseUrl,
+            githubToken: prLookupToken,
+            expectedChangedFilesCount: prCheck.changedFilesCount,
+            fetchImpl: input.probeFetch,
+            scrubber: turnkeyScrubber,
+          });
+          if (!filesRes.ok) {
+            return blocked('ACTION_INPUT_INVALID', filesRes.detail);
+          }
+          singlePrChangedFiles = filesRes.files;
+          singlePrChangedFilesCount = filesRes.totalCount;
+        }
+      }
+      const match = matchTaskpackTriggerEvent(manifest.spec.triggers, {
+        eventName: 'pull_request',
+        payload: input.eventPayload,
+        repositoryFullName: input.repositoryFullName,
+        ...(singlePrChangedFiles !== undefined ? { changedFiles: singlePrChangedFiles } : {}),
+        ...(singlePrChangedFilesCount !== undefined ? { changedFilesCount: singlePrChangedFilesCount } : {}),
+      });
+      if (!match.matched) {
+        return {
+          kind: 'refused',
+          code: 'TASKPACK_TRIGGER_UNSUPPORTED',
+          reason: `pull_request event did not match spec.triggers.events (${match.reason})`,
+        };
+      }
+    } else if (input.eventName === 'push') {
+      const tagCheck = validateTagPushPayload(input.eventPayload);
+      if (!tagCheck.ok) {
+        return {
+          kind: 'refused',
+          code: 'TASKPACK_TRIGGER_UNSUPPORTED',
+          reason: turnkeyScrubber.scrub(tagCheck.reason),
+        };
+      }
+      const match = matchTaskpackTriggerEvent(manifest.spec.triggers, {
+        eventName: 'push',
+        payload: input.eventPayload,
+        repositoryFullName: input.repositoryFullName,
+      });
+      if (!match.matched) {
+        return {
+          kind: 'refused',
+          code: 'TASKPACK_TRIGGER_UNSUPPORTED',
+          reason: `push event did not match spec.triggers.events (${match.reason})`,
+        };
+      }
+    } else if (input.eventName === 'workflow_run') {
+      const wrCheck = validateWorkflowRunCompletedPayload(input.eventPayload, input.repositoryFullName);
+      if (!wrCheck.ok) {
+        if (wrCheck.kind === 'cross_fork' || wrCheck.kind === 'repository_mismatch') {
+          return blocked('TASKPACK_SCOPE_VIOLATION', turnkeyScrubber.scrub(wrCheck.reason));
+        }
+        return {
+          kind: 'refused',
+          code: 'TASKPACK_TRIGGER_UNSUPPORTED',
+          reason: turnkeyScrubber.scrub(wrCheck.reason),
+        };
+      }
+      resolvedWorkflowRunHeadSha = wrCheck.headSha;
+      const match = matchTaskpackTriggerEvent(manifest.spec.triggers, {
+        eventName: 'workflow_run',
+        payload: input.eventPayload,
+        repositoryFullName: input.repositoryFullName,
+      });
+      if (!match.matched) {
+        return {
+          kind: 'refused',
+          code: 'TASKPACK_TRIGGER_UNSUPPORTED',
+          reason: `workflow_run event did not match spec.triggers.events (${match.reason})`,
         };
       }
     }
@@ -1183,6 +1667,28 @@ export async function runGitHubActionEntrypoint(
       }
     }
 
+    if (isWebEnabled(manifest.spec.web)) {
+      try {
+        assertWebSandboxPosture({
+          manifest,
+          repositoryRoot: input.repositoryRoot,
+          relativeTaskpackPath: effectiveTaskpackPath,
+          policyProfile: 'github',
+          hostPolicy,
+          env: runtimeEnv,
+          sandboxHost: {
+            platform: process.platform,
+            arch: process.arch,
+          },
+        });
+      } catch (error) {
+        if (error instanceof GitHubAppError) {
+          return blocked(error.code, turnkeyScrubber.scrub(error.message));
+        }
+        throw error;
+      }
+    }
+
     if (turnkeyEnabled) {
       try {
         const effectivePolicy = resolveEffectiveTaskpackSandboxPolicy(manifest, {
@@ -1214,7 +1720,10 @@ export async function runGitHubActionEntrypoint(
       repositoryRoot: input.repositoryRoot,
       eventName: input.eventName,
       baseRevision: effectiveBaseRevision,
+      rawInputBaseRevision,
       explicitSourceRevision,
+      pullRequestMergeSha: resolvedPullRequestMergeSha,
+      workflowRunHeadSha: resolvedWorkflowRunHeadSha,
       scrubber: turnkeyScrubber,
     });
     if (!triggerHeadCheck.ok) {
@@ -1854,6 +2363,7 @@ export async function runGitHubActionEntrypoint(
         ...decisionApiKeyEnvs,
         ...manifestSecretEnvs,
         ...collectMcpReferencedEnvNames(effectiveMcpDecls),
+        ...webReferencedEnvs,
       ]);
       trackedSourceTokenEnvNames = [...ncForbiddenEnvNames];
 
@@ -2123,6 +2633,7 @@ export async function runGitHubActionEntrypoint(
       ...decisionApiKeyEnvs,
       ...manifestSecretEnvs,
       ...collectMcpReferencedEnvNames(effectiveMcpDecls),
+      ...webReferencedEnvs,
     ]);
     trackedSourceTokenEnvNames = [...forbiddenCommandEnvNames];
 
@@ -2195,30 +2706,54 @@ export async function runGitHubActionEntrypoint(
 
     try {
       const ephemeralEnv: Record<string, string> = {};
+      const webEnabled = isWebEnabled(manifest.spec.web);
       if (turnkeyEnabled && input.delegate === undefined) {
-        if (effectiveMcpDecls.length > 0) {
-          let resolvedMcpConfigs: readonly ExternalMcpServerConfig[];
-          try {
-            resolvedMcpConfigs = resolveExternalMcpConfigs({
-              declarations: effectiveMcpDecls,
-              runtimeEnv,
-              githubToken,
-              allowLoopbackHttp: input.allowManifestCustomBaseUrl === true,
-              scrubber,
-              excludedEnvNames: effectiveMcpExcludedGateEnvs,
-            });
-          } catch (error) {
-            if (error instanceof GitHubAppError) {
-              if (error.code === 'MCP_AUTHENTICATION_REQUIRED') {
-                return { kind: 'refused', code: 'MCP_AUTHENTICATION_REQUIRED', reason: scrubber.scrub(error.message) };
+        if (effectiveMcpDecls.length > 0 || webEnabled) {
+          if (webEnabled) {
+            for (const webEnv of webReferencedEnvs) {
+              if (effectiveMcpExcludedGateEnvs.has(webEnv)) {
+                return {
+                  kind: 'refused',
+                  code: 'TASKPACK_HOST_BINDING_INVALID',
+                  reason: scrubber.scrub(`spec.web.search.apiKeyEnv "${webEnv}" conflicts with host gate credential binding`),
+                };
               }
-              return blocked(error.code, scrubber.scrub(error.message));
             }
-            throw error;
           }
-          if (resolvedMcpConfigs.length > 0) {
+          let resolvedMcpConfigs: readonly ExternalMcpServerConfig[] = [];
+          if (effectiveMcpDecls.length > 0) {
+            try {
+              resolvedMcpConfigs = resolveExternalMcpConfigs({
+                declarations: effectiveMcpDecls,
+                runtimeEnv,
+                githubToken,
+                allowLoopbackHttp: input.allowManifestCustomBaseUrl === true,
+                scrubber,
+                excludedEnvNames: effectiveMcpExcludedGateEnvs,
+              });
+            } catch (error) {
+              if (error instanceof GitHubAppError) {
+                if (error.code === 'MCP_AUTHENTICATION_REQUIRED') {
+                  return { kind: 'refused', code: 'MCP_AUTHENTICATION_REQUIRED', reason: scrubber.scrub(error.message) };
+                }
+                return blocked(error.code, scrubber.scrub(error.message));
+              }
+              throw error;
+            }
+          }
+          const inProcessServers: InProcessMcpServer[] = [];
+          if (webEnabled && manifest.spec.web !== undefined) {
+            inProcessServers.push(buildTaskpackWebMcpServer({
+              web: manifest.spec.web,
+              runtimeEnv,
+              scrubber,
+              usageReceiptPath: join(realRunRoot, `.lw-web-usage-${normalizeControllerRunId(input.runId)}.json`),
+            }));
+          }
+          if (resolvedMcpConfigs.length > 0 || inProcessServers.length > 0) {
             try {
               mcpRegistry = await HostMcpRegistry.connect(resolvedMcpConfigs, {
+                inProcessServers,
                 untrustedRoots: [realRepositoryRoot],
                 trustedPathEnv: runtimeEnv['PATH'],
                 scrub: text => scrubber.scrub(text),
@@ -2590,7 +3125,13 @@ export async function runGitHubActionEntrypoint(
 }
 
 function eventNameIsTrigger(eventName: string): boolean {
-  return eventName === 'schedule' || eventName === 'workflow_dispatch' || eventName === 'repository_dispatch' || eventName === 'release';
+  return eventName === 'schedule'
+    || eventName === 'workflow_dispatch'
+    || eventName === 'repository_dispatch'
+    || eventName === 'release'
+    || eventName === 'pull_request'
+    || eventName === 'push'
+    || eventName === 'workflow_run';
 }
 
 function formatTriggerTargetMismatchDetail(options: {
@@ -2609,7 +3150,10 @@ async function verifyTriggerEventHeadConsistency(options: {
   readonly repositoryRoot: string;
   readonly eventName: string;
   readonly baseRevision: string;
+  readonly rawInputBaseRevision?: string | undefined;
   readonly explicitSourceRevision?: string | undefined;
+  readonly pullRequestMergeSha?: string | undefined;
+  readonly workflowRunHeadSha?: string | undefined;
   readonly scrubber: SecretScrubber;
 }): Promise<
   | { readonly ok: true; readonly resolvedBaseRevision?: string; readonly resolvedSourceRevision?: string }
@@ -2624,6 +3168,90 @@ async function verifyTriggerEventHeadConsistency(options: {
     const resolvedBase = isBaseHex
       ? options.baseRevision.toLowerCase()
       : await resolveGitCommitSha(options.repositoryRoot, options.baseRevision);
+
+    // pull_request (merged): baseRevision is pull_request.merge_commit_sha (NOT GITHUB_SHA).
+    // Accept checkout at either merge_commit_sha OR raw GITHUB_SHA while keeping merge_commit_sha authoritative.
+    if (options.eventName === 'pull_request' && options.pullRequestMergeSha !== undefined) {
+      const mergeSha = options.pullRequestMergeSha.toLowerCase();
+      if (headSha === mergeSha) {
+        return {
+          ok: true,
+          resolvedBaseRevision: mergeSha,
+          resolvedSourceRevision: options.explicitSourceRevision !== undefined
+            ? await resolveGitCommitSha(options.repositoryRoot, options.explicitSourceRevision)
+            : mergeSha,
+        };
+      }
+      if (options.rawInputBaseRevision !== undefined && options.rawInputBaseRevision.length > 0) {
+        const rawInputSha = COMMIT_SHA_PATTERN.test(options.rawInputBaseRevision)
+          ? options.rawInputBaseRevision.toLowerCase()
+          : await resolveGitCommitSha(options.repositoryRoot, options.rawInputBaseRevision).catch(() => undefined);
+        if (rawInputSha === headSha) {
+          return {
+            ok: true,
+            resolvedBaseRevision: mergeSha,
+            resolvedSourceRevision: options.explicitSourceRevision !== undefined
+              ? await resolveGitCommitSha(options.repositoryRoot, options.explicitSourceRevision)
+              : mergeSha,
+          };
+        }
+      }
+      return {
+        ok: false,
+        reason: 'TARGET_MISMATCH',
+        detail: options.scrubber.scrub(formatTriggerTargetMismatchDetail({
+          eventName: options.eventName,
+          baseRevision: mergeSha,
+          sourceRevision: options.explicitSourceRevision,
+          headSha,
+        })),
+      };
+    }
+
+    // workflow_run: GITHUB_SHA is the default branch HEAD while workflow_run.head_sha carries the failed run commit.
+    // Accept default branch checkout matching baseRevision (without failing because workflow_run.head_sha differs),
+    // OR an explicit checkout of workflow_run.head_sha when baseRevision resolves in git.
+    if (options.eventName === 'workflow_run') {
+      const normalizedWrHead = options.workflowRunHeadSha?.toLowerCase();
+      let resolvedSource: string | undefined;
+      if (options.explicitSourceRevision !== undefined) {
+        if (
+          normalizedWrHead !== undefined
+          && options.explicitSourceRevision.toLowerCase() === normalizedWrHead
+          && headSha === resolvedBase
+        ) {
+          resolvedSource = normalizedWrHead;
+        } else if (options.explicitSourceRevision.toLowerCase() === resolvedBase && resolvedBase === headSha) {
+          resolvedSource = headSha;
+        } else {
+          resolvedSource = await resolveGitCommitSha(options.repositoryRoot, options.explicitSourceRevision);
+        }
+      }
+      const headMatchesBase = headSha === resolvedBase;
+      const headMatchesWrHead = normalizedWrHead !== undefined && headSha === normalizedWrHead;
+      const headMatchesSource = resolvedSource !== undefined && headSha === resolvedSource;
+      if (!headMatchesBase && !headMatchesWrHead && !headMatchesSource) {
+        return {
+          ok: false,
+          reason: 'TARGET_MISMATCH',
+          detail: options.scrubber.scrub(formatTriggerTargetMismatchDetail({
+            eventName: options.eventName,
+            baseRevision: resolvedBase,
+            sourceRevision: resolvedSource ?? normalizedWrHead,
+            headSha,
+          })),
+        };
+      }
+      if (isBaseHex && !headMatchesBase) {
+        await resolveGitCommitSha(options.repositoryRoot, resolvedBase);
+      }
+      return {
+        ok: true,
+        resolvedBaseRevision: resolvedBase,
+        resolvedSourceRevision: resolvedSource ?? resolvedBase,
+      };
+    }
+
     const resolvedSource = options.explicitSourceRevision === undefined
       ? undefined
       : (options.explicitSourceRevision.toLowerCase() === resolvedBase && resolvedBase === headSha
@@ -2738,6 +3366,7 @@ export async function runActionCli(
     allowManifestCustomBaseUrl: env['INPUT_ALLOW-CUSTOM-BASE-URL'] === 'true',
     allowPrivilegedExecution: env['INPUT_ALLOW-PRIVILEGED-EXECUTION'] === 'true',
     allowWorkflowWrites: env['INPUT_ALLOW-WORKFLOW-WRITES'] === 'true',
+    allowUnisolatedWeb: env['INPUT_ALLOW-UNISOLATED-WEB'] === 'true',
     allowHostMounts: env['INPUT_ALLOW-HOST-MOUNTS']?.trim() || undefined,
     gateEndpoints: gateEndpointUrl
       ? [{
@@ -2841,7 +3470,10 @@ export async function runActionCli(
     alwaysLogTextSummary: !dryRun,
   });
 
-  const executionSucceeded = suiteOnly
+  const handoffDispatchesOk = !suiteOnly
+    || result.handoffReceipts === undefined
+    || result.handoffReceipts.every(receipt => receipt.status === 'dispatched');
+  const executionSucceeded = (suiteOnly && handoffDispatchesOk)
     || (result.kind === 'no_change'
       && (result.delegateOutcome === undefined || result.delegateOutcome === null || result.delegateOutcome.ok))
     || (result.kind === 'compiled' && (result.delegateOutcome === null || result.delegateOutcome.ok));

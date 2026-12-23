@@ -1118,9 +1118,20 @@ export async function compileDeclarativeTaskpack(manifest: TaskpackManifest, bin
   const installed = await installedHandlerDigests();
 
   const webEnabled = manifest.spec.web?.fetch?.enabled === true || manifest.spec.web?.search?.enabled === true;
+  const boundMcpServerIds: string[] = [];
+  for (const toolName of bindings.externalMcpTools ?? []) {
+    if (toolName.startsWith('mcp__')) {
+      const rest = toolName.slice('mcp__'.length);
+      const sepIdx = rest.indexOf('__');
+      if (sepIdx > 0) boundMcpServerIds.push(rest.slice(0, sepIdx));
+    }
+  }
   const declaredMcpServerIds = Object.freeze([
-    ...(manifest.spec.mcp?.servers ?? []).map(s => s.id),
-    ...(webEnabled ? ['web'] : []),
+    ...new Set([
+      ...(manifest.spec.mcp?.servers ?? []).map(s => s.id),
+      ...(webEnabled ? ['web'] : []),
+      ...boundMcpServerIds,
+    ]),
   ]);
   const roleMcpServersMap: Record<string, readonly string[]> = Object.create(null) as Record<string, readonly string[]>;
 

@@ -1,0 +1,1079 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHmac, generateKeyPairSync } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  assertWebSandboxPosture,
+  collectTaskpackDigestTargets,
+  computeTaskpackDigests,
+  isWebEnabled,
+  loadTaskpackSuite,
+  parseYamlDocument,
+  serializePrettyYaml,
+  validateTaskpackV2Manifest,
+  writeDigestLockfile,
+} from '@loopwright/taskpack';
+import {
+  buildSuiteHandoffMatrix,
+  dispatchSuiteHandoffs,
+  fetchPullRequestChangedFiles,
+  intakeWebhookDelivery,
+  runActionCli,
+  runGitHubActionEntrypoint,
+  serializeActionResultSummary,
+  startGitHubAppControlPlane,
+  SecretScrubber,
+  WebhookDeliveryStore,
+  type WorkflowDispatchHandoffReceipt,
+} from '../src/index.js';
+
+const WEBHOOK_SECRET = 'whsec_test_t8a_events_secret';
+const REPO_FULL_NAME = 'octocat/pipeline-factory';
+
+function signBody(body: Buffer, secret = WEBHOOK_SECRET): string {
+  return `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
+}
+
+async function startLocalServer(
+  handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>,
+): Promise<{ readonly url: string; close(): Promise<void> }> {
+  const server = createServer((req, res) => {
+    void Promise.resolve(handler(req, res)).catch(err => {
+      res.statusCode = 500;
+      res.end(err instanceof Error ? err.message : String(err));
+    });
+  });
+  await new Promise<void>(resolve => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const addr = server.address();
+  if (addr === null || typeof addr === 'string') {
+    throw new Error('failed to bind local HTTP server');
+  }
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    close: () => new Promise<void>((resolve, reject) => {
+      server.close(err => (err ? reject(err) : resolve()));
+    }),
+  };
+}
+
+function initGitRepo(repoDir: string): string {
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test Author'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['add', '-A'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'initial commit'], { cwd: repoDir, stdio: 'ignore' });
+  return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+}
+
+async function createEventSuiteFixture(options?: {
+  readonly handoffMode?: 'matrix-output' | 'workflow-dispatch' | 'both';
+  readonly includeSliceScript?: boolean;
+}): Promise<{
+  readonly holder: string;
+  readonly repoRoot: string;
+  readonly runRoot: string;
+  readonly headSha: string;
+  readonly olderSha: string;
+  readonly suitePath: string;
+  readonly taskpackPath: string;
+}> {
+  const base = await realpath(tmpdir());
+  const holder = await mkdtemp(join(base, 'lw-t8a-events-'));
+  const repoRoot = join(holder, 'repo');
+  const runRoot = join(holder, 'runs');
+  await mkdir(join(repoRoot, '.loopwright', 'scripts'), { recursive: true });
+  await mkdir(join(repoRoot, 'docker', 'vllm'), { recursive: true });
+  await mkdir(runRoot, { recursive: true, mode: 0o700 });
+  await writeFile(join(repoRoot, 'docker', 'vllm', 'Dockerfile'), 'FROM scratch\n', 'utf8');
+
+  const olderSha = initGitRepo(repoRoot);
+
+  const taskpackPath = '.loopwright/taskpack.yaml';
+  const suitePath = '.loopwright/suite.yaml';
+  const sliceScriptPath = '.loopwright/scripts/slices.mjs';
+
+  if (options?.includeSliceScript === true) {
+    await writeFile(
+      join(repoRoot, sliceScriptPath),
+      `import { readFileSync } from 'node:fs';
+const input = JSON.parse(readFileSync(0, 'utf8'));
+const slices = [];
+for (const file of input.changedFiles ?? []) {
+  if (file.startsWith('docker/vllm/')) slices.push({ backend: 'vllm', arch: 'amd64' });
+  if (file.startsWith('docker/sglang/')) slices.push({ backend: 'sglang', arch: 'arm64' });
+}
+process.stdout.write(JSON.stringify({ slices }));
+`,
+      { mode: 0o755 },
+    );
+  }
+
+  const taskpackDoc = {
+    apiVersion: 'loopwright.dev/v1alpha1',
+    kind: 'Taskpack',
+    metadata: { name: 'runner-sync' },
+    spec: {
+      goal: { candidate: 'Sync runner images.', noChange: 'Confirm no change.' },
+      scope: {
+        writable: ['docker/**'],
+        protected: ['.loopwright/**'],
+      },
+      upstreams: [],
+      outputs: {
+        slices: options?.includeSliceScript === true
+          ? { kind: 'script', script: sliceScriptPath, timeoutSeconds: 10 }
+          : {
+            kind: 'path-map',
+            rules: [
+              { match: ['docker/vllm/**'], slice: { backend: 'vllm', arch: 'amd64' } },
+              { match: ['docker/sglang/**'], slice: { backend: 'sglang', arch: 'arm64' } },
+            ],
+          },
+      },
+      triggers: {
+        schedule: false,
+        workflowDispatch: true,
+        releasePublished: false,
+        commentCommands: ['status'],
+        events: [
+          {
+            on: 'pull_request.merged',
+            where: {
+              baseBranches: ['main'],
+              headBranchPrefixes: ['auto-sync/'],
+              paths: ['docker/**'],
+            },
+          },
+          {
+            on: 'tag.pushed',
+            where: { tagPrefixes: ['v'] },
+          },
+          {
+            on: 'workflow_run.completed',
+            where: {
+              workflowPaths: ['.github/workflows/pack.yml'],
+              conclusions: ['failure'],
+            },
+          },
+        ],
+      },
+      verification: {
+        localChecks: [{ id: 'scope-ok', implementation: 'scope.v1' }],
+        externalGates: [],
+      },
+      publication: {
+        mode: 'pull_request',
+        targetBranch: 'main',
+        headBranchPrefix: 'auto-sync/',
+        titleTemplate: 'chore: sync runner images',
+      },
+      models: [{ provider: 'openai', id: 'gpt-4.1-mini', apiKeyEnv: 'OPENAI_API_KEY' }],
+    },
+  };
+
+  await writeFile(join(repoRoot, taskpackPath), serializePrettyYaml(taskpackDoc), 'utf8');
+
+  if (options?.includeSliceScript === true) {
+    const manifest = validateTaskpackV2Manifest(taskpackDoc);
+    const lockfile = await computeTaskpackDigests(repoRoot, manifest, '.loopwright');
+    await writeDigestLockfile(repoRoot, '.loopwright/digests.lock.json', lockfile);
+  }
+
+  const mode = options?.handoffMode ?? 'matrix-output';
+  const handoffs = [];
+  if (mode === 'matrix-output' || mode === 'both') {
+    handoffs.push({
+      id: 'pack-matrix',
+      on: 'pull_request.merged',
+      domain: 'runner',
+      mode: 'matrix-output',
+      workflow: '.github/workflows/pack.yml',
+      ref: 'main',
+      staticInputs: { profile: 'release' },
+    });
+  }
+  if (mode === 'workflow-dispatch' || mode === 'both') {
+    handoffs.push({
+      id: 'pack-dispatch',
+      on: 'pull_request.merged',
+      domain: 'runner',
+      mode: 'workflow-dispatch',
+      workflow: '.github/workflows/pack.yml',
+      ref: 'main',
+      staticInputs: { profile: 'release' },
+    });
+  }
+
+  const suiteDoc = {
+    apiVersion: 'loopwright.dev/v1alpha1',
+    kind: 'TaskpackSuite',
+    metadata: { name: 'runner-suite' },
+    spec: {
+      domains: [
+        { id: 'runner', taskpack: taskpackPath },
+      ],
+      handoffs,
+    },
+  };
+  await writeFile(join(repoRoot, suitePath), serializePrettyYaml(suiteDoc), 'utf8');
+
+  execFileSync('git', ['add', '-A'], { cwd: repoRoot, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'add suite and taskpack'], { cwd: repoRoot, stdio: 'ignore' });
+  const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+
+  return { holder, repoRoot, runRoot, headSha, olderSha, suitePath, taskpackPath };
+}
+
+function makePullRequestPayload(overrides: {
+  action?: string;
+  merged?: boolean;
+  mergeCommitSha?: string | null;
+  headRepoFullName?: string;
+  headRepoFork?: boolean;
+  headRef?: string;
+  baseRef?: string;
+  changedFiles?: number;
+  prNumber?: number;
+  body?: string;
+  title?: string;
+} = {}): Record<string, unknown> {
+  const headRepoFullName = overrides.headRepoFullName ?? REPO_FULL_NAME;
+  return {
+    action: overrides.action ?? 'closed',
+    number: overrides.prNumber ?? 42,
+    installation: { id: 1001 },
+    repository: { id: 2002, full_name: REPO_FULL_NAME, fork: false },
+    pull_request: {
+      number: overrides.prNumber ?? 42,
+      merged: overrides.merged ?? true,
+      merge_commit_sha: overrides.mergeCommitSha === undefined ? 'a'.repeat(40) : overrides.mergeCommitSha,
+      title: overrides.title ?? '/loopwright revise do not route as comment',
+      body: overrides.body ?? '/loopwright revise malicious command in PR body',
+      changed_files: overrides.changedFiles ?? 2,
+      head: {
+        ref: overrides.headRef ?? 'auto-sync/vllm',
+        sha: 'b'.repeat(40),
+        repo: { id: headRepoFullName === REPO_FULL_NAME ? 2002 : 9999, full_name: headRepoFullName, fork: overrides.headRepoFork ?? false },
+      },
+      base: {
+        ref: overrides.baseRef ?? 'main',
+        sha: 'c'.repeat(40),
+        repo: { id: 2002, full_name: REPO_FULL_NAME, fork: false },
+      },
+    },
+  };
+}
+
+function makeWorkflowRunPayload(overrides: {
+  action?: string;
+  workflowPath?: string | undefined;
+  workflowRunPath?: string | undefined;
+  workflowName?: string;
+  headRepoFullName?: string;
+  headRepoFork?: boolean;
+  event?: string;
+  conclusion?: string;
+  headSha?: string;
+  headBranch?: string;
+} = {}): Record<string, unknown> {
+  const headRepoFullName = overrides.headRepoFullName ?? REPO_FULL_NAME;
+  const wfPath = 'workflowPath' in overrides ? overrides.workflowPath : '.github/workflows/pack.yml';
+  const wrPath = 'workflowRunPath' in overrides ? overrides.workflowRunPath : wfPath;
+  return {
+    action: overrides.action ?? 'completed',
+    installation: { id: 1001 },
+    repository: { id: 2002, full_name: REPO_FULL_NAME, fork: false },
+    workflow: {
+      id: 77,
+      name: overrides.workflowName ?? 'Pack',
+      ...(wfPath !== undefined ? { path: wfPath } : {}),
+    },
+    workflow_run: {
+      id: 555001,
+      name: overrides.workflowName ?? 'Pack',
+      ...(wrPath !== undefined ? { path: wrPath } : {}),
+      event: overrides.event ?? 'workflow_dispatch',
+      conclusion: overrides.conclusion ?? 'failure',
+      head_branch: overrides.headBranch ?? 'main',
+      head_sha: overrides.headSha ?? 'd'.repeat(40),
+      head_repository: {
+        id: headRepoFullName === REPO_FULL_NAME ? 2002 : 9999,
+        full_name: headRepoFullName,
+        fork: overrides.headRepoFork ?? false,
+      },
+    },
+  };
+}
+
+describe('T8a: webhook event admission, base-revision rules, handoff-matrix, and allow-unisolated-web', () => {
+  it('enforces fail-closed pull_request, push, and workflow_run admission in intakeWebhookDelivery', () => {
+    const store = new WebhookDeliveryStore();
+    let seq = 1;
+    const deliver = (eventName: string, payload: Record<string, unknown>) => {
+      const rawBody = Buffer.from(JSON.stringify(payload), 'utf8');
+      const deliveryId = `deliv-t8a-${String(seq++).padStart(4, '0')}`;
+      return intakeWebhookDelivery({
+        rawBody,
+        signatureHeader: signBody(rawBody),
+        secret: WEBHOOK_SECRET,
+        eventName,
+        deliveryId,
+        receivedAtMs: 1_700_000_000_000 + seq,
+        taskpackId: 'runner-sync',
+      }, store);
+    };
+
+    // pull_request: merged same-repo accepted as discover (NEVER routed to comment/revise!)
+    const prMerged = deliver('pull_request', makePullRequestPayload());
+    assert.equal(prMerged.kind, 'accepted');
+    if (prMerged.kind === 'accepted') {
+      assert.equal(prMerged.action, 'discover');
+      assert.equal(prMerged.command, null);
+    }
+
+    // pull_request: closed-unmerged, opened, fork, missing merge_commit_sha, and > 3000 files ignored
+    assert.equal(deliver('pull_request', makePullRequestPayload({ merged: false })).kind, 'ignored');
+    assert.equal(deliver('pull_request', makePullRequestPayload({ action: 'opened', merged: false })).kind, 'ignored');
+    assert.equal(
+      deliver('pull_request', makePullRequestPayload({ headRepoFullName: 'attacker/pipeline-factory', headRepoFork: true })).kind,
+      'ignored',
+    );
+    assert.equal(deliver('pull_request', makePullRequestPayload({ mergeCommitSha: null })).kind, 'ignored');
+    assert.equal(deliver('pull_request', makePullRequestPayload({ changedFiles: 3001 })).kind, 'ignored');
+
+    // push: refs/tags/* accepted; branch push & deleted tag ignored
+    const tagAccepted = deliver('push', {
+      ref: 'refs/tags/v1.4.0',
+      deleted: false,
+      after: 'e'.repeat(40),
+      installation: { id: 1001 },
+      repository: { id: 2002, full_name: REPO_FULL_NAME },
+    });
+    assert.equal(tagAccepted.kind, 'accepted');
+
+    assert.equal(
+      deliver('push', {
+        ref: 'refs/heads/main',
+        deleted: false,
+        installation: { id: 1001 },
+        repository: { id: 2002, full_name: REPO_FULL_NAME },
+      }).kind,
+      'ignored',
+    );
+    assert.equal(
+      deliver('push', {
+        ref: 'refs/tags/v1.4.0',
+        deleted: true,
+        installation: { id: 1001 },
+        repository: { id: 2002, full_name: REPO_FULL_NAME },
+      }).kind,
+      'ignored',
+    );
+
+    // workflow_run: completed same-repo with exact path accepted; requested/in_progress/fork/missing-path ignored
+    const wrAccepted = deliver('workflow_run', makeWorkflowRunPayload());
+    assert.equal(wrAccepted.kind, 'accepted');
+    assert.equal(deliver('workflow_run', makeWorkflowRunPayload({ action: 'requested' })).kind, 'ignored');
+    assert.equal(deliver('workflow_run', makeWorkflowRunPayload({ action: 'in_progress' })).kind, 'ignored');
+    assert.equal(
+      deliver('workflow_run', makeWorkflowRunPayload({ headRepoFullName: 'attacker/pipeline-factory', headRepoFork: true })).kind,
+      'ignored',
+    );
+    assert.equal(
+      deliver('workflow_run', makeWorkflowRunPayload({ workflowPath: undefined, workflowRunPath: undefined })).kind,
+      'ignored',
+    );
+    assert.equal(
+      deliver('workflow_run', makeWorkflowRunPayload({
+        workflowPath: '.github/workflows/pack.yml',
+        workflowRunPath: '.github/workflows/evil.yml',
+      })).kind,
+      'ignored',
+    );
+  });
+
+  it('paginates GET /pulls/{n}/files and fails closed above 3000 files or on cross-origin Link', async () => {
+    let pageCalls = 0;
+    const server = await startLocalServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === `/repos/${REPO_FULL_NAME}/pulls/42/files`) {
+        pageCalls += 1;
+        const page = Number(url.searchParams.get('page') ?? '1');
+        if (page === 1) {
+          res.setHeader('link', `<${server.url}/repos/${REPO_FULL_NAME}/pulls/42/files?per_page=100&page=2>; rel="next"`);
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify([{ filename: 'docker/vllm/Dockerfile' }]));
+          return;
+        }
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify([{ filename: 'README.md' }]));
+        return;
+      }
+      if (url.pathname === `/repos/${REPO_FULL_NAME}/pulls/99/files`) {
+        // Cross-origin next link must fail closed
+        res.setHeader('link', '<https://evil.example/steal?page=2>; rel="next"');
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify([{ filename: 'docker/vllm/Dockerfile' }]));
+        return;
+      }
+      if (url.pathname === `/repos/${REPO_FULL_NAME}/pulls/100/files`) {
+        const page = Number(url.searchParams.get('page') ?? '1');
+        const entries = Array.from({ length: 100 }, (_, i) => ({
+          filename: `dir/file-${page}-${i}.txt`,
+        }));
+        res.setHeader('link', `<${server.url}/repos/${REPO_FULL_NAME}/pulls/100/files?per_page=100&page=${page + 1}>; rel="next"`);
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify(entries));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+
+    try {
+      const okRes = await fetchPullRequestChangedFiles({
+        repositoryFullName: REPO_FULL_NAME,
+        prNumber: 42,
+        apiBaseUrl: server.url,
+        expectedChangedFilesCount: 2,
+      });
+      assert.equal(okRes.ok, true);
+      if (okRes.ok) {
+        assert.deepEqual(okRes.files, ['docker/vllm/Dockerfile', 'README.md']);
+        assert.equal(okRes.totalCount, 2);
+      }
+      assert.equal(pageCalls, 2);
+
+      // Immediate fail-closed on expectedChangedFilesCount > 3000 (0 extra HTTP calls)
+      const beforeCount = pageCalls;
+      const preExceeded = await fetchPullRequestChangedFiles({
+        repositoryFullName: REPO_FULL_NAME,
+        prNumber: 42,
+        apiBaseUrl: server.url,
+        expectedChangedFilesCount: 3001,
+      });
+      assert.equal(preExceeded.ok, false);
+      if (!preExceeded.ok) assert.equal(preExceeded.kind, 'changed_files_exceeded');
+      assert.equal(pageCalls, beforeCount);
+
+      // Fail-closed on cross-origin pagination link
+      const xOrigin = await fetchPullRequestChangedFiles({
+        repositoryFullName: REPO_FULL_NAME,
+        prNumber: 99,
+        apiBaseUrl: server.url,
+      });
+      assert.equal(xOrigin.ok, false);
+      if (!xOrigin.ok) assert.equal(xOrigin.reason, 'pull_request_files_invalid_link');
+
+      // Fail-closed when paginated files exceed 3000 ceiling
+      const paginatedExceeded = await fetchPullRequestChangedFiles({
+        repositoryFullName: REPO_FULL_NAME,
+        prNumber: 100,
+        apiBaseUrl: server.url,
+      });
+      assert.equal(paginatedExceeded.ok, false);
+      if (!paginatedExceeded.ok) assert.equal(paginatedExceeded.kind, 'changed_files_exceeded');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('enforces pull_request, push, and workflow_run admission in GitHub App control plane service', async () => {
+    const fixture = await createEventSuiteFixture({ handoffMode: 'matrix-output' });
+    const mockGitHub = await startLocalServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === `/repos/${REPO_FULL_NAME}/pulls/42/files`) {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify([{ filename: 'docker/vllm/Dockerfile' }]));
+        return;
+      }
+      if (url.pathname === `/repos/${REPO_FULL_NAME}/pulls/43/files`) {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify([{ filename: 'README.md' }]));
+        return;
+      }
+      if (url.pathname === `/repos/${REPO_FULL_NAME}/git/ref/heads/main`) {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ object: { sha: fixture.headSha, type: 'commit' } }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+
+    try {
+      const suite = await loadTaskpackSuite({
+        repositoryRoot: fixture.repoRoot,
+        suitePath: fixture.suitePath,
+        policyProfile: 'github',
+      });
+      const controlPlane = await startGitHubAppControlPlane({
+        host: '127.0.0.1',
+        port: 0,
+        webhookSecret: WEBHOOK_SECRET,
+        suite,
+        repositoryRoot: fixture.repoRoot,
+        apiBaseUrl: mockGitHub.url,
+      });
+      try {
+        let seq = 1;
+        const postWebhook = async (eventName: string, payload: Record<string, unknown>) => {
+          const raw = Buffer.from(JSON.stringify(payload), 'utf8');
+          const resp = await fetch(`${controlPlane.url}${controlPlane.webhookPath}`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-github-event': eventName,
+              'x-github-delivery': `svc-t8a-${String(seq++).padStart(4, '0')}`,
+              'x-hub-signature-256': signBody(raw),
+            },
+            body: raw,
+          });
+          return { status: resp.status, body: (await resp.json()) as Record<string, unknown> };
+        };
+
+        // 1. Merged PR matching paths is admitted with merge_commit_sha as baseRevision (NOT target branch HEAD)
+        const mergeSha = '1'.repeat(40);
+        const prOk = await postWebhook('pull_request', makePullRequestPayload({
+          prNumber: 42,
+          mergeCommitSha: mergeSha,
+          changedFiles: 1,
+        }));
+        assert.equal(prOk.status, 202);
+        const admittedItems = prOk.body['domains'] as Array<Record<string, unknown>>;
+        assert.equal(admittedItems.length, 1);
+        const item = controlPlane.queue.getItem(
+          { installationId: 1001, repositoryId: 2002, repositoryFullName: REPO_FULL_NAME, taskpackId: 'runner-sync' },
+          admittedItems[0]!['queueItemId'] as string,
+        );
+        assert.equal(item?.baseRevision, mergeSha);
+        assert.equal(item?.kind, 'discover');
+
+        // 2. Merged PR with non-matching changed files (README.md) is ignored (zero domains matched)
+        const prPathMiss = await postWebhook('pull_request', makePullRequestPayload({
+          prNumber: 43,
+          changedFiles: 1,
+        }));
+        assert.equal(prPathMiss.status, 200);
+        assert.equal(prPathMiss.body['kind'], 'ignored');
+
+        // 3. Closed-unmerged PR is ignored; fork PR is refused 400; > 3000 files fails closed 400
+        const prUnmerged = await postWebhook('pull_request', makePullRequestPayload({ merged: false }));
+        assert.equal(prUnmerged.status, 200);
+        assert.equal(prUnmerged.body['kind'], 'ignored');
+
+        const prFork = await postWebhook('pull_request', makePullRequestPayload({
+          headRepoFullName: 'attacker/pipeline-factory',
+          headRepoFork: true,
+        }));
+        assert.equal(prFork.status, 400);
+
+        const prHuge = await postWebhook('pull_request', makePullRequestPayload({ changedFiles: 3001 }));
+        assert.equal(prHuge.status, 400);
+
+        // 4. Tag push v2.0.0 admitted; deleted tag and branch push ignored
+        const tagOk = await postWebhook('push', {
+          ref: 'refs/tags/v2.0.0',
+          deleted: false,
+          after: fixture.headSha,
+          installation: { id: 1001 },
+          repository: { id: 2002, full_name: REPO_FULL_NAME },
+        });
+        assert.equal(tagOk.status, 202);
+
+        const tagDel = await postWebhook('push', {
+          ref: 'refs/tags/v2.0.0',
+          deleted: true,
+          installation: { id: 1001 },
+          repository: { id: 2002, full_name: REPO_FULL_NAME },
+        });
+        assert.equal(tagDel.status, 200);
+        assert.equal(tagDel.body['kind'], 'ignored');
+
+        const branchPush = await postWebhook('push', {
+          ref: 'refs/heads/main',
+          deleted: false,
+          installation: { id: 1001 },
+          repository: { id: 2002, full_name: REPO_FULL_NAME },
+        });
+        assert.equal(branchPush.status, 200);
+        assert.equal(branchPush.body['kind'], 'ignored');
+
+        // 5. workflow_run: exact path matched; same display name with different path ignored; in_progress ignored; fork refused; pull_request event rejected by default
+        const wrOk = await postWebhook('workflow_run', makeWorkflowRunPayload({ headSha: fixture.olderSha }));
+        assert.equal(wrOk.status, 202);
+
+        const wrSpoofName = await postWebhook('workflow_run', makeWorkflowRunPayload({
+          workflowName: 'Pack',
+          workflowPath: '.github/workflows/other.yml',
+        }));
+        assert.equal(wrSpoofName.status, 200);
+        assert.equal(wrSpoofName.body['kind'], 'ignored');
+
+        const wrInProg = await postWebhook('workflow_run', makeWorkflowRunPayload({ action: 'in_progress' }));
+        assert.equal(wrInProg.status, 200);
+        assert.equal(wrInProg.body['kind'], 'ignored');
+
+        const wrFork = await postWebhook('workflow_run', makeWorkflowRunPayload({
+          headRepoFullName: 'attacker/pipeline-factory',
+          headRepoFork: true,
+        }));
+        assert.equal(wrFork.status, 400);
+
+        const wrPrEvent = await postWebhook('workflow_run', makeWorkflowRunPayload({ event: 'pull_request' }));
+        assert.equal(wrPrEvent.status, 200);
+        assert.equal(wrPrEvent.body['kind'], 'ignored');
+      } finally {
+        await controlPlane.close();
+      }
+    } finally {
+      await mockGitHub.close();
+      await rm(fixture.holder, { recursive: true, force: true });
+    }
+  });
+
+  it('emits dedicated handoff-matrix separate from matrix and invokes workflow-dispatch with least-privilege App broker', async () => {
+    const fixture = await createEventSuiteFixture({ handoffMode: 'both', includeSliceScript: true });
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const privateKeyPem = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+
+    const mintedTokenRequests: Array<Record<string, unknown>> = [];
+    const dispatchBodies: Array<{ readonly url: string; readonly body: Record<string, unknown> }> = [];
+    let dispatchReturnStatus = 204;
+
+    const mockGitHub = await startLocalServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === `/repos/${REPO_FULL_NAME}/pulls/42/files`) {
+        const page = Number(url.searchParams.get('page') ?? '1');
+        if (page === 1) {
+          res.setHeader('link', `<${mockGitHub.url}/repos/${REPO_FULL_NAME}/pulls/42/files?per_page=100&page=2>; rel="next"`);
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify([{ filename: 'docker/vllm/Dockerfile' }]));
+          return;
+        }
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify([{ filename: 'docker/sglang/Dockerfile' }]));
+        return;
+      }
+      if (url.pathname === '/app/installations/1001/access_tokens' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          mintedTokenRequests.push(parsed);
+          res.statusCode = 201;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({
+            token: 'ghs_dispatch_only_secret_token_999',
+            expires_at: new Date(Date.now() + 1_800_000).toISOString(),
+          }));
+        });
+        return;
+      }
+      if (url.pathname === `/repos/${REPO_FULL_NAME}/actions/workflows/pack.yml/dispatches` && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          dispatchBodies.push({ url: url.pathname, body: parsed });
+          res.statusCode = dispatchReturnStatus;
+          res.end(dispatchReturnStatus === 204 ? '' : JSON.stringify({ message: 'upstream error' }));
+        });
+        return;
+      }
+      if (url.pathname === `/repos/${REPO_FULL_NAME}/installation`) {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ id: 1001 }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+
+    try {
+      const githubOutputPath = join(fixture.holder, 'github-output.txt');
+      // Pass a different GITHUB_SHA (olderSha) while PR merge_commit_sha is headSha:
+      // action.ts MUST use pull_request.merge_commit_sha (headSha), NOT GITHUB_SHA (olderSha)!
+      const result = await runGitHubActionEntrypoint({
+        repositoryRoot: fixture.repoRoot,
+        suitePath: fixture.suitePath,
+        resolveSuiteOnly: true,
+        repositoryFullName: REPO_FULL_NAME,
+        baseRevision: fixture.olderSha,
+        mode: 'candidate',
+        eventName: 'pull_request',
+        eventPayload: makePullRequestPayload({
+          prNumber: 42,
+          mergeCommitSha: fixture.headSha,
+          changedFiles: 2,
+        }),
+        runRoot: fixture.runRoot,
+        runId: 'pr-handoff-1',
+        githubOutputPath,
+        githubApiBaseUrl: mockGitHub.url,
+        githubAppId: 12345,
+        githubAppPrivateKey: privateKeyPem,
+        githubAppInstallationId: 1001,
+        repositoryId: 2002,
+      });
+
+      assert.equal(result.kind, 'eligible', JSON.stringify(result));
+      if (result.kind !== 'eligible') return;
+
+      // Uses merge_commit_sha (headSha), NOT GITHUB_SHA (olderSha)
+      assert.equal(result.suite.baseRevision, fixture.headSha);
+      assert.equal(result.matrix.include.length, 1);
+      assert.equal(result.matrix.include[0]?.baseRevision, fixture.headSha);
+
+      // Dedicated handoffMatrix has 2 slice rows (vllm/amd64, sglang/arm64), separate from suite matrix
+      assert.ok(result.handoffMatrix !== undefined);
+      assert.equal(result.handoffMatrix.include.length, 2);
+      assert.equal(result.handoffMatrix.include[0]?.['backend'], 'vllm');
+      assert.equal(result.handoffMatrix.include[0]?.['arch'], 'amd64');
+      assert.equal(result.handoffMatrix.include[0]?.['profile'], 'release');
+      assert.equal(result.handoffMatrix.include[0]?.['handoffId'], 'pack-matrix');
+      assert.equal(result.handoffMatrix.include[0]?.['mergeCommitSha'], fixture.headSha);
+      assert.ok(typeof result.handoffMatrix.include[0]?.['loopwright_chain'] === 'string');
+      assert.equal(result.handoffMatrix.include[1]?.['backend'], 'sglang');
+      assert.equal(result.handoffMatrix.include[1]?.['arch'], 'arm64');
+
+      // Verify GITHUB_OUTPUT contains BOTH `matrix<<LOOPWRIGHT_EOF` and `handoff-matrix<<LOOPWRIGHT_EOF` separately
+      const rawOutput = await readFile(githubOutputPath, 'utf8');
+      const matrixMatch = /matrix<<LOOPWRIGHT_EOF\n([^\n]+)\nLOOPWRIGHT_EOF/.exec(rawOutput);
+      const handoffMatch = /handoff-matrix<<LOOPWRIGHT_EOF\n([^\n]+)\nLOOPWRIGHT_EOF/.exec(rawOutput);
+      assert.ok(matrixMatch !== null, 'expected matrix output');
+      assert.ok(handoffMatch !== null, 'expected handoff-matrix output');
+      const parsedMatrix = JSON.parse(matrixMatch[1]!) as { include: Array<Record<string, unknown>> };
+      const parsedHandoff = JSON.parse(handoffMatch[1]!) as { include: Array<Record<string, unknown>> };
+      assert.equal(parsedMatrix.include.length, 1);
+      assert.equal(parsedMatrix.include[0]?.['domainId'], 'runner');
+      assert.equal(parsedMatrix.include[0]?.['handoffId'], undefined);
+      assert.equal(parsedHandoff.include.length, 2);
+      assert.equal(parsedHandoff.include[0]?.['handoffId'], 'pack-matrix');
+
+      // Verify workflow-dispatch used least-privilege dispatch_workflow App token (actions: write, metadata: read, NO contents: write)
+      const dispatchMintReq = mintedTokenRequests.find(req => {
+        const perms = req['permissions'] as Record<string, unknown> | undefined;
+        return perms?.['actions'] === 'write';
+      });
+      assert.ok(dispatchMintReq !== undefined, 'expected least-privilege dispatch_workflow token mint');
+      assert.deepEqual(dispatchMintReq['permissions'], { actions: 'write', metadata: 'read' });
+      assert.equal(dispatchBodies.length, 2);
+      assert.equal(dispatchBodies[0]?.body['ref'], 'main');
+      assert.equal((dispatchBodies[0]?.body['inputs'] as Record<string, string>)['backend'], 'vllm');
+      assert.equal((dispatchBodies[1]?.body['inputs'] as Record<string, string>)['backend'], 'sglang');
+
+      // Verify handoffReceipts recorded cleanly and serialized without leaking token
+      assert.ok(result.handoffReceipts !== undefined);
+      assert.equal(result.handoffReceipts.length, 1);
+      const receipt: WorkflowDispatchHandoffReceipt = result.handoffReceipts[0]!;
+      assert.equal(receipt.status, 'dispatched');
+      assert.equal(receipt.dispatchedCount, 2);
+      assert.equal(receipt.mergeCommitSha, fixture.headSha);
+
+      const scrubber = new SecretScrubber();
+      scrubber.register('ghs_dispatch_only_secret_token_999');
+      const serialized = serializeActionResultSummary(result, scrubber);
+      assert.equal(serialized.includes('ghs_dispatch_only_secret_token_999'), false);
+      const parsedSummary = JSON.parse(serialized) as Record<string, unknown>;
+      assert.ok(Array.isArray(parsedSummary['handoffReceipts']));
+      assert.ok(parsedSummary['handoffMatrix'] !== undefined);
+
+      // Verify 500 on workflow_dispatch returns status: 'unknown' with zero silent retries
+      dispatchBodies.length = 0;
+      dispatchReturnStatus = 500;
+      const unknownRes = await runGitHubActionEntrypoint({
+        repositoryRoot: fixture.repoRoot,
+        suitePath: fixture.suitePath,
+        resolveSuiteOnly: true,
+        repositoryFullName: REPO_FULL_NAME,
+        baseRevision: fixture.headSha,
+        mode: 'candidate',
+        eventName: 'pull_request',
+        eventPayload: makePullRequestPayload({
+          prNumber: 42,
+          mergeCommitSha: fixture.headSha,
+          changedFiles: 2,
+        }),
+        runRoot: fixture.runRoot,
+        runId: 'pr-handoff-unknown',
+        githubApiBaseUrl: mockGitHub.url,
+        githubToken: 'ghp_explicit_dispatch_token_123',
+      });
+      assert.equal(unknownRes.kind, 'eligible');
+      if (unknownRes.kind === 'eligible') {
+        assert.equal(unknownRes.handoffReceipts?.length, 1);
+        assert.equal(unknownRes.handoffReceipts?.[0]?.status, 'unknown');
+        assert.equal(dispatchBodies.length, 1, 'must NOT retry on HTTP 500');
+      }
+    } finally {
+      await mockGitHub.close();
+      await rm(fixture.holder, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces workflow_run base-revision consistency rule (GITHUB_SHA default branch + distinct workflow_run.head_sha)', async () => {
+    const fixture = await createEventSuiteFixture({ handoffMode: 'matrix-output' });
+    try {
+      // Checked-out HEAD is fixture.headSha (default branch GITHUB_SHA), while failed workflow_run.head_sha is fixture.olderSha!
+      // MUST NOT fail TARGET_MISMATCH!
+      const suiteRes = await runGitHubActionEntrypoint({
+        repositoryRoot: fixture.repoRoot,
+        suitePath: fixture.suitePath,
+        resolveSuiteOnly: true,
+        repositoryFullName: REPO_FULL_NAME,
+        baseRevision: fixture.headSha,
+        mode: 'candidate',
+        eventName: 'workflow_run',
+        eventPayload: makeWorkflowRunPayload({
+          headSha: fixture.olderSha,
+          workflowPath: '.github/workflows/pack.yml',
+          event: 'workflow_dispatch',
+          conclusion: 'failure',
+        }),
+        runRoot: fixture.runRoot,
+        runId: 'wr-base-rev-1',
+      });
+      assert.equal(suiteRes.kind, 'eligible');
+      if (suiteRes.kind === 'eligible') {
+        assert.equal(suiteRes.suite.baseRevision, fixture.headSha);
+        assert.equal(suiteRes.matrix.include.length, 1);
+        assert.equal(suiteRes.matrix.include[0]?.baseRevision, fixture.headSha);
+        assert.equal(suiteRes.matrix.include[0]?.headSha, fixture.olderSha);
+      }
+
+      // Single-taskpack mode ALSO succeeds with GITHUB_SHA baseRevision and distinct failed workflow_run.head_sha
+      const singleRes = await runGitHubActionEntrypoint({
+        repositoryRoot: fixture.repoRoot,
+        taskpackPath: fixture.taskpackPath,
+        repositoryFullName: REPO_FULL_NAME,
+        baseRevision: fixture.headSha,
+        mode: 'candidate',
+        eventName: 'workflow_run',
+        eventPayload: makeWorkflowRunPayload({
+          headSha: fixture.olderSha,
+          workflowPath: '.github/workflows/pack.yml',
+          event: 'push',
+          conclusion: 'failure',
+        }),
+        runRoot: fixture.runRoot,
+        runId: 'wr-single-base-rev',
+        dryRun: true,
+        force: true,
+        env: { OPENAI_API_KEY: 'sk-test-fake' },
+      });
+      assert.equal(singleRes.kind, 'compiled', JSON.stringify(singleRes));
+
+      // Same display name with different workflow path is refused in single-taskpack mode & deferred in suite mode
+      const spoofSingle = await runGitHubActionEntrypoint({
+        repositoryRoot: fixture.repoRoot,
+        taskpackPath: fixture.taskpackPath,
+        repositoryFullName: REPO_FULL_NAME,
+        baseRevision: fixture.headSha,
+        mode: 'candidate',
+        eventName: 'workflow_run',
+        eventPayload: makeWorkflowRunPayload({
+          workflowName: 'Pack',
+          workflowPath: '.github/workflows/fake-pack.yml',
+          headSha: fixture.olderSha,
+        }),
+        runRoot: fixture.runRoot,
+        runId: 'wr-spoof-path',
+        dryRun: true,
+        env: { OPENAI_API_KEY: 'sk-test-fake' },
+      });
+      assert.equal(spoofSingle.kind, 'refused');
+      if (spoofSingle.kind === 'refused') assert.equal(spoofSingle.code, 'TASKPACK_TRIGGER_UNSUPPORTED');
+
+      // Fork workflow_run is blocked with TASKPACK_SCOPE_VIOLATION
+      const forkSingle = await runGitHubActionEntrypoint({
+        repositoryRoot: fixture.repoRoot,
+        taskpackPath: fixture.taskpackPath,
+        repositoryFullName: REPO_FULL_NAME,
+        baseRevision: fixture.headSha,
+        mode: 'candidate',
+        eventName: 'workflow_run',
+        eventPayload: makeWorkflowRunPayload({
+          headRepoFullName: 'evil/pipeline-factory',
+          headRepoFork: true,
+          headSha: fixture.olderSha,
+        }),
+        runRoot: fixture.runRoot,
+        runId: 'wr-fork-blocked',
+        dryRun: true,
+        env: { OPENAI_API_KEY: 'sk-test-fake' },
+      });
+      assert.equal(forkSingle.kind, 'blocked');
+      if (forkSingle.kind === 'blocked') assert.equal(forkSingle.reason, 'TASKPACK_SCOPE_VIOLATION');
+
+      // Unrelated baseRevision (neither HEAD nor workflow_run.head_sha) still fails with TARGET_MISMATCH
+      const mismatchRes = await runGitHubActionEntrypoint({
+        repositoryRoot: fixture.repoRoot,
+        suitePath: fixture.suitePath,
+        resolveSuiteOnly: true,
+        repositoryFullName: REPO_FULL_NAME,
+        baseRevision: 'f'.repeat(40),
+        mode: 'candidate',
+        eventName: 'workflow_run',
+        eventPayload: makeWorkflowRunPayload({ headSha: fixture.olderSha }),
+        runRoot: fixture.runRoot,
+        runId: 'wr-mismatch',
+      });
+      assert.equal(mismatchRes.kind, 'blocked');
+      if (mismatchRes.kind === 'blocked') assert.equal(mismatchRes.reason, 'TARGET_MISMATCH');
+    } finally {
+      await rm(fixture.holder, { recursive: true, force: true });
+    }
+  });
+
+  it('wires allow-unisolated-web dual-key unlock in action.yml and action.ts, plus re-exports and digest auto-collection', async () => {
+    // 1. Verify action.yml declares allow-unisolated-web input, handoff-matrix output, and updated event-name
+    const repoRootPath = fileURLToPath(new URL('../../../..', import.meta.url));
+    const actionYmlRaw = await readFile(join(repoRootPath, 'action.yml'), 'utf8');
+    const actionYml = parseYamlDocument(actionYmlRaw) as Record<string, unknown>;
+    const inputs = actionYml['inputs'] as Record<string, Record<string, unknown>>;
+    const outputs = actionYml['outputs'] as Record<string, Record<string, unknown>>;
+    assert.equal(inputs['allow-unisolated-web']?.['default'], 'false');
+    assert.ok(String(inputs['event-name']?.['description'] ?? '').includes('pull_request'));
+    assert.ok(String(inputs['event-name']?.['description'] ?? '').includes('push'));
+    assert.ok(String(inputs['event-name']?.['description'] ?? '').includes('workflow_run'));
+    assert.ok(outputs['handoff-matrix'] !== undefined);
+    assert.ok(actionYmlRaw.includes('INPUT_ALLOW-UNISOLATED-WEB: ${{ inputs.allow-unisolated-web }}'));
+
+    // 2. Verify re-exports
+    assert.equal(typeof assertWebSandboxPosture, 'function');
+    assert.equal(typeof isWebEnabled, 'function');
+    assert.equal(typeof dispatchSuiteHandoffs, 'function');
+    assert.equal(typeof buildSuiteHandoffMatrix, 'function');
+
+    // 3. Verify collectTaskpackDigestTargets auto-collects spec.outputs.slices script
+    const sliceManifest = validateTaskpackV2Manifest({
+      apiVersion: 'loopwright.dev/v1alpha1',
+      kind: 'Taskpack',
+      metadata: { name: 'slice-digest-check' },
+      spec: {
+        goal: { candidate: 'Sync.', noChange: 'No change.' },
+        scope: { writable: ['docker/**'], protected: ['.loopwright/**'] },
+        outputs: { slices: { kind: 'script', script: '.loopwright/scripts/extract-slices.mjs' } },
+        verification: { localChecks: [{ id: 's', implementation: 'scope.v1' }], externalGates: [] },
+      },
+    });
+    const digestTargets = collectTaskpackDigestTargets(sliceManifest, '.loopwright');
+    assert.ok(
+      digestTargets.some(t => t.kind === 'file' && t.path === '.loopwright/scripts/extract-slices.mjs'),
+      'expected collectTaskpackDigestTargets to include spec.outputs.slices.script',
+    );
+
+    // 4. Verify allow-unisolated-web dual-key enforcement through runGitHubActionEntrypoint & runActionCli
+    const base = await realpath(tmpdir());
+    const holder = await mkdtemp(join(base, 'lw-t8a-web-unlock-'));
+    const repoDir = join(holder, 'repo');
+    const runRoot = join(holder, 'runs');
+    await mkdir(join(repoDir, '.loopwright'), { recursive: true });
+    await mkdir(join(repoDir, 'src'), { recursive: true });
+    await mkdir(runRoot, { recursive: true, mode: 0o700 });
+    await writeFile(join(repoDir, 'src', 'a.txt'), 'v1\n', 'utf8');
+
+    try {
+      const writeWebManifest = async (allowUnisolatedWeb: boolean): Promise<string> => {
+        const doc = {
+          apiVersion: 'loopwright.dev/v1alpha1',
+          kind: 'Taskpack',
+          metadata: { name: 'web-unlock-test' },
+          spec: {
+            goal: { candidate: 'Update a.txt.', noChange: 'Confirm no change.' },
+            ...(allowUnisolatedWeb
+              ? { execution: { mode: 'privileged', capabilities: { allowUnisolatedWeb: true } } }
+              : {}),
+            scope: { writable: ['src/**'], protected: [] },
+            triggers: { schedule: false, workflowDispatch: true, releasePublished: false, commentCommands: [] },
+            web: { fetch: { enabled: true, allowedDomains: ['docs.example.com'] } },
+            verification: { localChecks: [{ id: 'scope-ok', implementation: 'scope.v1' }], externalGates: [] },
+            publication: { mode: 'disabled' },
+            models: [{ provider: 'openai', id: 'gpt-4.1-mini', apiKeyEnv: 'OPENAI_API_KEY' }],
+          },
+        };
+        await writeFile(join(repoDir, '.loopwright', 'taskpack.yaml'), serializePrettyYaml(doc), 'utf8');
+        if (!execFileSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: repoDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()) {
+          return initGitRepo(repoDir);
+        }
+        execFileSync('git', ['add', '-A'], { cwd: repoDir, stdio: 'ignore' });
+        execFileSync('git', ['commit', '-m', `allowUnisolatedWeb=${String(allowUnisolatedWeb)}`], { cwd: repoDir, stdio: 'ignore' });
+        return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+      };
+
+      initGitRepo(repoDir);
+      const shaWithoutFlag = await writeWebManifest(false);
+
+      const githubHostedEnv: NodeJS.ProcessEnv = {
+        GITHUB_ACTIONS: 'true',
+        RUNNER_ENVIRONMENT: 'github-hosted',
+        OPENAI_API_KEY: 'sk-test-fake',
+      };
+
+      // Case A: Manifest omits allowUnisolatedWeb -> blocked SANDBOX_CAPABILITY_INSUFFICIENT even with host unlock
+      const noManifestKey = await runGitHubActionEntrypoint({
+        repositoryRoot: repoDir,
+        repositoryFullName: REPO_FULL_NAME,
+        baseRevision: shaWithoutFlag,
+        mode: 'candidate',
+        eventName: 'workflow_dispatch',
+        runRoot,
+        runId: 'web-no-manifest-key',
+        allowPrivilegedExecution: true,
+        allowUnisolatedWeb: true,
+        dryRun: true,
+        env: githubHostedEnv,
+      });
+      assert.equal(noManifestKey.kind, 'blocked');
+      if (noManifestKey.kind === 'blocked') {
+        assert.equal(noManifestKey.reason, 'SANDBOX_CAPABILITY_INSUFFICIENT');
+      }
+
+      // Case B: Manifest declares allowUnisolatedWeb: true WITHOUT operator allow-unisolated-web -> refused TASKPACK_HOST_BINDING_INVALID
+      const shaWithFlag = await writeWebManifest(true);
+      const noHostKey = await runGitHubActionEntrypoint({
+        repositoryRoot: repoDir,
+        repositoryFullName: REPO_FULL_NAME,
+        baseRevision: shaWithFlag,
+        mode: 'candidate',
+        eventName: 'workflow_dispatch',
+        runRoot,
+        runId: 'web-no-host-key',
+        allowPrivilegedExecution: true,
+        allowUnisolatedWeb: false,
+        dryRun: true,
+        env: githubHostedEnv,
+      });
+      assert.equal(noHostKey.kind, 'refused');
+      if (noHostKey.kind === 'refused') {
+        assert.equal(noHostKey.code, 'TASKPACK_HOST_BINDING_INVALID');
+      }
+
+      // Case C: Dual-key BOTH manifest + INPUT_ALLOW-UNISOLATED-WEB='true' via runActionCli succeeds!
+      const exitCode = await runActionCli({
+        ...githubHostedEnv,
+        GITHUB_WORKSPACE: repoDir,
+        GITHUB_REPOSITORY: REPO_FULL_NAME,
+        GITHUB_SHA: shaWithFlag,
+        INPUT_EVENT_NAME: 'workflow_dispatch',
+        'INPUT_EVENT-NAME': 'workflow_dispatch',
+        'INPUT_RUN-ROOT': runRoot,
+        'INPUT_RUN-ID': 'web-dual-key-cli',
+        'INPUT_DRY-RUN': 'true',
+        'INPUT_ALLOW-PRIVILEGED-EXECUTION': 'true',
+        'INPUT_ALLOW-UNISOLATED-WEB': 'true',
+      });
+      assert.equal(exitCode, 0);
+    } finally {
+      await rm(holder, { recursive: true, force: true });
+    }
+  });
+});
