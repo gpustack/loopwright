@@ -810,6 +810,24 @@ describe('schema.ts: T5 git-file/http-page upstreams, extract, spec.web, and sec
       );
     }
 
+    // Sum-18: spec.web.search: { enabled: false } allowed without endpointUrl/resultPointer/provider,
+    // while invalid fields provided while disabled still fail closed
+    const disabledSearch = validateTaskpackV2Manifest(baseManifest({
+      web: { search: { enabled: false } },
+    }));
+    assert.equal(disabledSearch.spec.web?.search?.enabled, false);
+    for (const badDisabledSearch of [
+      { enabled: false, provider: 'other' },
+      { enabled: false, endpointUrl: 'http://search.example.com/q' },
+      { enabled: false, resultPointer: 'not-a-pointer' },
+    ]) {
+      assert.throws(
+        () => validateTaskpackV2Manifest(baseManifest({ web: { search: badDisabledSearch } })),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+        `bad disabled search: ${JSON.stringify(badDisabledSearch)}`,
+      );
+    }
+
     // Confused-deputy apiKeyEnv blocklist (carbon trap #7)
     for (const forbiddenEnv of [
       'GITHUB_TOKEN',
@@ -829,6 +847,7 @@ describe('schema.ts: T5 git-file/http-page upstreams, extract, spec.web, and sec
       'MY_MODEL_KEY',
       'MY_MODEL_KEY_2',
       'MY_GATE_SIGN_KEY',
+      'MY_GATE_SIGN_KEY_1',
     ]) {
       assert.throws(
         () => validateTaskpackV2Manifest(baseManifest({

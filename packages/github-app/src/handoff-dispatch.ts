@@ -28,7 +28,7 @@ const MAX_REASON_CHARS = 512;
 
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 const HANDOFF_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
-const HANDOFF_INPUT_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+export const HANDOFF_INPUT_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
 const SAFE_GIT_REF_PATTERN = /^[A-Za-z0-9_./@^~{}-]{1,256}$/;
 const SAFE_CHAIN_ID_PATTERN = /^[A-Za-z0-9._-]{1,256}$/;
 
@@ -114,6 +114,9 @@ function validateApiBaseUrl(rawBaseUrl: string): string {
     parsed = new URL(rawBaseUrl);
   } catch {
     throw new GitHubAppError('ACTION_INPUT_INVALID', 'apiBaseUrl must be a valid URL', '/apiBaseUrl');
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new GitHubAppError('ACTION_INPUT_INVALID', 'apiBaseUrl must not contain credentials', '/apiBaseUrl');
   }
   const isLoopback = parsed.hostname === '127.0.0.1'
     || parsed.hostname === 'localhost'

@@ -173,7 +173,7 @@ export interface ControllerPorts {
   readonly allowWorkflowWrites?: boolean | undefined;
   readonly roleMcpServers?: Readonly<Record<string, readonly string[]>>;
   readonly mcpServers?: readonly StepMcpServerMetadata[];
-  readonly mcpRegistry?: { bindRunStore(store: LocalRunStore): void } | undefined;
+  readonly mcpRegistry?: { bindRunStore(store: LocalRunStore | null): void } | undefined;
   readonly watchedPaths?: readonly string[] | undefined;
 }
 export function normalizeWatchedPaths(
@@ -1876,7 +1876,11 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
       await this.#publishRoleRefusal(attempt, nodeId, failure, nativeOutcome, cleanupKnown);
       throw failure;
     } finally {
-      await closeLocal();
+      try {
+        await closeLocal();
+      } finally {
+        this.context.ports.mcpRegistry?.bindRunStore(null);
+      }
       if (cleanupKnown) release(); else if (this.#cleanup === 'complete') this.#cleanup = 'pending';
     }
     if (structureFailure === 'SUBMISSION_AMBIGUOUS') refuse(structureFailure, '', 'verification');

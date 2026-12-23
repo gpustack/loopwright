@@ -2828,16 +2828,20 @@ export function validateWebDeclaration(
       'maxResults', 'maxCallsPerRun', 'timeoutSeconds',
     ]);
     const enabled = requireBoolean(rawSearch['enabled'], `${sPath}/enabled`);
-    const provider = requireString(rawSearch['provider'], `${sPath}/provider`, 1, 32);
+    const provider = rawSearch['provider'] === undefined
+      ? (enabled ? manifestInvalid('spec.web.search.provider is required when enabled is true', `${sPath}/provider`) : 'custom-http')
+      : requireString(rawSearch['provider'], `${sPath}/provider`, 1, 32);
     if (provider !== 'custom-http') {
       manifestInvalid('spec.web.search.provider must be "custom-http"', `${sPath}/provider`);
     }
-    const endpointUrl = validateHttpsEndpointUrl(
-      rawSearch['endpointUrl'],
-      `${sPath}/endpointUrl`,
-      'spec.web.search.endpointUrl',
-      true,
-    );
+    const endpointUrl = rawSearch['endpointUrl'] === undefined
+      ? (enabled ? manifestInvalid('spec.web.search.endpointUrl is required when enabled is true', `${sPath}/endpointUrl`) : '')
+      : validateHttpsEndpointUrl(
+          rawSearch['endpointUrl'],
+          `${sPath}/endpointUrl`,
+          'spec.web.search.endpointUrl',
+          true,
+        );
     let method: 'GET' | 'POST' | undefined;
     if (rawSearch['method'] !== undefined) {
       const m = requireString(rawSearch['method'], `${sPath}/method`, 1, 8);
@@ -2866,8 +2870,15 @@ export function validateWebDeclaration(
         { nodes: 0 },
       ) as Readonly<Record<string, Json>>;
     }
-    validateRfc6901JsonPointer(rawSearch['resultPointer'], `${sPath}/resultPointer`);
-    const resultPointer = rawSearch['resultPointer'] as string;
+    let resultPointer = '';
+    if (rawSearch['resultPointer'] === undefined) {
+      if (enabled) {
+        manifestInvalid('spec.web.search.resultPointer is required when enabled is true', `${sPath}/resultPointer`);
+      }
+    } else {
+      validateRfc6901JsonPointer(rawSearch['resultPointer'], `${sPath}/resultPointer`);
+      resultPointer = rawSearch['resultPointer'] as string;
+    }
     const apiKeyEnv = rawSearch['apiKeyEnv'] === undefined
       ? undefined
       : validateWebSearchApiKeyEnv(rawSearch['apiKeyEnv'], `${sPath}/apiKeyEnv`, forbiddenSearchApiKeyEnvs);
@@ -5790,6 +5801,7 @@ function validateTaskpackManifestInternal(
     ]);
     for (const envName of [
       ...modelApiKeyEnvs,
+      ...externalGateSecretEnvs,
       ...Object.values(STANDARD_PI_PROVIDER_ENV),
       ...Object.values(DECISION_PROVIDER_API_KEY_ENV).flat(),
     ]) {

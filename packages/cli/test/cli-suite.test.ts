@@ -245,6 +245,24 @@ process.stdout.write(JSON.stringify({ slices }));
       assert.equal(prEnv.data.handoffs?.length, 1);
       assert.deepEqual(prEnv.data.handoffs?.[0]?.slices, [{ arch: 'amd64', backend: 'vllm' }]);
 
+      // 2b. Empty comma-split segments in --changed-files fail closed (CLI_USAGE for empty arg, ACTION_INPUT_INVALID for empty CSV segment)
+      for (const [badChangedFiles, expectedCode] of [
+        ['', 'CLI_USAGE'],
+        ['docker/vllm/Dockerfile,,README.md', 'ACTION_INPUT_INVALID'],
+        ['docker/vllm/Dockerfile,', 'ACTION_INPUT_INVALID'],
+        [',README.md', 'ACTION_INPUT_INVALID'],
+      ] as const) {
+        const badChangedRes = await runCliCapture([
+          'suite', 'resolve', '--suite', suiteRel, '--repo', repoRoot,
+          '--event', 'pull_request', '--event-path', prEventFile,
+          '--changed-files', badChangedFiles, '--json',
+        ]);
+        assert.equal(badChangedRes.code, 2, `expected exit 2 for --changed-files=${JSON.stringify(badChangedFiles)}, got ${badChangedRes.stdout}`);
+        const badChangedEnv = JSON.parse(badChangedRes.stdout.trim()) as { kind: string; data: { code: string } };
+        assert.equal(badChangedEnv.kind, 'diagnostic');
+        assert.equal(badChangedEnv.data.code, expectedCode);
+      }
+
       // 3. suite resolve --event push --event-path <tag.json> (valid tag vs deleted tag)
       const tagEventFile = join(holder, 'tag-push.json');
       await writeFile(tagEventFile, JSON.stringify({

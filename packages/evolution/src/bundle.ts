@@ -388,7 +388,14 @@ function synthesizeDispatchManifest(
         rules.push(rule as DispatchRuleV1);
       }
     } else {
-      const fallbackBucket = campaign.manifest.spec.targetCellId ?? 'default';
+      if (campaign.manifest.spec.targetCellId === undefined) {
+        throw new EvolutionError(
+          'EVOLUTION_SCHEMA_INVALID',
+          'cannot synthesize dispatch-manifest.json rule without bucketId, bucketMetrics, or spec.targetCellId',
+          '/spec/targetCellId',
+        );
+      }
+      const fallbackBucket = campaign.manifest.spec.targetCellId;
       const key = `${fallbackBucket}:${primaryArt.digest.hex}`;
       if (!seenRuleKey.has(key)) {
         seenRuleKey.add(key);

@@ -1785,7 +1785,9 @@ export async function downloadWorkflowJobLogTail(
       };
 
       let totalStreamBytes: number;
-      if (options.fetchImpl === undefined && redirectUrl.protocol === 'https:' && !hop0IsLoopbackHttp) {
+      // Only loopback http:// test endpoints may use plain fetchImpl on Hop 1; non-loopback
+      // redirects MUST ALWAYS go through guarded node:https (env-proxy check + DNS pinning).
+      if (!hop0IsLoopbackHttp) {
         totalStreamBytes = await streamHttpsRedirectToRingBuffer({
           url: redirectUrl,
           headers: blobHeaders,
@@ -2759,6 +2761,57 @@ export async function evaluateWorkflowRunRepairIntake(
     const windowStartMs = nowMs - REPAIR_ROLLING_WINDOW_MS;
     const chainBranchPrefix = `${repairChain.branchPrefix}${authoritativeChainId}/`;
 
+    const verifyChainCandidatePr = async (
+      pr: RawGitHubPullRequest,
+    ): Promise<
+      | { readonly ok: true; readonly verified: VerifiedRepairPullRequestRecord }
+      | { readonly ok: false; readonly blocked: Extract<WorkflowRunRepairIntakeOutcome, { readonly disposition: 'blocked' }> }
+    > => {
+      const verified = await verifyCandidateRepairPullRequest(
+        pr,
+        repairChain.branchPrefix,
+        client,
+        allowedLogins,
+        trustedIdentities,
+      );
+      if (verified === null) {
+        return {
+          ok: false,
+          blocked: {
+            disposition: 'blocked',
+            code: 'TASKPACK_SCOPE_VIOLATION',
+            reason: 'repair_chain_tamper_detected',
+            detail: scrub(`repair PR #${pr.number} (${pr.headRef}) failed host authority verification`),
+          },
+        };
+      }
+      if (verified.trailers.workflowPath !== null && verified.trailers.workflowPath !== wr.workflowPath) {
+        return {
+          ok: false,
+          blocked: {
+            disposition: 'blocked',
+            code: 'TASKPACK_SCOPE_VIOLATION',
+            reason: 'repair_chain_tamper_detected',
+            detail: scrub(
+              `repair PR #${pr.number} workflowPath "${verified.trailers.workflowPath}" disagrees with "${wr.workflowPath}"`,
+            ),
+          },
+        };
+      }
+      if (verified.trailers.rootCommitSha !== null && verified.trailers.rootCommitSha !== rootCommitSha) {
+        return {
+          ok: false,
+          blocked: {
+            disposition: 'blocked',
+            code: 'TASKPACK_SCOPE_VIOLATION',
+            reason: 'repair_chain_tamper_detected',
+            detail: scrub(`repair PR #${pr.number} Loopwright-Root-Commit disagrees with "${rootCommitSha}"`),
+          },
+        };
+      }
+      return { ok: true, verified };
+    };
+
     for (let page = 1; page <= MAX_REPAIR_PR_LIST_PAGES; page += 1) {
       const pageItems = await client.fetchPullRequestsPage({
         state: 'all',
@@ -2770,39 +2823,9 @@ export async function evaluateWorkflowRunRepairIntake(
 
         let verified: VerifiedRepairPullRequestRecord | null | undefined;
         if (pr.headRef.startsWith(chainBranchPrefix)) {
-          verified = await verifyCandidateRepairPullRequest(
-            pr,
-            repairChain.branchPrefix,
-            client,
-            allowedLogins,
-            trustedIdentities,
-          );
-          if (verified === null) {
-            return {
-              disposition: 'blocked',
-              code: 'TASKPACK_SCOPE_VIOLATION',
-              reason: 'repair_chain_tamper_detected',
-              detail: scrub(`repair PR #${pr.number} (${pr.headRef}) failed host authority verification`),
-            };
-          }
-          if (verified.trailers.workflowPath !== null && verified.trailers.workflowPath !== wr.workflowPath) {
-            return {
-              disposition: 'blocked',
-              code: 'TASKPACK_SCOPE_VIOLATION',
-              reason: 'repair_chain_tamper_detected',
-              detail: scrub(
-                `repair PR #${pr.number} workflowPath "${verified.trailers.workflowPath}" disagrees with "${wr.workflowPath}"`,
-              ),
-            };
-          }
-          if (verified.trailers.rootCommitSha !== null && verified.trailers.rootCommitSha !== rootCommitSha) {
-            return {
-              disposition: 'blocked',
-              code: 'TASKPACK_SCOPE_VIOLATION',
-              reason: 'repair_chain_tamper_detected',
-              detail: scrub(`repair PR #${pr.number} Loopwright-Root-Commit disagrees with "${rootCommitSha}"`),
-            };
-          }
+          const checked = await verifyChainCandidatePr(pr);
+          if (!checked.ok) return checked.blocked;
+          verified = checked.verified;
           chainHistoryByNumber.set(verified.prNumber, verified);
         }
 
@@ -2842,6 +2865,32 @@ export async function evaluateWorkflowRunRepairIntake(
         }
       }
       if (pageItems.length < REPAIR_PR_PAGE_SIZE) break;
+    }
+
+    // Dedicated open-PR scan so a long-lived open repair PR pushed past the newest
+    // `MAX_REPAIR_PR_LIST_PAGES * REPAIR_PR_PAGE_SIZE` PRs is still detected for deduplication.
+    for (let page = 1; page <= MAX_REPAIR_PR_LIST_PAGES; page += 1) {
+      const openPageItems = await client.fetchPullRequestsPage({
+        state: 'open',
+        page,
+        perPage: REPAIR_PR_PAGE_SIZE,
+      });
+      for (const pr of openPageItems) {
+        if (!pr.headRef.startsWith(chainBranchPrefix)) continue;
+        if (chainHistoryByNumber.has(pr.number)) continue;
+        const checked = await verifyChainCandidatePr(pr);
+        if (!checked.ok) return checked.blocked;
+        chainHistoryByNumber.set(checked.verified.prNumber, checked.verified);
+      }
+      if (page === MAX_REPAIR_PR_LIST_PAGES && openPageItems.length === REPAIR_PR_PAGE_SIZE) {
+        return {
+          disposition: 'blocked',
+          code: 'ACTION_INPUT_INVALID',
+          reason: 'repair_open_pr_listing_truncated',
+          detail: `open pull request listing truncated at ${MAX_REPAIR_PR_LIST_PAGES * REPAIR_PR_PAGE_SIZE} open PRs`,
+        };
+      }
+      if (openPageItems.length < REPAIR_PR_PAGE_SIZE) break;
     }
 
     const repairPrsLast24h = counted24hPrNumbers.size;

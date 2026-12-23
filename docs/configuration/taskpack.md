@@ -177,7 +177,7 @@ spec:
 
 `spec.execution` enforces dual-key host authority. Under `mode: strict`, enabling privileged capabilities (`allowHostEnv`, `allowHostPath`, `mountReadOnlyGit`, `allowCheckNetwork`, `allowAgentNetwork`) requires `allow-privileged-execution: 'true'` (`--allow-privileged`).
 
-- **Workflow & web unlocks**: `allowWorkflowWrites` requires `--allow-workflow-writes`; `allowUnisolatedWeb` requires `--allow-privileged` plus `--allow-unisolated-web` (`allow-unisolated-web`); `command.v1` `mounts[]` requires privileged authority plus `--allow-host-mounts`.
+- **Workflow & web unlocks**: `allowWorkflowWrites` requires `--allow-workflow-writes`; `allowUnisolatedWeb` requires `--allow-privileged` plus `--allow-unisolated-web` (`allow-unisolated-web: 'true'`); `command.v1` `mounts[]` requires privileged authority plus `--allow-host-mounts`.
 - **Static interpolation (`spec.vars`)**: Replaces `${VAR}` in allowlisted fields only; undeclared or secret `${...}` expressions fail (`TASKPACK_UNTRUSTED_INTERPOLATION`).
 - **Explicit path globs**: Write `dir/**` for recursive directories and exact paths or `*`/`?` globs for files; `protected` always wins over `writable`.
 - **Observed snapshots**: Host-owned `git-file` and `http-page` token snapshots live under protected `<controlRoot>/observed/<id>.json`.

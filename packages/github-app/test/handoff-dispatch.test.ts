@@ -756,4 +756,53 @@ describe('dispatchSuiteHandoffs (T8b)', () => {
       await closeServer(server);
     }
   });
+
+  it('Sum-8: rejects apiBaseUrl containing embedded credentials before token mint or HTTP call', async () => {
+    let mintCalls = 0;
+    let fetchCalls = 0;
+    const broker = new InstallationTokenBroker({
+      appId: 999,
+      privateKeyPem: PRIVATE_KEY_PEM,
+      nowSeconds: () => NOW,
+      transport: {
+        createInstallationToken: async () => {
+          mintCalls += 1;
+          return { token: `ghs_${'c'.repeat(28)}`, expiresAtMs: (NOW + 3_600) * 1000 };
+        },
+      },
+    });
+
+    for (const badUrl of [
+      'https://alice:super_secret_pw@api.github.com',
+      'https://user_only@api.github.com',
+      'http://bob:pass123@127.0.0.1:8080',
+    ]) {
+      await assert.rejects(
+        () => dispatchSuiteHandoffs({
+          repository: REPO,
+          handoffs: [makePlan({ slices: [{ backend: 'vllm' }] })],
+          prNumber: 40,
+          mergeCommitSha: MERGE_SHA,
+          auth: { kind: 'broker', broker, tenant: TENANT },
+          apiBaseUrl: badUrl,
+          fetchImpl: async () => {
+            fetchCalls += 1;
+            return new Response(null, { status: 204 });
+          },
+          now: () => new Date(FIXED_ISO),
+        }),
+        (err: unknown) => {
+          assert.ok(err instanceof GitHubAppError);
+          assert.equal(err.code, 'ACTION_INPUT_INVALID');
+          assert.match(err.message, /must not contain credentials/);
+          assert.equal(err.message.includes('super_secret_pw'), false);
+          assert.equal(err.message.includes('pass123'), false);
+          return true;
+        },
+      );
+    }
+
+    assert.equal(mintCalls, 0);
+    assert.equal(fetchCalls, 0);
+  });
 });

@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, type ClientRequest, type IncomingMessage, type ServerResponse } from 'node:http';
+import { type request as nodeHttpsRequest, type RequestOptions as HttpsRequestOptions } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
 import { promisify } from 'node:util';
+import type { GuardedDnsLookupFn } from '@loopwright/agent-pi/web';
 import { loadTrustedConfiguration, signPayload, stepNext, stepSubmit } from '@loopwright/controller';
 import {
   computeRepairChainId,
@@ -2054,10 +2058,71 @@ describe('T8c: host-derived repairChain, streaming 302 ring-buffer log staging, 
       await blobServer.close();
     }
 
-    // 11b, 11c, 11d: redirect security guards via injected fetchImpl
+    // 11b, 11c, 11d, 11e, & #19: redirect security guards (non-loopback HTTPS redirects ALWAYS
+    // route through guarded node:https + DNS pinning even when fetchImpl is provided).
+    const makeStaticLookup = (ip: string): GuardedDnsLookupFn => (_hostname, opts, cb) => {
+      if (typeof opts === 'object' && opts !== null && opts.all === true) {
+        cb(null, [{ address: ip, family: 4 }]);
+      } else {
+        cb(null, ip, 4);
+      }
+    };
+
+    const makeMockHttpsRequest = (responder: (url: URL, opts: HttpsRequestOptions) => {
+      readonly statusCode: number;
+      readonly headers?: Readonly<Record<string, string>>;
+      readonly body?: Buffer;
+    }): typeof nodeHttpsRequest => {
+      const impl = (
+        urlInput: string | URL,
+        reqOpts: HttpsRequestOptions,
+        cb?: (res: IncomingMessage) => void,
+      ): ClientRequest => {
+        const parsedUrl = urlInput instanceof URL ? urlInput : new URL(urlInput);
+        const req = new EventEmitter() as ClientRequest;
+        req.destroy = (err?: Error) => {
+          if (err !== undefined) queueMicrotask(() => req.emit('error', err));
+          return req;
+        };
+        req.end = () => {
+          const finishRequest = (): void => {
+            const spec = responder(parsedUrl, reqOpts);
+            const stream = new PassThrough();
+            const res = stream as unknown as IncomingMessage;
+            res.statusCode = spec.statusCode;
+            res.headers = { ...(spec.headers ?? {}) };
+            cb?.(res);
+            if (spec.body !== undefined) {
+              stream.end(spec.body);
+            } else {
+              stream.end();
+            }
+          };
+          if (typeof reqOpts.lookup === 'function') {
+            reqOpts.lookup(parsedUrl.hostname, { all: true }, err => {
+              if (err !== null) {
+                queueMicrotask(() => req.emit('error', err));
+                return;
+              }
+              queueMicrotask(finishRequest);
+            });
+          } else {
+            queueMicrotask(finishRequest);
+          }
+          return req;
+        };
+        return req;
+      };
+      return impl as unknown as typeof nodeHttpsRequest;
+    };
+
     const runWithMockFetch = async (
       mockFetch: typeof globalThis.fetch,
-      maxStreamBytes?: number,
+      extra?: {
+        readonly maxStreamBytes?: number;
+        readonly lookupImpl?: GuardedDnsLookupFn;
+        readonly httpsRequestImpl?: typeof nodeHttpsRequest;
+      },
     ): Promise<void> => {
       await downloadWorkflowJobLogTail({
         repository: REPO_FULL_NAME,
@@ -2066,7 +2131,9 @@ describe('T8c: host-derived repairChain, streaming 302 ring-buffer log staging, 
         auth: { kind: 'token', token: 'ghs_tok' },
         apiBaseUrl: 'https://api.github.com',
         fetchImpl: mockFetch,
-        ...(maxStreamBytes !== undefined ? { maxStreamBytes } : {}),
+        ...(extra?.maxStreamBytes !== undefined ? { maxStreamBytes: extra.maxStreamBytes } : {}),
+        ...(extra?.lookupImpl !== undefined ? { lookupImpl: extra.lookupImpl } : {}),
+        ...(extra?.httpsRequestImpl !== undefined ? { httpsRequestImpl: extra.httpsRequestImpl } : {}),
       });
     };
 
@@ -2100,29 +2167,99 @@ describe('T8c: host-derived repairChain, streaming 302 ring-buffer log staging, 
       /blocked IP host/,
     );
 
-    // 11d: 2nd redirect hop (302 -> 302) refused
+    // 11d: 2nd redirect hop (302 -> 302) refused via guarded node:https (fetchImpl NEVER called on hop 1)
+    let hop1FetchInvoked = false;
     await assert.rejects(
-      () => runWithMockFetch(async url => {
-        if (String(url).includes('/jobs?')) return jobsFetchResponse();
-        if (String(url).includes('api.github.com')) {
-          return new Response(null, { status: 302, headers: { location: 'https://pipelines.actions.githubusercontent.com/blob1' } });
-        }
-        return new Response(null, { status: 302, headers: { location: 'https://pipelines.actions.githubusercontent.com/blob2' } });
-      }),
+      () => runWithMockFetch(
+        async url => {
+          if (String(url).includes('/jobs?')) return jobsFetchResponse();
+          if (String(url).includes('api.github.com')) {
+            return new Response(null, { status: 302, headers: { location: 'https://pipelines.actions.githubusercontent.com/blob1' } });
+          }
+          hop1FetchInvoked = true;
+          return new Response('should never be fetched via fetchImpl', { status: 200 });
+        },
+        {
+          lookupImpl: makeStaticLookup('93.184.216.34'),
+          httpsRequestImpl: makeMockHttpsRequest(() => ({
+            statusCode: 302,
+            headers: { location: 'https://pipelines.actions.githubusercontent.com/blob2' },
+          })),
+        },
+      ),
       /log_redirect_hop_limit_exceeded/,
     );
+    assert.equal(hop1FetchInvoked, false, 'non-loopback HTTPS redirect must NOT use fetchImpl on hop 1');
 
-    // 11e: stream exceeding maxStreamBytes aborted
+    // 11e: stream exceeding maxStreamBytes aborted via guarded node:https
     await assert.rejects(
-      () => runWithMockFetch(async url => {
-        if (String(url).includes('/jobs?')) return jobsFetchResponse();
-        if (String(url).includes('api.github.com')) {
-          return new Response(null, { status: 302, headers: { location: 'https://pipelines.actions.githubusercontent.com/blob' } });
-        }
-        return new Response(Buffer.alloc(2048, 0x78), { status: 200 });
-      }, 1024),
+      () => runWithMockFetch(
+        async url => {
+          if (String(url).includes('/jobs?')) return jobsFetchResponse();
+          if (String(url).includes('api.github.com')) {
+            return new Response(null, { status: 302, headers: { location: 'https://pipelines.actions.githubusercontent.com/blob' } });
+          }
+          hop1FetchInvoked = true;
+          return new Response('should never be fetched via fetchImpl', { status: 200 });
+        },
+        {
+          maxStreamBytes: 1024,
+          lookupImpl: makeStaticLookup('93.184.216.34'),
+          httpsRequestImpl: makeMockHttpsRequest(() => ({
+            statusCode: 200,
+            body: Buffer.alloc(2048, 0x78),
+          })),
+        },
+      ),
       /exceeded 1024 bytes/,
     );
+    assert.equal(hop1FetchInvoked, false, 'non-loopback HTTPS redirect must NOT use fetchImpl on hop 1');
+
+    // 11f (#19): DNS rebinding on non-loopback HTTPS redirect is blocked by guarded lookup even when fetchImpl is set
+    let httpsResponderCalled = false;
+    await assert.rejects(
+      () => runWithMockFetch(
+        async url => {
+          if (String(url).includes('/jobs?')) return jobsFetchResponse();
+          return new Response(null, { status: 302, headers: { location: 'https://rebind.example.com/blob' } });
+        },
+        {
+          lookupImpl: makeStaticLookup('127.0.0.1'),
+          httpsRequestImpl: makeMockHttpsRequest(() => {
+            httpsResponderCalled = true;
+            return { statusCode: 200, body: Buffer.from('leaked') };
+          }),
+        },
+      ),
+      /blocked non-public IP address/,
+    );
+    assert.equal(httpsResponderCalled, false, 'guarded DNS lookup must block loopback IP before opening response');
+
+    // 11g (#19): env proxy bypass check runs on hop 1 for non-loopback HTTPS redirects even when fetchImpl is set
+    const prevHttpsProxy = process.env['HTTPS_PROXY'];
+    const prevUseEnvProxy = process.env['NODE_USE_ENV_PROXY'];
+    process.env['HTTPS_PROXY'] = 'http://proxy.evil.example:3128';
+    process.env['NODE_USE_ENV_PROXY'] = '1';
+    try {
+      await assert.rejects(
+        () => runWithMockFetch(
+          async url => {
+            if (String(url).includes('/jobs?')) return jobsFetchResponse();
+            return new Response(null, { status: 302, headers: { location: 'https://pipelines.actions.githubusercontent.com/blob' } });
+          },
+          {
+            lookupImpl: makeStaticLookup('93.184.216.34'),
+            httpsRequestImpl: makeMockHttpsRequest(() => ({ statusCode: 200, body: Buffer.from('ok') })),
+          },
+        ),
+        /proxy/i,
+      );
+    } finally {
+      if (prevHttpsProxy === undefined) delete process.env['HTTPS_PROXY'];
+      else process.env['HTTPS_PROXY'] = prevHttpsProxy;
+      if (prevUseEnvProxy === undefined) delete process.env['NODE_USE_ENV_PROXY'];
+      else process.env['NODE_USE_ENV_PROXY'] = prevUseEnvProxy;
+    }
   });
 
   it('12. C2 sandbox posture guard: fails closed on direct-dedicated and networkMode=allow-outbound unless dual-key allowUnisolatedWeb is enabled', async () => {
@@ -3090,6 +3227,180 @@ describe('T8c: host-derived repairChain, streaming 302 ring-buffer log staging, 
       );
     } finally {
       await apiServer.close();
+    }
+  });
+
+  it('17. #20: detects long-lived open repair PR pushed past 500 newest closed PRs via state=open scan, and fails closed when open-PR pagination truncates', async () => {
+    const rawWork = await mkdtemp(join(tmpdir(), 'lw-rc-open-scan-'));
+    const work = await realpath(rawWork);
+    const repo = join(work, 'repo');
+    const runRoot = join(work, 'runs');
+    await mkdir(repo, { recursive: true });
+    await mkdir(runRoot, { recursive: true, mode: 0o700 });
+    await chmod(runRoot, 0o700);
+    await git(repo, ['init', '--initial-branch=main']);
+    await git(repo, ['config', 'user.name', 'Test User']);
+    await git(repo, ['config', 'user.email', 'test@example.com']);
+    await writeFile(join(repo, 'README.md'), 'open-pr-scan\n', 'utf8');
+    await git(repo, ['add', '.']);
+    await git(repo, ['commit', '-m', 'init']);
+    const headSha = (await git(repo, ['rev-parse', 'HEAD'])).trim();
+    const chainId = computeRepairChainId(REPO_FULL_NAME, headSha, WORKFLOW_PATH);
+    const openPrCommitSha = 'd'.repeat(40);
+    const manifest = buildRepairTaskpackManifest({
+      sandbox: { preferredBackends: ['linux-landlock'], networkMode: 'none' },
+    });
+    const tenant: TenantIdentity = {
+      installationId: 77,
+      repositoryId: 42,
+      repositoryFullName: REPO_FULL_NAME,
+      taskpackId: 'repair-pack',
+    };
+
+    const oldIso = new Date(Date.now() - 10 * 86_400_000).toISOString();
+    let openPrTruncateMode = false;
+    let openStateQueries = 0;
+
+    const apiServer = await startHttpServer((req, res) => {
+      const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const path = parsed.pathname;
+      if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/pulls`) {
+        const state = parsed.searchParams.get('state');
+        const page = Number(parsed.searchParams.get('page') ?? '1');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (state === 'all') {
+          // 5 full pages of 100 unrelated closed PRs (>24h old): PR #12 is pushed past #500.
+          const closedBatch = Array.from({ length: 100 }, (_, i) => ({
+            number: 10_000 - ((page - 1) * 100 + i),
+            state: 'closed',
+            merged_at: null,
+            created_at: oldIso,
+            head: { ref: `feature/unrelated-${page}-${i}`, sha: 'e'.repeat(40), repo: { full_name: REPO_FULL_NAME } },
+            base: { ref: TARGET_BRANCH },
+            user: { login: 'octocat' },
+          }));
+          res.end(JSON.stringify(closedBatch));
+          return;
+        }
+        if (state === 'open') {
+          openStateQueries += 1;
+          if (openPrTruncateMode) {
+            // 5 full pages of 100 unrelated open PRs -> must fail closed with repair_open_pr_listing_truncated
+            const openBatch = Array.from({ length: 100 }, (_, i) => ({
+              number: 20_000 - ((page - 1) * 100 + i),
+              state: 'open',
+              merged_at: null,
+              created_at: oldIso,
+              head: { ref: `feature/open-${page}-${i}`, sha: 'f'.repeat(40), repo: { full_name: REPO_FULL_NAME } },
+              base: { ref: TARGET_BRANCH },
+              user: { login: 'octocat' },
+            }));
+            res.end(JSON.stringify(openBatch));
+            return;
+          }
+          if (page === 1) {
+            res.end(JSON.stringify([{
+              number: 12,
+              state: 'open',
+              merged_at: null,
+              created_at: oldIso,
+              head: { ref: `loopwright/repair/${chainId}/1`, sha: openPrCommitSha, repo: { full_name: REPO_FULL_NAME } },
+              base: { ref: TARGET_BRANCH },
+              user: { login: TEST_BOT_NAME },
+            }]));
+            return;
+          }
+          res.end(JSON.stringify([]));
+          return;
+        }
+      }
+      if (req.method === 'GET' && path === `/repos/${REPO_FULL_NAME}/pulls/12/commits`) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([{
+          sha: openPrCommitSha,
+          parents: [{ sha: headSha }],
+          commit: {
+            committer: { name: TEST_BOT_NAME, email: TEST_BOT_EMAIL },
+            message: [
+              'fix: long-lived repair attempt 1',
+              '',
+              `Loopwright-Repair-Chain: ${chainId}`,
+              'Loopwright-Repair-Attempt: 1',
+              'Loopwright-Failed-Run-Id: 9100',
+              'Loopwright-Failed-Run-Attempt: 1',
+              `Loopwright-Failed-Head-Sha: ${headSha}`,
+              `Loopwright-Root-Commit: ${headSha}`,
+              `Loopwright-Workflow-Path: ${WORKFLOW_PATH}`,
+            ].join('\n'),
+          },
+        }]));
+        return;
+      }
+      if (req.method === 'GET' && path.endsWith('/pulls')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([]));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      // Part A: long-lived open repair PR #12 beyond 500 newest closed PRs is still detected!
+      const dedupRes = await evaluateWorkflowRunRepairIntake({
+        manifest,
+        taskpackPath: '.loopwright/taskpack.yaml',
+        repositoryRoot: repo,
+        runRoot,
+        runId: 'rc-open-pr-beyond-500',
+        repository: REPO_FULL_NAME,
+        targetBranch: TARGET_BRANCH,
+        tenant,
+        eventPayload: makeWorkflowRunWebhook({
+          runId: 9991,
+          headSha,
+          displayTitle: `Pack [loopwright_chain:${chainId}]`,
+        }),
+        auth: { kind: 'token', token: 'ghs_open_scan_tok' },
+        sandboxHost: ISOLATED_HOST,
+        apiBaseUrl: apiServer.url,
+      });
+      assert.equal(dedupRes.disposition, 'deduplicated', JSON.stringify(dedupRes));
+      if (dedupRes.disposition === 'deduplicated') {
+        assert.equal(dedupRes.reason, 'open_repair_pr_already_exists');
+        assert.equal(dedupRes.existingPrNumber, 12);
+      }
+      assert.ok(openStateQueries >= 1, 'must query state=open PRs');
+
+      // Part B: 500 open PRs causing open-PR pagination truncation must fail closed!
+      openPrTruncateMode = true;
+      const truncatedRes = await evaluateWorkflowRunRepairIntake({
+        manifest,
+        taskpackPath: '.loopwright/taskpack.yaml',
+        repositoryRoot: repo,
+        runRoot,
+        runId: 'rc-open-pr-truncated',
+        repository: REPO_FULL_NAME,
+        targetBranch: TARGET_BRANCH,
+        tenant,
+        eventPayload: makeWorkflowRunWebhook({
+          runId: 9992,
+          headSha,
+          displayTitle: `Pack [loopwright_chain:${chainId}]`,
+        }),
+        auth: { kind: 'token', token: 'ghs_open_scan_tok' },
+        sandboxHost: ISOLATED_HOST,
+        apiBaseUrl: apiServer.url,
+      });
+      assert.equal(truncatedRes.disposition, 'blocked', JSON.stringify(truncatedRes));
+      if (truncatedRes.disposition === 'blocked') {
+        assert.equal(truncatedRes.code, 'ACTION_INPUT_INVALID');
+        assert.equal(truncatedRes.reason, 'repair_open_pr_listing_truncated');
+      }
+    } finally {
+      await apiServer.close();
+      await makeTreeWritableForCleanup(work).catch(() => undefined);
+      await rm(work, { recursive: true, force: true });
     }
   });
 });

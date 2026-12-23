@@ -3080,6 +3080,29 @@ describe('TaskpackSuite spec.handoffs and declarative event resolution (pull_req
       } as unknown as Json),
       (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
     );
+
+    // #14-schema: chainInputName colliding with reserved handoff-matrix metadata keys rejected
+    for (const reservedKey of ['handoffId', 'domainId', 'taskpackPath', 'workflow', 'ref', 'mergeCommitSha', 'chainId']) {
+      assert.throws(
+        () => validateTaskpackSuiteManifest({
+          apiVersion: 'loopwright.dev/v1alpha1',
+          kind: 'TaskpackSuite',
+          metadata: { name: 'runner-suite' },
+          spec: {
+            domains: [{ id: 'sync', taskpack: '.loopwright/sync/taskpack.yaml' }],
+            handoffs: [{
+              id: 'bad',
+              on: 'pull_request.merged',
+              domain: 'sync',
+              mode: 'matrix-output',
+              chainInputName: reservedKey,
+            }],
+          },
+        } as unknown as Json),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+        `expected reserved chainInputName "${reservedKey}" to be rejected`,
+      );
+    }
   });
 
   it('resolves pull_request.merged with handoffs + slices without misrouting to comment/revise, plus push tags and workflow_run.completed', async () => {
@@ -3421,6 +3444,46 @@ describe('TaskpackSuite spec.handoffs and declarative event resolution (pull_req
       });
       assert.equal(wfFork.disposition, 'blocked');
       assert.equal(wfFork.code, 'TASKPACK_SCOPE_VIOLATION');
+
+      // #26: invalid workflow_run.head_sha fails closed
+      const wfInvalidSha = await resolveTaskpackSuite({
+        repositoryRoot: repoRoot,
+        policyProfile: 'github',
+        repositoryFullName: 'gpustack/runner',
+        baseRevision: baseSha,
+        eventName: 'workflow_run',
+        eventPayload: {
+          action: 'completed',
+          repository: { full_name: 'gpustack/runner', fork: false, id: 1 },
+          workflow: { path: '.github/workflows/pack.yml' },
+          workflow_run: {
+            path: '.github/workflows/pack.yml',
+            event: 'workflow_dispatch',
+            conclusion: 'failure',
+            head_branch: 'main',
+            head_sha: 'not-a-commit-sha',
+            head_repository: { full_name: 'gpustack/runner', fork: false, id: 1 },
+          },
+        },
+      });
+      assert.equal(wfInvalidSha.disposition, 'blocked');
+      assert.equal(wfInvalidSha.reason, 'invalid_workflow_run_head_sha');
+      assert.equal(wfInvalidSha.code, 'ACTION_INPUT_INVALID');
+
+      // #25: truncated changedFiles (changedFilesCount > changedFiles.length) fails closed before handoff slice evaluation
+      const truncatedHandoff = await resolveTaskpackSuite({
+        repositoryRoot: repoRoot,
+        policyProfile: 'github',
+        repositoryFullName: 'gpustack/runner',
+        baseRevision: baseSha,
+        eventName: 'pull_request',
+        eventPayload: mergedPrPayload,
+        changedFiles: ['docker/vllm/Dockerfile'],
+        changedFilesCount: 5,
+      });
+      assert.equal(truncatedHandoff.disposition, 'blocked');
+      assert.equal(truncatedHandoff.reason, 'pull_request_changed_files_incomplete');
+      assert.equal(truncatedHandoff.code, 'ACTION_INPUT_INVALID');
 
       // Verify script slice extraction through resolveTaskpackSuite with pinned digest
       const scriptSha = await computeFileDigest(repoRoot, '.loopwright/scripts/extract.mjs');

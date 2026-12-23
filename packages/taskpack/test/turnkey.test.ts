@@ -1842,6 +1842,7 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({
         runRoot,
         runId: 'run-web-roles-1',
         policyProfile: 'local',
+        runtimeEnv: { OPENAI_API_KEY: 'test-openai-key' },
       });
       assert.deepEqual(staged.roleMcpServers?.['author'], ['web']);
       assert.deepEqual(staged.roleMcpServers?.['reviewer'], []);
@@ -1967,6 +1968,29 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({
       assert.equal(observedRoles[0]!.tools.includes('mcp__web__fetch'), true);
       assert.deepEqual(observedRoles[0]!.allowedMcpServers, ['web']);
       assert.deepEqual(observedRoles[0]!.mcpNames, ['mcp__web__fetch']);
+
+      // 5. #27: runTurnkeyTaskpack fails closed if an injected mcpRegistry omits required spec.web tools
+      const emptyMcpRegistry = await HostMcpRegistry.connect([]);
+      try {
+        await assert.rejects(
+          () => runTurnkeyTaskpack({
+            taskpackPath: '.loopwright/taskpack.yaml',
+            repositoryRoot: repoRoot,
+            runRoot,
+            runId: 'run-web-missing-tool-1',
+            baseRevision: headSha,
+            runtimeEnv: { OPENAI_API_KEY: 'test-openai-key' },
+            mcpRegistry: emptyMcpRegistry,
+            probeFetch: async () => new Response(JSON.stringify({ data: [{ id: 'gpt-4o-mini' }] }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+          }),
+          (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_HOST_BINDING_INVALID',
+        );
+      } finally {
+        await emptyMcpRegistry.close();
+      }
     } finally {
       await removeTreeForceTest(holder);
     }
@@ -2459,6 +2483,7 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({
               repositoryRoot: repoRoot,
               relativeTaskpackPath: '.loopwright/taskpack.yaml',
               policyProfile: 'local',
+              env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin' },
             });
 
             const publicLookup: GuardedDnsLookupFn = (_host, opts, cb) => {

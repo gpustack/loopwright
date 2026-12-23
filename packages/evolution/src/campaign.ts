@@ -64,7 +64,9 @@ import {
   type DecisionTransport,
 } from '@loopwright/decisions';
 import {
+  assertWebSandboxPosture,
   compileDeclarativeTaskpack,
+  isWebEnabled,
   loadDeclarativeTaskpack,
   stageCompiledInstructionResources,
   type ExecutionHostPolicy,
@@ -403,6 +405,7 @@ export interface ControllerChildRunEvaluatorOptions {
   readonly environment?: ((name: string) => string | undefined) | undefined;
   readonly allowLoopbackHttp?: boolean | undefined;
   readonly policyProfile?: ControllerPolicyProfile | undefined;
+  readonly hostPolicy?: ExecutionHostPolicy | undefined;
   readonly decisionPolicy?: DecisionPolicyConfig | undefined;
   readonly decisionBudget?: DecisionBudgetTracker | undefined;
   readonly decisionTransport?: DecisionTransport | undefined;
@@ -421,6 +424,7 @@ export interface RunEvolutionCampaignOptions {
   readonly repositoryRoot?: string | undefined;
   readonly baseRevision?: string | undefined;
   readonly taskpack?: TaskpackManifest | undefined;
+  readonly hostPolicy?: ExecutionHostPolicy | undefined;
   readonly evaluator?: CandidateEvaluator | undefined;
   readonly controllerEvaluatorOptions?: ControllerChildRunEvaluatorOptions | undefined;
   readonly proposeCandidateSlice?: ((context: CandidateProposalContext) => Promise<string>) | undefined;
@@ -446,6 +450,7 @@ export interface ResumeEvolutionCampaignOptions {
   readonly campaignId?: string | undefined;
   readonly repositoryRoot?: string | undefined;
   readonly taskpack?: TaskpackManifest | undefined;
+  readonly hostPolicy?: ExecutionHostPolicy | undefined;
   readonly evaluator?: CandidateEvaluator | undefined;
   readonly controllerEvaluatorOptions?: ControllerChildRunEvaluatorOptions | undefined;
   readonly proposeCandidateSlice?: ((context: CandidateProposalContext) => Promise<string>) | undefined;
@@ -1270,7 +1275,15 @@ export function buildStageScopedTaskpack(
   const teamPatch = isOptions ? first.teamPatch : teamPatchArg;
 
   const updatedGates = baseTaskpack.spec.verification.externalGates.map(gate => {
-    if (gate.implementation !== 'benchmark-gate.v1' || targetCellId === undefined || gate.targetCellId !== targetCellId) {
+    if (gate.implementation !== 'benchmark-gate.v1') {
+      return gate;
+    }
+    if (targetCellId === undefined) {
+      return Object.fromEntries(
+        Object.entries(gate).filter(([k]) => k !== 'heldOutWorkloadId'),
+      ) as typeof gate;
+    }
+    if (gate.targetCellId !== targetCellId) {
       return gate;
     }
     return {
@@ -1842,9 +1855,17 @@ export function createControllerChildRunEvaluator(
         url: new URL(ep.url).href,
       }));
 
-      const webToolNames: string[] = [];
-      if (scopedTaskpack.spec.web?.fetch?.enabled === true) webToolNames.push('mcp__web__fetch');
-      if (scopedTaskpack.spec.web?.search?.enabled === true) webToolNames.push('mcp__web__search');
+      const evaluatorHostPolicy: ExecutionHostPolicy = {
+        policyProfile: options.hostPolicy?.policyProfile ?? options.policyProfile ?? 'local',
+        allowWorkflowWrites: false,
+        ...(options.hostPolicy?.allowPrivileged !== undefined ? { allowPrivileged: options.hostPolicy.allowPrivileged } : {}),
+        ...(options.hostPolicy?.allowUnisolatedWeb !== undefined ? { allowUnisolatedWeb: options.hostPolicy.allowUnisolatedWeb } : {}),
+        ...(options.hostPolicy?.allowedHostMounts !== undefined ? { allowedHostMounts: options.hostPolicy.allowedHostMounts } : {}),
+      };
+      const webToolNames = collectWebToolNames(scopedTaskpack, evaluatorHostPolicy, {
+        repositoryRoot: childRepoDir,
+        relativeTaskpackPath: proposal.manifest.spec.taskpack,
+      });
       const stepMcpServers: readonly StepMcpServerMetadata[] = webToolNames.length > 0
         ? Object.freeze([Object.freeze({ id: 'web', transport: 'http' as const, toolNames: Object.freeze(webToolNames) })])
         : Object.freeze([]);
@@ -1853,10 +1874,7 @@ export function createControllerChildRunEvaluator(
         mode: 'candidate',
         executionMode: 'delegated',
         repository: 'local/evolution',
-        hostPolicy: {
-          policyProfile: options.policyProfile ?? 'local',
-          allowWorkflowWrites: false,
-        },
+        hostPolicy: evaluatorHostPolicy,
         repositoryRoot: childRepoDir,
         baseRevision: proposal.baseRevision,
         sourceRevision: proposal.baseRevision,
@@ -2313,20 +2331,67 @@ function deriveHypervolumeReferencePoint(
   return ref;
 }
 
+/**
+ * Validate `spec.web` sandbox posture against `hostPolicy` and return the enabled `mcp__web__*`
+ * tool names for child compilation and baseline lock hashing.
+ */
+export function collectWebToolNames(
+  taskpack: TaskpackManifest,
+  hostPolicy?: ExecutionHostPolicy | undefined,
+  options?: {
+    readonly repositoryRoot?: string | undefined;
+    readonly relativeTaskpackPath?: string | undefined;
+    readonly env?: NodeJS.ProcessEnv | undefined;
+  },
+): readonly string[] {
+  if (!isWebEnabled(taskpack.spec.web)) {
+    return Object.freeze([]);
+  }
+  const effectiveHostPolicy: ExecutionHostPolicy = {
+    policyProfile: hostPolicy?.policyProfile ?? 'local',
+    allowWorkflowWrites: hostPolicy?.allowWorkflowWrites ?? false,
+    ...(hostPolicy?.allowPrivileged !== undefined ? { allowPrivileged: hostPolicy.allowPrivileged } : {}),
+    ...(hostPolicy?.allowUnisolatedWeb !== undefined ? { allowUnisolatedWeb: hostPolicy.allowUnisolatedWeb } : {}),
+    ...(hostPolicy?.allowedHostMounts !== undefined ? { allowedHostMounts: hostPolicy.allowedHostMounts } : {}),
+  };
+  assertWebSandboxPosture({
+    manifest: taskpack,
+    repositoryRoot: options?.repositoryRoot ?? process.cwd(),
+    ...(options?.relativeTaskpackPath !== undefined ? { relativeTaskpackPath: options.relativeTaskpackPath } : {}),
+    policyProfile: effectiveHostPolicy.policyProfile ?? 'local',
+    hostPolicy: effectiveHostPolicy,
+    env: options?.env ?? process.env,
+  });
+  const names: string[] = [];
+  if (taskpack.spec.web?.fetch?.enabled === true) names.push('mcp__web__fetch');
+  if (taskpack.spec.web?.search?.enabled === true) names.push('mcp__web__search');
+  return Object.freeze(names);
+}
+
 async function computeBaselineCampaignLockHash(
   taskpack: TaskpackManifest,
   campaignId: string,
   baseRevision: string,
   repositoryRoot: string | undefined,
+  hostPolicy?: ExecutionHostPolicy | undefined,
+  relativeTaskpackPath?: string | undefined,
 ): Promise<{ readonly lockHash: Digest; readonly baseTaskContract: TaskContract }> {
-  const webToolNames: string[] = [];
-  if (taskpack.spec.web?.fetch?.enabled === true) webToolNames.push('mcp__web__fetch');
-  if (taskpack.spec.web?.search?.enabled === true) webToolNames.push('mcp__web__search');
+  const effectiveHostPolicy: ExecutionHostPolicy = {
+    policyProfile: hostPolicy?.policyProfile ?? 'local',
+    allowWorkflowWrites: false,
+    ...(hostPolicy?.allowPrivileged !== undefined ? { allowPrivileged: hostPolicy.allowPrivileged } : {}),
+    ...(hostPolicy?.allowUnisolatedWeb !== undefined ? { allowUnisolatedWeb: hostPolicy.allowUnisolatedWeb } : {}),
+    ...(hostPolicy?.allowedHostMounts !== undefined ? { allowedHostMounts: hostPolicy.allowedHostMounts } : {}),
+  };
+  const webToolNames = collectWebToolNames(taskpack, effectiveHostPolicy, {
+    ...(repositoryRoot !== undefined ? { repositoryRoot } : {}),
+    ...(relativeTaskpackPath !== undefined ? { relativeTaskpackPath } : {}),
+  });
   const compiled = await compileDeclarativeTaskpack(taskpack, {
     mode: 'candidate',
     executionMode: 'delegated',
     repository: 'local/evolution',
-    hostPolicy: { policyProfile: 'local', allowWorkflowWrites: false },
+    hostPolicy: effectiveHostPolicy,
     ...(repositoryRoot !== undefined ? { repositoryRoot } : {}),
     baseRevision,
     sourceRevision: baseRevision,
@@ -3880,12 +3945,14 @@ export async function runEvolutionCampaign(
   const effectiveRepoRoot = options.repositoryRoot ?? options.controllerEvaluatorOptions?.repositoryRoot;
   await assertDisjointCampaignAndRepositoryRoots(options.campaignRoot, effectiveRepoRoot);
 
+  const effectiveHostPolicy = options.hostPolicy ?? options.controllerEvaluatorOptions?.hostPolicy;
   const checked = await checkEvolutionCampaign({
     ...(options.manifestPath !== undefined ? { manifestPath: options.manifestPath } : {}),
     ...(options.manifest !== undefined ? { manifest: options.manifest } : {}),
     ...(options.format !== undefined ? { format: options.format } : {}),
     ...(effectiveRepoRoot !== undefined ? { repositoryRoot: effectiveRepoRoot } : {}),
     ...(options.taskpack !== undefined ? { taskpack: options.taskpack } : {}),
+    ...(effectiveHostPolicy !== undefined ? { hostPolicy: effectiveHostPolicy } : {}),
     scrubber,
   });
 
@@ -3901,6 +3968,8 @@ export async function runEvolutionCampaign(
     campaignId,
     baseRevision,
     effectiveRepoRoot,
+    effectiveHostPolicy,
+    checked.manifest.spec.taskpack,
   );
   const driverConstraint = resolveTargetDriverConstraint(checked.taskpack, checked.targetCellId);
 
@@ -4031,10 +4100,12 @@ export async function resumeEvolutionCampaign(
       });
     }
 
+    const effectiveHostPolicy = options.hostPolicy ?? options.controllerEvaluatorOptions?.hostPolicy;
     const checked = await checkEvolutionCampaign({
       manifest: existingCampaign.manifest,
       ...(effectiveRepoRoot !== undefined ? { repositoryRoot: effectiveRepoRoot } : {}),
       ...(options.taskpack !== undefined ? { taskpack: options.taskpack } : {}),
+      ...(effectiveHostPolicy !== undefined ? { hostPolicy: effectiveHostPolicy } : {}),
       scrubber,
     });
 
@@ -4043,6 +4114,8 @@ export async function resumeEvolutionCampaign(
       existingCampaign.campaignId,
       existingCampaign.baseRevision,
       effectiveRepoRoot,
+      effectiveHostPolicy,
+      checked.manifest.spec.taskpack,
     );
     const driverConstraint = resolveTargetDriverConstraint(checked.taskpack, checked.targetCellId)
       ?? existingCampaign.driverConstraint;

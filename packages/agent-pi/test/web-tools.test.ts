@@ -14,12 +14,14 @@ import { describePiAdapterFiles } from '../src/descriptor.js';
 import { PiFailure } from '../src/errors.js';
 import { Execution } from '../src/execution.js';
 import {
+  countPersistedWebCalls,
   createRoleScopedMcpExecutor,
   createWebMcpServer,
   frameUntrustedWebContent,
   HostMcpRegistry,
   parseExternalMcpServerId,
   validateAllowedMcpServers,
+  type WebOperationLedgerReader,
 } from '../src/external-mcp.js';
 import { openPiHostSessionAdapterV2 } from '../src/host-session.js';
 import { MAX_LIMITS } from '../src/policy.js';
@@ -850,6 +852,91 @@ describe('web-tools & reserved in-process web MCP server', { concurrency: 1 }, (
         }
       } finally {
         fx.cleanup();
+      }
+    });
+  });
+
+  it('exposes complete web-tools surface from @loopwright/agent-pi/web, fails closed on ledger errors, caches ledger scans, and documents anti-probing budget', async () => {
+    const webApi = await import('../src/web-api.js');
+    assert.equal(typeof webApi.createWebMcpServer, 'function');
+    assert.equal(typeof webApi.countPersistedWebCalls, 'function');
+    assert.equal(typeof webApi.frameUntrustedWebContent, 'function');
+    assert.equal(typeof webApi.stripGuidanceSentinels, 'function');
+    assert.equal(typeof webApi.escapeUntrustedWebDelimiters, 'function');
+    assert.equal(typeof webApi.renderSearchBodyTemplate, 'function');
+    assert.equal(typeof webApi.resolveRfc6901Pointer, 'function');
+    assert.equal(webApi.MAX_WEB_LEDGER_SCAN_PAGES, 10_000);
+    assert.equal(webApi.WEB_LEDGER_SCAN_PAGE_SIZE, 100);
+    assert.equal(webApi.MAX_WEB_FETCH_CALLS_PER_RUN, 128);
+    assert.equal(webApi.MAX_WEB_SEARCH_CALLS_PER_RUN, 64);
+
+    // 1. countPersistedWebCalls fails closed when store.listOperations returns !ok
+    const failingStore: WebOperationLedgerReader = {
+      listOperations: () => ({ ok: false, error: 'SQLITE_BUSY' }),
+    };
+    assert.throws(
+      () => countPersistedWebCalls(failingStore),
+      /Failed to read web operation ledger: SQLITE_BUSY/,
+    );
+
+    // 2. createWebMcpServer caches the ledger scan per bound store, unbinds cleanly on null, and denies on ledger failure
+    let listCalls = 0;
+    const countingStore: WebOperationLedgerReader = {
+      listOperations: () => {
+        listCalls += 1;
+        return {
+          ok: true,
+          value: {
+            items: [
+              {
+                state: 'confirmed',
+                intent: { operationId: 'op-1', targetIdentity: 'mcp:web:fetch' },
+                initialReceipt: { outcome: 'succeeded' },
+              },
+            ],
+            next: null,
+          },
+        };
+      },
+    };
+
+    await withLocalServer((_req, res) => {
+      res.writeHead(404, { 'content-type': 'text/plain' });
+      res.end('not found');
+    }, async (port) => {
+      const webServer = createWebMcpServer({
+        config: { fetch: { enabled: true, allowedDomains: ['docs.example.com'], maxCallsPerRun: 2, timeoutSeconds: 5 } },
+        ignoreEnvProxy: true,
+        lookupImpl: makePublicLookup(),
+        requestImpl: makeLocalBridgeRequestImpl(port),
+      });
+      const registry = await HostMcpRegistry.connect([], { inProcessServers: [webServer] });
+      try {
+        registry.bindRunStore(countingStore);
+        // 1st admitted call (counts as #2 after 1 persisted call; fails with HTTP 404, still consumes budget)
+        const r1 = await registry.callTool('mcp__web__fetch', { url: 'https://docs.example.com/a' }, { maxResultBytes: 16_384 });
+        assert.equal(r1.isError, true);
+        assert.equal(listCalls, 1, 'bound store should be scanned once on first call');
+
+        // 2nd call hits maxCallsPerRun=2 from cache without re-scanning ledger
+        const r2 = await registry.callTool('mcp__web__fetch', { url: 'https://docs.example.com/b' }, { maxResultBytes: 16_384 });
+        assert.equal(r2.isError, true);
+        assert.equal(listCalls, 1, 'cached ledger counts must avoid re-scanning store on subsequent calls');
+        assert.match(r2.content[0]!.text, /all admitted attempts including blocked or failed calls count toward this limit/);
+
+        // Rebinding to failing store resets cache and fails closed
+        registry.bindRunStore(failingStore);
+        const rFail = await registry.callTool('mcp__web__fetch', { url: 'https://docs.example.com/c' }, { maxResultBytes: 16_384 });
+        assert.equal(rFail.isError, true);
+        assert.match(rFail.content[0]!.text, /Failed to read web operation ledger: SQLITE_BUSY/);
+
+        // Unbinding with null clears bound store cleanly
+        registry.bindRunStore(null);
+        const rUnbound = await registry.callTool('mcp__web__fetch', { url: 'https://docs.example.com/d' }, { maxResultBytes: 16_384 });
+        assert.equal(rUnbound.isError, true);
+        assert.match(rUnbound.content[0]!.text, /maxCallsPerRun=2/);
+      } finally {
+        await registry.close();
       }
     });
   });

@@ -752,4 +752,160 @@ describe('upstreams.ts: T5 git-file and http-page discovery with observed snapsh
       await rm(repoRoot, { recursive: true, force: true });
     }
   });
+
+  it('#28, #29, Sum-14, Sum-15, Sum-21: preserves reason with diff, preserves snapshot baseline on held_back lockstep, blocks pre-mkdir symlinks, and rejects/scrubs URL credentials', async () => {
+    const repoRoot = await mkdtemp(join(tmpdir(), 'lw-upstreams-fixc-'));
+    const outsideTarget = await mkdtemp(join(tmpdir(), 'lw-upstreams-outside-'));
+    try {
+      // #28: formatUpstreamSummary includes reason even when diffLines are present
+      const summaryWithDiffAndReason = formatUpstreamSummary([{
+        upstreamId: 'obs-held',
+        status: 'held_back',
+        currentVersion: 'sha256:old',
+        targetVersion: 'sha256:new',
+        reason: 'lockstep group "g1" held back: peer failed',
+        metadata: {
+          diff: {
+            addedCount: 1,
+            removedCount: 1,
+            added: ['v2.0.0'],
+            removed: ['v1.0.0'],
+          },
+        },
+      }]);
+      assert.match(summaryWithDiffAndReason, /reason=lockstep group "g1" held back: peer failed/);
+      assert.match(summaryWithDiffAndReason, /\+ v2\.0\.0/);
+      assert.match(summaryWithDiffAndReason, /- v1\.0\.0/);
+
+      // Sum-15: writeObservedUpstreamSnapshot rejects credential-bearing sourceUrl
+      await assert.rejects(
+        () => writeObservedUpstreamSnapshot(repoRoot, '.ops', {
+          version: 1,
+          upstreamId: 'cred-snap',
+          kind: 'http-page',
+          canonicalSha256: `sha256:${'b'.repeat(64)}`,
+          tokens: ['v1.0.0'],
+          sourceUrl: 'https://user:secret@docs.example.com/page',
+        }),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'ACTION_INPUT_INVALID',
+      );
+
+      // Sum-14 & Sum-21: pre-mkdir symlink rejection on observed directory
+      await mkdir(join(repoRoot, '.symops'), { recursive: true });
+      await symlink(outsideTarget, join(repoRoot, '.symops', 'observed'));
+      await assert.rejects(
+        () => writeObservedUpstreamSnapshot(repoRoot, '.symops', {
+          version: 1,
+          upstreamId: 'sym-snap',
+          kind: 'http-page',
+          canonicalSha256: `sha256:${'c'.repeat(64)}`,
+          tokens: ['v1.0.0'],
+        }),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'ACTION_INPUT_INVALID',
+      );
+      await assert.rejects(
+        () => readObservedUpstreamSnapshot(repoRoot, '.symops', 'sym-snap'),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'ACTION_INPUT_INVALID',
+      );
+
+      // #29 & Sum-15 scrub: discoverTaskpackUpstreams preserves snapshot baseline as currentVersion on held_back lockstep member
+      const pageServer = await startServer((_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('v2.0.0\n');
+      });
+      try {
+        const failServer = await startServer((_req, res) => {
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end('{}');
+        });
+        try {
+          const port = Number(new URL(pageServer.url).port);
+          const publicLookup: GuardedDnsLookupFn = (_host, _opts, cb) => {
+            cb(null, [{ address: '93.184.216.34', family: 4 }]);
+          };
+          const requestImpl: NonNullable<Parameters<typeof discoverTaskpackUpstreams>[1]>['requestImpl'] = ((options: unknown, cb?: (res: IncomingMessage) => void) => {
+            const opts = options as { path?: string; method?: string; headers?: Record<string, string | string[] | undefined>; lookup?: GuardedDnsLookupFn; hostname?: string };
+            return httpRequest({
+              protocol: 'http:',
+              hostname: '127.0.0.1',
+              port,
+              path: opts.path ?? '/',
+              method: opts.method ?? 'GET',
+              headers: opts.headers,
+              agent: false,
+              lookup: (
+                _h: string,
+                _lOpts: unknown,
+                done: (err: NodeJS.ErrnoException | null, addressOrList: unknown, family?: number) => void,
+              ) => opts.lookup!(String(opts.hostname ?? ''), { all: true }, (e) => {
+                if (e) done(e, '');
+                else done(null, [{ address: '127.0.0.1', family: 4 }]);
+              }),
+            } as unknown as Parameters<typeof httpRequest>[0], cb);
+          }) as NonNullable<Parameters<typeof discoverTaskpackUpstreams>[1]>['requestImpl'];
+
+          const priorHash = `sha256:${'d'.repeat(64)}` as const;
+          await writeObservedUpstreamSnapshot(repoRoot, '.ops', {
+            version: 1,
+            upstreamId: 'obs-page',
+            kind: 'http-page',
+            canonicalSha256: priorHash,
+            tokens: ['v1.0.0'],
+            sourceUrl: 'https://docs.example.com/releases?token=topsecret-query',
+          });
+
+          const scrubber = new SecretScrubber();
+          scrubber.register('topsecret-query');
+          const lockstepManifest = validateTaskpackV2Manifest({
+            apiVersion: 'loopwright.dev/v1alpha1',
+            kind: 'Taskpack',
+            metadata: { name: 'fixc-lockstep-obs' },
+            spec: {
+              goal: { candidate: 'Sync.', noChange: 'Up to date.' },
+              scope: { writable: ['docs/**'], protected: [] },
+              upstreams: [
+                {
+                  id: 'obs-page',
+                  kind: 'http-page',
+                  source: 'https://docs.example.com/releases?token=topsecret-query',
+                  extract: { mode: 'raw' },
+                  watchedPaths: ['docs'],
+                },
+                {
+                  id: 'peer-release',
+                  kind: 'github-release',
+                  source: 'org/peer',
+                  watchedPaths: ['docs'],
+                },
+              ],
+              upstreamGroups: [{ id: 'g1', policy: 'lockstep', members: ['obs-page', 'peer-release'] }],
+              verification: { localChecks: [], externalGates: [] },
+            },
+          }, { controlRoot: '.ops' });
+
+          const records = await discoverTaskpackUpstreams(lockstepManifest, {
+            repositoryRoot: repoRoot,
+            controlRoot: '.ops',
+            apiBaseUrl: failServer.url,
+            ignoreEnvProxy: true,
+            lookupImpl: publicLookup,
+            requestImpl,
+            scrubber,
+          });
+          const obsRec = records.find(r => r.upstreamId === 'obs-page');
+          assert.equal(obsRec?.status, 'held_back');
+          assert.equal(obsRec?.currentVersion, priorHash);
+          assert.equal(obsRec?.version, priorHash);
+          assert.equal(obsRec?.metadata?.['sourceUrl'], 'https://docs.example.com/releases?token=[scrubbed]');
+        } finally {
+          await failServer.close();
+        }
+      } finally {
+        await pageServer.close();
+      }
+    } finally {
+      await rm(repoRoot, { recursive: true, force: true });
+      await rm(outsideTarget, { recursive: true, force: true });
+    }
+  });
 });

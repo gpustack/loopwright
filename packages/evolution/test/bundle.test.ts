@@ -1762,3 +1762,141 @@ test('bundle: verifies golden-vector benchmark-gate.v1 HMAC verdict receipt end-
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test('exportEvolutionBundle fails closed with EVOLUTION_SCHEMA_INVALID when synthesizing dispatch rule without bucketId, bucketMetrics, or targetCellId', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'evo-bundle-missing-cell-'));
+  try {
+    const campRoot = join(tempDir, 'camp-missing-cell');
+    const store = await EvolutionCampaignStore.open({ campaignRoot: campRoot });
+    try {
+      const lease = await store.acquireLease('owner-missing-cell');
+      const manifest = parseEvolutionCampaignDocument(SINGLE_TARGET_CAMPAIGN_YAML);
+      const manifestNoCell = {
+        ...manifest,
+        spec: {
+          ...manifest.spec,
+          targetCellId: undefined,
+        },
+      } as unknown as typeof manifest;
+
+      const lockHash = makeDigest('lock-missing-cell');
+      const blobBytes = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
+      const blobDigest: Digest = { algorithm: 'sha256', hex: createHash('sha256').update(blobBytes).digest('hex') };
+      const provenance: HardwareProvenance = {
+        targetCellId: 'cuda-h100-whole',
+        probeKind: 'physical',
+        vendor: 'nvidia',
+        deviceModel: 'NVIDIA H100 80GB HBM3',
+        accelerator: 'sm_90a',
+        isolationMode: 'whole_device',
+        deviceCount: 1,
+        driverVersion: '560.35.03',
+        runtimeVersion: 'cuda-12.6',
+        topology: 'single_gpu',
+        workloadDigest: makeDigest('wl-missing-cell'),
+        clockLockMode: 'locked',
+      };
+      const receipt: SignedBenchmarkVerdictReceipt = {
+        version: 1,
+        kind: 'benchmark_verdict',
+        storeId: 'store-missing-cell',
+        runId: 'run-missing-cell',
+        lockHash,
+        operationId: 'verify.0.check.gpu-bench',
+        dispatchId: 'disp-missing-cell',
+        dispatchGeneration: 1,
+        gateId: 'flash-decode-bench',
+        checkId: 'gpu-bench',
+        candidateDigest: 'c'.repeat(64),
+        status: 'approved',
+        reason: null,
+        expiresAtMs: '1900000000000',
+        preemptionCount: 0,
+        metrics: { latency_us_p50: 37.25, goodput_rps: 2450 },
+        hardwareProvenance: provenance,
+        outputArtifacts: [
+          {
+            name: 'kernel.cubin',
+            digest: blobDigest,
+            byteLength: blobBytes.byteLength,
+            mediaType: 'application/octet-stream',
+          },
+        ],
+        signature: '0'.repeat(64),
+      };
+
+      await store.createCampaign(lease, {
+        campaignId: 'camp-missing-cell',
+        manifest,
+        manifestDigest: makeDigest('camp-missing-cell-manifest'),
+        baseRevision: 'a'.repeat(40),
+        lockHash,
+        modelIds: ['claude-sonnet-4-6'],
+      });
+      const teamConfigId = (await store.listIslands('camp-missing-cell'))[0]!.activeTeamConfigId;
+      const cubinCas = await store.writeCasBlob(blobBytes);
+      const codeCas = await store.writeCasBlob(Buffer.from('int k() { return 1; }\n', 'utf8'));
+      const receiptCas = await store.writeCasBlob(Buffer.from(JSON.stringify(receipt), 'utf8'));
+
+      await store.recordIndividual(lease, {
+        individualId: 'ind-missing-cell-1',
+        campaignId: 'camp-missing-cell',
+        islandId: 0,
+        generation: 1,
+        bucketId: null,
+        teamConfigId,
+        modelId: 'claude-sonnet-4-6',
+        trackId: null,
+        mutationKind: 'baseline',
+        status: 'passed',
+        failureReason: null,
+        nicheKey: 'bound_pipeline=tensor_cube',
+        paretoRank: 1,
+        crowdingDistance: Number.POSITIVE_INFINITY,
+        scalarFitness: 1.0,
+        codeSliceCasDigest: codeCas.digest,
+        evidenceDigest: receiptCas.digest,
+        verdictReceiptCasDigest: receiptCas.digest,
+        outputArtifacts: [
+          {
+            name: '.loopwright-verifier/check.gpu-bench/kernel.cubin',
+            digest: cubinCas.digest,
+            byteLength: cubinCas.byteLength,
+            uri: `cas://sha256/${cubinCas.digest.hex}`,
+            mediaType: 'application/octet-stream',
+          },
+        ],
+        metrics: { latency_us_p50: 37.25, goodput_rps: 2450 },
+        hardwareProvenance: provenance,
+      });
+
+      const storeWithMissingCell = new Proxy(store, {
+        get(target, prop, receiver) {
+          if (prop === 'getCampaign') {
+            return async (campaignId: string) => {
+              const rec = await target.getCampaign(campaignId);
+              return rec === null ? null : { ...rec, manifest: manifestNoCell };
+            };
+          }
+          const value = Reflect.get(target, prop, receiver) as unknown;
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+
+      await assert.rejects(
+        () => exportEvolutionBundle({
+          store: storeWithMissingCell,
+          campaignId: 'camp-missing-cell',
+          outputDir: join(tempDir, 'out-missing-cell'),
+          format: 'dir',
+          allowUnverifiedSignature: true,
+        }),
+        (err: unknown) => err instanceof EvolutionError && err.code === 'EVOLUTION_SCHEMA_INVALID' && err.path === '/spec/targetCellId',
+      );
+    } finally {
+      await store.close();
+    }
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});

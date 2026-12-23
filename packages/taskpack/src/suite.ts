@@ -397,6 +397,15 @@ function computeTopologicalStageOrder(stages: readonly TaskpackSuiteStageDeclara
 }
 
 const HANDOFF_INPUT_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+const RESERVED_HANDOFF_MATRIX_KEYS = new Set<string>([
+  'handoffId',
+  'domainId',
+  'taskpackPath',
+  'workflow',
+  'ref',
+  'mergeCommitSha',
+  'chainId',
+]);
 
 function validateSuiteHandoffDeclaration(
   raw: unknown,
@@ -457,7 +466,11 @@ function validateSuiteHandoffDeclaration(
   let chainInputName: string = DEFAULT_HANDOFF_CHAIN_INPUT_NAME;
   if (Object.hasOwn(rec, 'chainInputName') && rec['chainInputName'] !== undefined) {
     const rawChainInput = requireSuiteString(rec['chainInputName'], `${path}/chainInputName`, 1, 64);
-    if (FORBIDDEN_KEYS.has(rawChainInput) || !HANDOFF_INPUT_NAME_PATTERN.test(rawChainInput)) {
+    if (
+      FORBIDDEN_KEYS.has(rawChainInput)
+      || RESERVED_HANDOFF_MATRIX_KEYS.has(rawChainInput)
+      || !HANDOFF_INPUT_NAME_PATTERN.test(rawChainInput)
+    ) {
       suiteInvalid(`invalid chainInputName "${rawChainInput}"`, `${path}/chainInputName`);
     }
     chainInputName = rawChainInput;
@@ -3785,7 +3798,23 @@ export async function resolveTaskpackSuite(options: ResolveTaskpackSuiteOptions)
 
       let slices: readonly TaskpackSliceRecord[] | undefined;
       const sliceDecl = targetDomain.manifest.spec.outputs?.slices;
-      if (sliceDecl !== undefined && options.changedFiles !== undefined) {
+      if (
+        sliceDecl !== undefined
+        && options.changedFiles !== undefined
+        && (sliceDecl.kind === 'path-map' || options.evaluateHandoffSlices === true)
+      ) {
+        if (
+          options.changedFilesCount !== undefined
+          && options.changedFilesCount > options.changedFiles.length
+        ) {
+          return buildResult({
+            disposition: 'blocked',
+            reason: 'pull_request_changed_files_incomplete',
+            detail: `changedFiles (${options.changedFiles.length}) is fewer than changedFilesCount (${options.changedFilesCount})`,
+            code: 'ACTION_INPUT_INVALID',
+            cells,
+          });
+        }
         try {
           if (sliceDecl.kind === 'path-map') {
             slices = evaluatePathMapSlices(sliceDecl, options.changedFiles);
@@ -4015,7 +4044,15 @@ export async function resolveTaskpackSuite(options: ResolveTaskpackSuiteOptions)
     }
 
     const rawWrHeadSha = typeof wr['head_sha'] === 'string' ? wr['head_sha'].trim() : undefined;
-    const wrHeadSha = rawWrHeadSha !== undefined && COMMIT_SHA_PATTERN.test(rawWrHeadSha)
+    if (rawWrHeadSha !== undefined && !COMMIT_SHA_PATTERN.test(rawWrHeadSha)) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: 'invalid_workflow_run_head_sha',
+        detail: `invalid workflow_run head_sha "${rawWrHeadSha}"`,
+        code: 'ACTION_INPUT_INVALID',
+      });
+    }
+    const wrHeadSha = rawWrHeadSha !== undefined
       ? rawWrHeadSha.toLowerCase()
       : undefined;
 

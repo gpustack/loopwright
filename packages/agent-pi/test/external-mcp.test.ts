@@ -9,7 +9,9 @@ import { createLocalRun, type StateResult } from '@loopwright/state';
 import { contract } from '../../core/test/fixtures.js';
 import { digest } from '../src/boundary.js';
 import { describePiAdapterFiles } from '../src/descriptor.js';
+import { PiFailure } from '../src/errors.js';
 import { HostMcpRegistry, isExternalMcpToolName } from '../src/external-mcp.js';
+import { SsrfGuardError } from '../src/ssrf-guard.js';
 import {
   isSupportedHostSessionPlatform,
   openPiHostSessionAdapterV2,
@@ -836,4 +838,87 @@ test('pruneContextForBudget accounts for heavy MCP tool schemas (baseBytes) and 
       && String((origWriteTurn.content[2].arguments as Record<string, unknown>)['content']).length > 18_000,
     true,
   );
+});
+
+test('HostMcpRegistry emits placeholder for non-text in-process MCP blocks and logs + rethrows PiFailure and run aborts', async () => {
+  const logs: string[] = [];
+  let mode: 'image' | 'pi_failure' | 'ssrf_aborted' | 'generic_error' = 'image';
+  const registry = await HostMcpRegistry.connect([], {
+    onLog: msg => logs.push(msg),
+    inProcessServers: [
+      {
+        id: 'mock',
+        tools: [
+          {
+            upstreamName: 'probe',
+            description: 'Test probe tool',
+            inputSchema: { type: 'object', properties: {} },
+          },
+        ],
+        async callTool() {
+          if (mode === 'image') {
+            return {
+              content: [
+                { type: 'text', text: 'before' },
+                { type: 'image', data: 'AA==', mimeType: 'image/png' } as unknown as { readonly type: 'text'; readonly text: string },
+              ],
+              details: null,
+            };
+          }
+          if (mode === 'pi_failure') {
+            throw new PiFailure({
+              code: 'TOOL_DENIED',
+              path: '/mcp/mcp__mock__probe',
+              phase: 'tool',
+              retryable: false,
+              effect: 'none',
+              requestId: null,
+              operationId: null,
+              stateErrorCode: null,
+            });
+          }
+          if (mode === 'ssrf_aborted') {
+            throw new SsrfGuardError('SSRF_ABORTED', 'request aborted');
+          }
+          throw new Error('unexpected transport error');
+        },
+      },
+    ],
+  });
+
+  try {
+    // 1. Non-text block from InProcessMcpServer produces explicit placeholder
+    const imgRes = await registry.callTool('mcp__mock__probe', {}, { maxResultBytes: 16_384 });
+    assert.notEqual(imgRes.isError, true);
+    assert.equal(imgRes.content[0]?.text, 'before\n[non-text MCP content block omitted in text-only session]');
+
+    // 2. PiFailure logs elapsed time and rethrows
+    mode = 'pi_failure';
+    const logsBeforePi = logs.length;
+    await assert.rejects(
+      () => registry.callTool('mcp__mock__probe', {}, { maxResultBytes: 16_384 }),
+      (err: unknown) => err instanceof PiFailure && err.detail.code === 'TOOL_DENIED',
+    );
+    assert.ok(logs.slice(logsBeforePi).some(l => l.includes('mock/probe') && /\(\d+ms\)/.test(l)));
+
+    // 3. SSRF_ABORTED rethrows instead of converting into a soft tool error
+    mode = 'ssrf_aborted';
+    const logsBeforeSsrf = logs.length;
+    await assert.rejects(
+      () => registry.callTool('mcp__mock__probe', {}, { maxResultBytes: 16_384 }),
+      (err: unknown) => err instanceof SsrfGuardError && err.code === 'SSRF_ABORTED',
+    );
+    assert.ok(logs.slice(logsBeforeSsrf).some(l => l.includes('mock/probe') && /\(\d+ms\)/.test(l)));
+
+    // 4. Aborted signal also rethrows generic errors instead of converting to soft tool error
+    mode = 'generic_error';
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(
+      () => registry.callTool('mcp__mock__probe', {}, { maxResultBytes: 16_384, signal: ac.signal }),
+      (err: unknown) => err instanceof Error && err.message === 'unexpected transport error',
+    );
+  } finally {
+    await registry.close();
+  }
 });

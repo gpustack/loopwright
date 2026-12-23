@@ -101,10 +101,11 @@ export type RunnerIntakeOutcome =
   | { readonly kind: 'discovery'; readonly disposition: 'ready'; readonly identity: RunnerIdentitySnapshot; readonly results: readonly RunnerDiscoveryResult[]; readonly prereleases: { readonly engine: readonly string[]; readonly packages: readonly string[] } }
   | { readonly kind: 'discovery'; readonly disposition: 'no_change'; readonly reason: string }
   | { readonly kind: 'discovery'; readonly disposition: 'blocked'; readonly reason: 'upstream_unavailable'; readonly subscriptionErrors: readonly { readonly upstream: string; readonly error: string }[] }
+  | { readonly kind: 'discovery'; readonly disposition: 'blocked'; readonly reason: 'config_invalid'; readonly detail: string; readonly subscriptionErrors: readonly { readonly upstream: string; readonly error: string }[] }
   | { readonly kind: 'revise'; readonly disposition: 'ready'; readonly binding: RunnerReviseBinding }
-  | { readonly kind: 'revise'; readonly disposition: 'blocked'; readonly reason: 'unauthorized_commenter' | 'invalid_guidance'; readonly detail: string }
+  | { readonly kind: 'revise'; readonly disposition: 'blocked'; readonly reason: 'unauthorized_commenter' | 'invalid_guidance' | 'config_invalid'; readonly detail: string }
   | { readonly kind: 'pack-run-url'; readonly disposition: 'ready'; readonly diagnostic: RunnerPackRunDiagnostic }
-  | { readonly kind: 'pack-run-url'; readonly disposition: 'blocked'; readonly reason: 'invalid_pack_run_url' | 'unknown_repository_url'; readonly detail: string };
+  | { readonly kind: 'pack-run-url'; readonly disposition: 'blocked'; readonly reason: 'invalid_pack_run_url' | 'unknown_repository_url' | 'config_invalid'; readonly detail: string };
 
 /** Runner's exact guidance bounds: line count, UTF-8 byte budget, prompt sentinels, and contract overrides. */
 export function validateGuidance(body: string): { readonly ok: true } | { readonly ok: false; readonly detail: string } {
@@ -180,6 +181,17 @@ export async function prepareRunnerIntake(
   input: RunnerIntakeInput,
   context: { readonly bridge: PythonBridge; readonly corpusRoot?: string; readonly jobLogLimit?: number | undefined },
 ): Promise<RunnerIntakeOutcome> {
+  if (context.jobLogLimit !== undefined) {
+    try {
+      resolveJobLogLimit(context.jobLogLimit);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (input.mode === 'discover') {
+        return { kind: 'discovery', disposition: 'blocked', reason: 'config_invalid', detail, subscriptionErrors: [] };
+      }
+      return { kind: input.mode, disposition: 'blocked', reason: 'config_invalid', detail };
+    }
+  }
   if (input.mode === 'revise') {
     if (!authorizeCommenter(input.authorAssociation, input.commenterLogin, input.operatorCollaboratorAllowlist)) {
       return { kind: 'revise', disposition: 'blocked', reason: 'unauthorized_commenter', detail: `commenter ${input.commenterLogin} lacks write access (${input.authorAssociation})` };

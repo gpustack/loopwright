@@ -205,7 +205,10 @@ function isProtectedScriptPath(
     || scopePatternMatchesFile(protectedPath, scriptPath)
   ));
   if (!coveredByProtected) return false;
-  const coveredByWritable = writablePaths.some(writablePattern => scopePatternMatchesFile(writablePattern, scriptPath));
+  const coveredByWritable = writablePaths.some(writableEntry => (
+    scopePatternMatchesFile(writableEntry, scriptPath)
+    || (!writableEntry.includes('*') && !writableEntry.includes('?') && pathCoveredBy(scriptPath, writableEntry))
+  ));
   return !coveredByWritable;
 }
 
@@ -251,9 +254,12 @@ export interface EvaluatedTaskpackSlices {
 /**
  * Evaluate `manifest.spec.outputs.slices` deterministically:
  * - `path-map`: pure ordered glob evaluation.
- * - `script`: verifies protected-path placement, symlink-free single-link file identity, `digests.lock.json`
- *   SHA-256 pinning, executes in a zero-token stripped environment with `<= 64 KiB` stdout JSON, and validates
- *   every emitted slice against `SLICE_IDENTIFIER_PATTERN` and `<= 256` deduplicated entries.
+ * - `script`: verifies protected-path placement, symlink-free single-link file identity, and `digests.lock.json`
+ *   SHA-256 review pinning, then executes on a POSIX host (win32 fails closed) in a stripped environment
+ *   (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ`) with `<= 64 KiB` stdout JSON and validates every
+ *   emitted slice against `SLICE_IDENTIFIER_PATTERN` and `<= 256` deduplicated entries.
+ *   Note: execution relies on stripped env + protected scope + `digests.lock.json` review pinning rather
+ *   than OS-level seccomp/namespace sandboxing, and carries a pre-exec check-then-exec window.
  */
 export async function evaluateTaskpackSlices(
   options: EvaluateTaskpackSlicesOptions,
@@ -272,6 +278,14 @@ export async function evaluateTaskpackSlices(
       kind: 'path-map' as const,
       slices,
     });
+  }
+
+  if (process.platform === 'win32') {
+    throw new TaskpackError(
+      'SANDBOX_BACKEND_UNAVAILABLE',
+      'slice extractor script execution requires a POSIX host (win32 is unsupported)',
+      '/spec/outputs/slices/script',
+    );
   }
 
   const normalizedFiles = options.changedFiles.map((file, idx) => (

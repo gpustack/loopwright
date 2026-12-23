@@ -8775,6 +8775,18 @@ export async function runTurnkeyTaskpack(
 
   let gateServer: LocalCommandGateServer | null = null;
   try {
+    if (webEnabled && activeMcpRegistry !== undefined) {
+      const availableTools = new Set(activeMcpRegistry.toolNames);
+      const missingWebTools = resolvedWebToolNames(manifest.spec.web).filter(name => !availableTools.has(name));
+      if (missingWebTools.length > 0) {
+        throw new TaskpackError(
+          'TASKPACK_HOST_BINDING_INVALID',
+          `active mcpRegistry is missing required spec.web tool(s): ${missingWebTools.join(', ')}`,
+          '/spec/web',
+        );
+      }
+    }
+
     const credentialEnvMap: HostCredentialEnvMap = {
       provider: selectedModel.selected.providerEnvName,
       ...(needsGateServer ? { localCommandGate: DEFAULT_LOCAL_COMMAND_GATE_ENV } : {}),

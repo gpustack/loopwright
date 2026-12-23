@@ -22,10 +22,11 @@ import {
   makeDefaultHardwareProvenance,
   startFakeBenchmarkGate,
 } from '../../controller/test/fake-benchmark-gate.js';
-import { loadDeclarativeTaskpack } from '@loopwright/taskpack';
+import { loadDeclarativeTaskpack, TaskpackError } from '@loopwright/taskpack';
 import {
   buildStageScopedTaskpack,
   collectChildBenchmarkArtifacts,
+  collectWebToolNames,
   createControllerChildRunEvaluator,
   EvolutionCampaignStore,
   EvolutionError,
@@ -394,6 +395,19 @@ test('buildStageScopedTaskpack scopes heldOutWorkloadId strictly to targetCellId
     const qualifiedMutator = scopedQualified.spec.roles?.find(r => r.id === 'mutator-fast');
     assert.equal(qualifiedMutator?.provider, 'openai');
     assert.equal(qualifiedMutator?.model, 'gpt-5.4');
+
+    // When targetCellId is undefined, benchmark-gate.v1 gates still have heldOutWorkloadId stripped
+    const scopedUndefinedTarget = buildStageScopedTaskpack({
+      taskpack,
+      heldOutWorkloadId: 'specialist-cuda-bs1',
+      targetCellId: undefined,
+    });
+    for (const gate of scopedUndefinedTarget.spec.verification.externalGates) {
+      if (gate.implementation === 'benchmark-gate.v1') {
+        assert.equal(gate.heldOutWorkloadId, undefined, 'heldOutWorkloadId must be stripped when targetCellId is undefined');
+        assert.equal(Object.hasOwn(gate, 'heldOutWorkloadId'), false);
+      }
+    }
 
     // Reloading a tampered team_configs patch from campaign.sqlite MUST fail closed with TEAM_ENVELOPE_VIOLATION!
     const repoDir = join(tempDir, 'repo');
@@ -1351,6 +1365,147 @@ test('heldOutWorkloadId enforces strict identifier schema, forwards single-targe
         && /expected "full-sm90a-holdout"/.test(err.message),
     );
     await res.store.close();
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('collectWebToolNames gates baseline lock hashing and evaluator compilation via assertWebSandboxPosture and dual-key allowUnisolatedWeb', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'evo-web-posture-'));
+  try {
+    const repoDir = join(tempDir, 'repo');
+    const unisolatedWebTaskpackYaml = [
+      'apiVersion: loopwright.dev/v1alpha1',
+      'kind: Taskpack',
+      'metadata:',
+      '  name: evo-web-unisolated',
+      'spec:',
+      '  goal:',
+      '    candidate: Inspect docs.',
+      '    noChange: No change.',
+      '  scope:',
+      '    writable: [src/**]',
+      '    protected: [scripts/**]',
+      '  models:',
+      '    - provider: openai',
+      '      id: gpt-5.4',
+      '  web:',
+      '    fetch:',
+      '      enabled: true',
+      '      allowedDomains: [docs.example.com]',
+      '  verification:',
+      '    localChecks:',
+      '      - id: scope-ok',
+      '        implementation: scope.v1',
+      '    externalGates: []',
+      '  publication:',
+      '    mode: disabled',
+    ].join('\n');
+
+    const dualKeyWebTaskpackYaml = unisolatedWebTaskpackYaml.replace(
+      '  scope:\n',
+      '  execution:\n    mode: privileged\n    capabilities:\n      allowUnisolatedWeb: true\n  scope:\n',
+    );
+
+    const campaignYaml = [
+      'apiVersion: loopwright.dev/v1alpha1',
+      'kind: EvolutionCampaign',
+      'metadata:',
+      '  name: evo-web-posture-camp',
+      'spec:',
+      '  taskpack: .loopwright/taskpack.yaml',
+      '  evaluationMode: host-execution',
+      '  stages:',
+      '    mode: single-target',
+      '  population:',
+      '    islands: 1',
+      '    migrationIntervalGenerations: 2',
+      '    maxMigrationElites: 1',
+      '    nicheAxes:',
+      '      - id: bound_pipeline',
+      '        kind: enum',
+      '        values: [hbm, tensor_cube]',
+      '  sampling:',
+      '    noveltyDecayLambda: 1.0',
+      '    mutationWeights:',
+      '      diff_tune: 1.0',
+      '      full_rewrite: 0.0',
+      '      crossover: 0.0',
+      '    maxCrossoversPerPrompt: 1',
+      '  objectives:',
+      '    - metric: latency_us_p50',
+      '      direction: minimize',
+      '  budgets:',
+      '    maxGenerations: 1',
+      '    maxEvaluations: 1',
+      '    maxConcurrentEvaluations: 1',
+      '    scratchpadIntervalGenerations: 5',
+    ].join('\n');
+
+    const baseRevision = initGitRepo(repoDir, {
+      '.loopwright/taskpack.yaml': { content: unisolatedWebTaskpackYaml },
+      'src/app.ts': { content: 'export const v = 1;\n' },
+    });
+
+    const unisolatedTaskpack = await loadDeclarativeTaskpack({
+      bytes: Buffer.from(unisolatedWebTaskpackYaml, 'utf8'),
+      format: 'yaml',
+      allowLoopbackHttp: true,
+    });
+    const dualKeyTaskpack = await loadDeclarativeTaskpack({
+      bytes: Buffer.from(dualKeyWebTaskpackYaml, 'utf8'),
+      format: 'yaml',
+      allowLoopbackHttp: true,
+      hostPolicy: { policyProfile: 'local', allowPrivileged: true, allowUnisolatedWeb: true },
+    });
+
+    const directDedicatedEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      GITHUB_ACTIONS: 'true',
+      RUNNER_ENVIRONMENT: 'github-hosted',
+    };
+
+    // 1. collectWebToolNames fails closed on direct-dedicated without dual-key allowUnisolatedWeb
+    assert.throws(
+      () => collectWebToolNames(unisolatedTaskpack, { policyProfile: 'local', allowWorkflowWrites: false }, {
+        repositoryRoot: repoDir,
+        env: directDedicatedEnv,
+      }),
+      (err: unknown) => err instanceof TaskpackError && err.code === 'SANDBOX_CAPABILITY_INSUFFICIENT',
+    );
+
+    // 2. collectWebToolNames succeeds when dual-key allowUnisolatedWeb is enabled on both manifest and hostPolicy
+    assert.deepEqual(
+      collectWebToolNames(
+        dualKeyTaskpack,
+        { policyProfile: 'local', allowPrivileged: true, allowWorkflowWrites: false, allowUnisolatedWeb: true },
+        { repositoryRoot: repoDir, env: directDedicatedEnv },
+      ),
+      ['mcp__web__fetch'],
+    );
+
+    // 3. runEvolutionCampaign baseline lock hashing enforces assertWebSandboxPosture under direct-dedicated
+    const prevGha = process.env['GITHUB_ACTIONS'];
+    const prevRunner = process.env['RUNNER_ENVIRONMENT'];
+    process.env['GITHUB_ACTIONS'] = 'true';
+    process.env['RUNNER_ENVIRONMENT'] = 'github-hosted';
+    try {
+      await assert.rejects(
+        () => runEvolutionCampaign({
+          campaignRoot: join(tempDir, 'camp-web-blocked'),
+          manifest: campaignYaml,
+          repositoryRoot: repoDir,
+          baseRevision,
+          evaluator: async () => ({ status: 'passed', codeSlice: 'export const v = 2;\n', metrics: { latency_us_p50: 1 } }),
+        }),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'SANDBOX_CAPABILITY_INSUFFICIENT',
+      );
+    } finally {
+      if (prevGha === undefined) delete process.env['GITHUB_ACTIONS'];
+      else process.env['GITHUB_ACTIONS'] = prevGha;
+      if (prevRunner === undefined) delete process.env['RUNNER_ENVIRONMENT'];
+      else process.env['RUNNER_ENVIRONMENT'] = prevRunner;
+    }
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }

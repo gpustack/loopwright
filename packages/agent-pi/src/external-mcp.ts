@@ -15,6 +15,7 @@ import { list } from './boundary.js';
 import { PiFailure, refuse } from './errors.js';
 import type { ExternalMcpExecutorPort } from './execution.js';
 import { clampToolResultBytes, type ToolResult } from './tools.js';
+import { SsrfGuardError } from './ssrf-guard.js';
 
 export type { ExternalMcpExecutorPort, ToolResult };
 
@@ -96,7 +97,7 @@ export interface InProcessMcpToolDefinition {
 export interface InProcessMcpServer {
   readonly id: string;
   readonly tools: readonly InProcessMcpToolDefinition[];
-  bindRunStore?(store: WebOperationLedgerReader): void;
+  bindRunStore?(store: WebOperationLedgerReader | null): void;
   callTool(
     upstreamName: string,
     args: Readonly<Record<string, unknown>>,
@@ -647,7 +648,7 @@ export class HostMcpRegistry {
     }
   }
 
-  bindRunStore(store: WebOperationLedgerReader): void {
+  bindRunStore(store: WebOperationLedgerReader | null): void {
     for (const srv of this.#inProcessServers) {
       srv.bindRunStore?.(store);
     }
@@ -723,6 +724,8 @@ export class HostMcpRegistry {
         for (const block of rawResult.content) {
           if (block.type === 'text') {
             textParts.push(this.#scrub(block.text));
+          } else {
+            textParts.push('[non-text MCP content block omitted in text-only session]');
           }
         }
         if (textParts.length === 0) {
@@ -771,11 +774,16 @@ export class HostMcpRegistry {
       };
       return clampToolResultBytes(shaped, options.maxResultBytes, { tool: 'bash' });
     } catch (error) {
-      if (error instanceof PiFailure) {
-        throw error;
-      }
       const elapsedMs = Math.max(1, Math.round(performance.now() - startedMs));
       const detail = this.#scrub(error instanceof Error ? error.message : String(error));
+      if (
+        error instanceof PiFailure
+        || options.signal?.aborted === true
+        || (error instanceof SsrfGuardError && error.code === 'SSRF_ABORTED')
+      ) {
+        this.#onLog?.(`MCP ${entry.schema.serverId}/${entry.schema.upstreamName} aborted/refused (${elapsedMs}ms): ${detail}`);
+        throw error;
+      }
       this.#onLog?.(`MCP ${entry.schema.serverId}/${entry.schema.upstreamName} failed (${elapsedMs}ms): ${detail}`);
       return clampToolResultBytes(
         {

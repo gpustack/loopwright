@@ -32,9 +32,32 @@ export const DEFAULT_WEB_SEARCH_MAX_RESULTS = 5;
 export const DEFAULT_WEB_SEARCH_MAX_CALLS = 8;
 export const DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS = 15;
 
+export const MAX_WEB_LEDGER_SCAN_PAGES = 10_000;
+export const WEB_LEDGER_SCAN_PAGE_SIZE = 100;
+export const MAX_WEB_FETCH_CALLS_PER_RUN = 128;
+export const MAX_WEB_SEARCH_CALLS_PER_RUN = 64;
+export const MIN_WEB_FETCH_MAX_BYTES = 1_024;
+export const MAX_WEB_SEARCH_QUERY_CHARS = 1_024;
+export const MAX_WEB_USAGE_RECEIPT_BYTES = 4_096;
+export const FRAMING_ENVELOPE_RESERVE_BYTES = 4_096;
+
 const NONCE_HEX_RE = /^[0-9a-f]{32}$/;
-const MAX_USAGE_RECEIPT_BYTES = 4_096;
-const MAX_SEARCH_QUERY_CHARS = 1_024;
+const MIN_FRAMED_RESULT_BYTES = 256;
+const FRAMING_ENVELOPE_LARGE_THRESHOLD_BYTES = FRAMING_ENVELOPE_RESERVE_BYTES + 512;
+const FRAMING_ENVELOPE_RESERVE_SMALL_BYTES = 128;
+const RECEIPT_JSON_MAX_NODES = 64;
+const RECEIPT_JSON_MAX_ARRAY = 8;
+const RECEIPT_JSON_MAX_PROPERTIES = 16;
+const SEARCH_JSON_MAX_NODES = 65_536;
+const SEARCH_JSON_MAX_ARRAY = 1_024;
+const SEARCH_JSON_MAX_PROPERTIES = 256;
+const MAX_BODY_TEMPLATE_DEPTH = 16;
+const MIN_ENCODED_SECRET_LENGTH = 4;
+const MIN_WEB_TIMEOUT_SECONDS = 1;
+const MAX_WEB_TIMEOUT_SECONDS = 60;
+const WEB_MAX_REDIRECTS = 3;
+const MIN_WEB_SEARCH_MAX_RESULTS = 1;
+const MAX_WEB_SEARCH_MAX_RESULTS = 20;
 const FORBIDDEN_POINTER_SEGMENTS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
 export interface WebFetchToolConfig {
@@ -115,10 +138,10 @@ export function frameUntrustedWebContent(
   if (!NONCE_HEX_RE.test(nonce)) {
     throw new Error('Invalid web framing nonce');
   }
-  const maxResultBytes = Math.max(256, Math.floor(options.maxResultBytes));
-  const envelopeMax = maxResultBytes > 4096 + 512
-    ? maxResultBytes - 4096
-    : Math.max(0, maxResultBytes - 128);
+  const maxResultBytes = Math.max(MIN_FRAMED_RESULT_BYTES, Math.floor(options.maxResultBytes));
+  const envelopeMax = maxResultBytes > FRAMING_ENVELOPE_LARGE_THRESHOLD_BYTES
+    ? maxResultBytes - FRAMING_ENVELOPE_RESERVE_BYTES
+    : Math.max(0, maxResultBytes - FRAMING_ENVELOPE_RESERVE_SMALL_BYTES);
 
   const scrubbedBody = options.scrub(rawText);
   const sentinelFree = stripGuidanceSentinels(scrubbedBody);
@@ -187,17 +210,19 @@ function isCountableWebLedgerRecord(record: WebOperationLedgerRecord): boolean {
 }
 
 export function countPersistedWebCalls(
-  store: WebOperationLedgerReader | undefined,
+  store: WebOperationLedgerReader | null | undefined,
 ): PersistedWebCallCounts {
-  if (store === undefined) {
+  if (store === undefined || store === null) {
     return { fetchCalls: 0, searchCalls: 0 };
   }
   let fetchCalls = 0;
   let searchCalls = 0;
   let cursor: PageCursor | null = null;
-  for (let pageIdx = 0; pageIdx < 10_000; pageIdx += 1) {
-    const res = store.listOperations({ limit: 100, cursor });
-    if (!res.ok) break;
+  for (let pageIdx = 0; pageIdx < MAX_WEB_LEDGER_SCAN_PAGES; pageIdx += 1) {
+    const res = store.listOperations({ limit: WEB_LEDGER_SCAN_PAGE_SIZE, cursor });
+    if (!res.ok) {
+      throw new Error(`Failed to read web operation ledger: ${String(res.error)}`);
+    }
     for (const item of res.value.items) {
       if (!isCountableWebLedgerRecord(item)) continue;
       if (item.intent.targetIdentity === 'mcp:web:fetch') {
@@ -207,9 +232,11 @@ export function countPersistedWebCalls(
       }
     }
     cursor = res.value.next;
-    if (cursor === null) break;
+    if (cursor === null) {
+      return { fetchCalls, searchCalls };
+    }
   }
-  return { fetchCalls, searchCalls };
+  throw new Error(`Web operation ledger scan exceeded ${MAX_WEB_LEDGER_SCAN_PAGES} pages`);
 }
 
 async function readWebUsageReceipt(receiptPath: string): Promise<PersistedWebCallCounts> {
@@ -222,7 +249,7 @@ async function readWebUsageReceipt(receiptPath: string): Promise<PersistedWebCal
     }
     throw err;
   }
-  if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_USAGE_RECEIPT_BYTES) {
+  if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_WEB_USAGE_RECEIPT_BYTES) {
     throw new Error('Invalid web usage receipt file');
   }
   const noFollow = 'O_NOFOLLOW' in fsConstants ? fsConstants.O_NOFOLLOW : 0;
@@ -233,7 +260,12 @@ async function readWebUsageReceipt(receiptPath: string): Promise<PersistedWebCal
   } finally {
     await fh.close();
   }
-  const parsed = parseBoundedJson(raw, { nodes: 64, array: 8, properties: 16, schemaReferences: false });
+  const parsed = parseBoundedJson(raw, {
+    nodes: RECEIPT_JSON_MAX_NODES,
+    array: RECEIPT_JSON_MAX_ARRAY,
+    properties: RECEIPT_JSON_MAX_PROPERTIES,
+    schemaReferences: false,
+  });
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Malformed web usage receipt JSON');
   }
@@ -318,8 +350,8 @@ export function renderSearchBodyTemplate(
   maxResults: number,
 ): Record<string, Json> {
   const cloneNode = (node: Json, depth: number): Json => {
-    if (depth > 16) {
-      throw new Error('bodyTemplate exceeded nesting depth 16');
+    if (depth > MAX_BODY_TEMPLATE_DEPTH) {
+      throw new Error(`bodyTemplate exceeded nesting depth ${MAX_BODY_TEMPLATE_DEPTH}`);
     }
     if (typeof node === 'string') {
       if (node === '{{query}}') return query;
@@ -352,7 +384,7 @@ function createApiKeyScrubber(
     return baseScrub;
   }
   const variants = new Set<string>([apiKey]);
-  if (apiKey.length >= 4) {
+  if (apiKey.length >= MIN_ENCODED_SECRET_LENGTH) {
     variants.add(encodeURIComponent(apiKey));
     variants.add(Buffer.from(apiKey, 'utf8').toString('base64'));
     variants.add(JSON.stringify(apiKey).slice(1, -1));
@@ -463,7 +495,9 @@ export function createWebMcpServer(options: CreateWebMcpServerOptions): InProces
     }));
   }
 
-  let boundStore: WebOperationLedgerReader | undefined = options.store;
+  let boundStore: WebOperationLedgerReader | null = options.store ?? null;
+  let cachedLedgerStore: WebOperationLedgerReader | null = null;
+  let cachedLedgerCounts: PersistedWebCallCounts | null = null;
   let inMemoryFetchCalls = 0;
   let inMemorySearchCalls = 0;
   let budgetMutex: Promise<void> = Promise.resolve();
@@ -482,9 +516,23 @@ export function createWebMcpServer(options: CreateWebMcpServerOptions): InProces
     }
   };
 
+  /**
+   * Admit a web tool attempt up front before network dispatch.
+   * `maxCallsPerRun` intentionally charges all admitted attempts—including calls later
+   * blocked by SSRF/domain guards or returning HTTP errors—as an anti-probing defense.
+   */
   const admitCall = async (kind: 'fetch' | 'search', maxCallsPerRun: number): Promise<boolean> =>
     withBudgetLock(async () => {
-      const ledgerCounts = countPersistedWebCalls(boundStore);
+      let ledgerCounts: PersistedWebCallCounts;
+      if (boundStore === null) {
+        ledgerCounts = { fetchCalls: 0, searchCalls: 0 };
+      } else if (cachedLedgerCounts !== null && cachedLedgerStore === boundStore) {
+        ledgerCounts = cachedLedgerCounts;
+      } else {
+        ledgerCounts = countPersistedWebCalls(boundStore);
+        cachedLedgerCounts = ledgerCounts;
+        cachedLedgerStore = boundStore;
+      }
       const receiptCounts = options.usageReceiptPath !== undefined
         ? await readWebUsageReceipt(options.usageReceiptPath)
         : { fetchCalls: 0, searchCalls: 0 };
@@ -503,6 +551,13 @@ export function createWebMcpServer(options: CreateWebMcpServerOptions): InProces
       } else {
         inMemorySearchCalls = used + 1;
         inMemoryFetchCalls = Math.max(inMemoryFetchCalls, receiptCounts.fetchCalls, ledgerCounts.fetchCalls);
+      }
+
+      if (cachedLedgerCounts !== null && cachedLedgerStore === boundStore) {
+        cachedLedgerCounts = {
+          fetchCalls: kind === 'fetch' ? cachedLedgerCounts.fetchCalls + 1 : cachedLedgerCounts.fetchCalls,
+          searchCalls: kind === 'search' ? cachedLedgerCounts.searchCalls + 1 : cachedLedgerCounts.searchCalls,
+        };
       }
 
       if (options.usageReceiptPath !== undefined) {
@@ -526,13 +581,20 @@ export function createWebMcpServer(options: CreateWebMcpServerOptions): InProces
       return softError('Invalid arguments for mcp__web__fetch: expected {"url": "https://..."}.');
     }
     const rawUrl = args['url'].trim();
-    const maxBytes = clampInt(fetchCfg.maxBytes, DEFAULT_WEB_FETCH_MAX_BYTES, 1_024, MAX_SSRF_RESPONSE_BYTES);
-    const maxCallsPerRun = clampInt(fetchCfg.maxCallsPerRun, DEFAULT_WEB_FETCH_MAX_CALLS, 1, 128);
-    const timeoutSeconds = clampInt(fetchCfg.timeoutSeconds, DEFAULT_WEB_FETCH_TIMEOUT_SECONDS, 1, 60);
+    const maxBytes = clampInt(fetchCfg.maxBytes, DEFAULT_WEB_FETCH_MAX_BYTES, MIN_WEB_FETCH_MAX_BYTES, MAX_SSRF_RESPONSE_BYTES);
+    const maxCallsPerRun = clampInt(fetchCfg.maxCallsPerRun, DEFAULT_WEB_FETCH_MAX_CALLS, 1, MAX_WEB_FETCH_CALLS_PER_RUN);
+    const timeoutSeconds = clampInt(
+      fetchCfg.timeoutSeconds,
+      DEFAULT_WEB_FETCH_TIMEOUT_SECONDS,
+      MIN_WEB_TIMEOUT_SECONDS,
+      MAX_WEB_TIMEOUT_SECONDS,
+    );
 
     const admitted = await admitCall('fetch', maxCallsPerRun);
     if (!admitted) {
-      return softError(`Web fetch call limit reached for this run (maxCallsPerRun=${maxCallsPerRun}).`);
+      return softError(
+        `Web fetch call limit reached for this run (maxCallsPerRun=${maxCallsPerRun}; all admitted attempts including blocked or failed calls count toward this limit).`,
+      );
     }
 
     try {
@@ -540,7 +602,7 @@ export function createWebMcpServer(options: CreateWebMcpServerOptions): InProces
         method: 'GET',
         allowedDomains: fetchCfg.allowedDomains,
         maxBytes,
-        maxRedirects: 3,
+        maxRedirects: WEB_MAX_REDIRECTS,
         timeoutMs: timeoutSeconds * 1000,
         signal: callOptions.signal,
         ignoreEnvProxy: options.ignoreEnvProxy,
@@ -590,25 +652,44 @@ export function createWebMcpServer(options: CreateWebMcpServerOptions): InProces
     if (keys.some(k => k !== 'query' && k !== 'maxResults')) {
       return softError('Invalid arguments for mcp__web__search: expected {"query": "...", "maxResults"?: integer}.');
     }
-    if (typeof args['query'] !== 'string' || args['query'].trim().length === 0 || args['query'].length > MAX_SEARCH_QUERY_CHARS) {
-      return softError(`Invalid arguments for mcp__web__search: "query" must be a non-empty string of at most ${MAX_SEARCH_QUERY_CHARS} characters.`);
+    if (typeof args['query'] !== 'string' || args['query'].trim().length === 0 || args['query'].length > MAX_WEB_SEARCH_QUERY_CHARS) {
+      return softError(`Invalid arguments for mcp__web__search: "query" must be a non-empty string of at most ${MAX_WEB_SEARCH_QUERY_CHARS} characters.`);
     }
     const query = args['query'].trim();
-    const configMaxResults = clampInt(searchCfg.maxResults, DEFAULT_WEB_SEARCH_MAX_RESULTS, 1, 20);
+    const configMaxResults = clampInt(
+      searchCfg.maxResults,
+      DEFAULT_WEB_SEARCH_MAX_RESULTS,
+      MIN_WEB_SEARCH_MAX_RESULTS,
+      MAX_WEB_SEARCH_MAX_RESULTS,
+    );
     let requestedMaxResults = configMaxResults;
     if (args['maxResults'] !== undefined) {
-      if (typeof args['maxResults'] !== 'number' || !Number.isSafeInteger(args['maxResults']) || args['maxResults'] < 1 || args['maxResults'] > 20) {
-        return softError('Invalid arguments for mcp__web__search: "maxResults" must be an integer in 1..20.');
+      if (
+        typeof args['maxResults'] !== 'number'
+        || !Number.isSafeInteger(args['maxResults'])
+        || args['maxResults'] < MIN_WEB_SEARCH_MAX_RESULTS
+        || args['maxResults'] > MAX_WEB_SEARCH_MAX_RESULTS
+      ) {
+        return softError(
+          `Invalid arguments for mcp__web__search: "maxResults" must be an integer in ${MIN_WEB_SEARCH_MAX_RESULTS}..${MAX_WEB_SEARCH_MAX_RESULTS}.`,
+        );
       }
       requestedMaxResults = Math.min(configMaxResults, args['maxResults']);
     }
 
-    const maxCallsPerRun = clampInt(searchCfg.maxCallsPerRun, DEFAULT_WEB_SEARCH_MAX_CALLS, 1, 64);
-    const timeoutSeconds = clampInt(searchCfg.timeoutSeconds, DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS, 1, 60);
+    const maxCallsPerRun = clampInt(searchCfg.maxCallsPerRun, DEFAULT_WEB_SEARCH_MAX_CALLS, 1, MAX_WEB_SEARCH_CALLS_PER_RUN);
+    const timeoutSeconds = clampInt(
+      searchCfg.timeoutSeconds,
+      DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS,
+      MIN_WEB_TIMEOUT_SECONDS,
+      MAX_WEB_TIMEOUT_SECONDS,
+    );
 
     const admitted = await admitCall('search', maxCallsPerRun);
     if (!admitted) {
-      return softError(`Web search call limit reached for this run (maxCallsPerRun=${maxCallsPerRun}).`);
+      return softError(
+        `Web search call limit reached for this run (maxCallsPerRun=${maxCallsPerRun}; all admitted attempts including blocked or failed calls count toward this limit).`,
+      );
     }
 
     const method = searchCfg.method ?? 'GET';
@@ -643,7 +724,7 @@ export function createWebMcpServer(options: CreateWebMcpServerOptions): InProces
         allowedDomains: [validatedSearchEndpointHost],
         sensitiveHeaders: [authHeader],
         maxBytes: MAX_SSRF_RESPONSE_BYTES,
-        maxRedirects: 3,
+        maxRedirects: WEB_MAX_REDIRECTS,
         timeoutMs: timeoutSeconds * 1000,
         signal: callOptions.signal,
         ignoreEnvProxy: options.ignoreEnvProxy,
@@ -665,9 +746,9 @@ export function createWebMcpServer(options: CreateWebMcpServerOptions): InProces
       let parsed: Json;
       try {
         parsed = parseBoundedJson(decoded.text, {
-          nodes: 65_536,
-          array: 1_024,
-          properties: 256,
+          nodes: SEARCH_JSON_MAX_NODES,
+          array: SEARCH_JSON_MAX_ARRAY,
+          properties: SEARCH_JSON_MAX_PROPERTIES,
           schemaReferences: false,
         });
       } catch {
@@ -728,8 +809,10 @@ export function createWebMcpServer(options: CreateWebMcpServerOptions): InProces
   return Object.freeze<InProcessMcpServer>({
     id: 'web',
     tools: Object.freeze(tools),
-    bindRunStore(store: WebOperationLedgerReader): void {
+    bindRunStore(store: WebOperationLedgerReader | null): void {
       boundStore = store;
+      cachedLedgerStore = null;
+      cachedLedgerCounts = null;
     },
     async callTool(
       upstreamName: string,

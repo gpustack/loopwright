@@ -498,6 +498,30 @@ describe('spec.outputs.slices, handoff.ts slice extraction, and computeRepairCha
         }),
         (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_SCOPE_VIOLATION',
       );
+
+      // #23: non-glob writable directory prefix covering protected script path is refused
+      await mkdir(join(repoRoot, '.loopwright/scripts'), { recursive: true });
+      await writeFile(join(repoRoot, '.loopwright/scripts/prefix-overlap.mjs'), 'console.log("[]");\n', 'utf8');
+      const forgedPrefixOverlap: TaskpackManifest = {
+        ...baseManifest,
+        spec: {
+          ...baseManifest.spec,
+          scope: {
+            writable: ['.loopwright/scripts'],
+            protected: ['.loopwright/scripts/**'],
+          },
+          outputs: { slices: { kind: 'script', script: '.loopwright/scripts/prefix-overlap.mjs' } },
+        },
+      };
+      await assert.rejects(
+        () => evaluateTaskpackSlices({
+          manifest: forgedPrefixOverlap,
+          repositoryRoot: repoRoot,
+          changedFiles: ['docker/vllm/Dockerfile'],
+          requireDigestPin: false,
+        }),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_SCOPE_VIOLATION',
+      );
     });
   });
 

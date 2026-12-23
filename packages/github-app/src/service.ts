@@ -1741,8 +1741,18 @@ export async function startGitHubAppControlPlane(options: ControlPlaneOptions): 
           reason: 'control plane has no pinned taskpack manifest to authorize actionable triggers',
         });
       }
-      // Enforce manifest spec.triggers eligibility strictly BEFORE admitting into the tenant queue.
+      // Fail closed when tenant attribution is absent BEFORE validating pull_request or
+      // workflow_run payloads so expectedRepository is always an authenticated non-null string.
       const tenant = outcome.tenant;
+      if (tenant === null) {
+        if (deliveryStore.getDelivery(headerDeliveryId) !== undefined) {
+          deliveryStore.markDeliveryState(headerDeliveryId, 'succeeded');
+        }
+        return respond(response, 400, {
+          error: { code: 'TENANT_IDENTITY_INVALID', message: 'accepted webhook without tenant attribution' },
+        });
+      }
+      // Enforce manifest spec.triggers eligibility strictly BEFORE admitting into the tenant queue.
       let parsedSinglePayload: Record<string, unknown> | undefined;
       if (outcome.eventName === 'pull_request' || outcome.eventName === 'push' || outcome.eventName === 'workflow_run') {
         try {
@@ -1756,7 +1766,7 @@ export async function startGitHubAppControlPlane(options: ControlPlaneOptions): 
       let singleChangedFilesCount: number | undefined;
       let eventBaseRevision: string | undefined;
       if (outcome.eventName === 'pull_request' && parsedSinglePayload !== undefined) {
-        const prCheck = validatePullRequestMergedPayload(parsedSinglePayload, tenant?.repositoryFullName);
+        const prCheck = validatePullRequestMergedPayload(parsedSinglePayload, tenant.repositoryFullName);
         if (!prCheck.ok) {
           if (deliveryStore.getDelivery(headerDeliveryId) !== undefined) {
             deliveryStore.markDeliveryState(headerDeliveryId, 'succeeded');
@@ -1770,7 +1780,6 @@ export async function startGitHubAppControlPlane(options: ControlPlaneOptions): 
         );
         if (
           prCheck.prNumber !== null
-          && tenant !== null
           && (manifestNeedsPaths || options.apiBaseUrl !== undefined || options.tokenBroker !== undefined || options.fetchImpl !== undefined)
         ) {
           let prToken: string | undefined;
@@ -1817,7 +1826,7 @@ export async function startGitHubAppControlPlane(options: ControlPlaneOptions): 
           eventBaseRevision = tagCheck.afterSha;
         }
       } else if (outcome.eventName === 'workflow_run' && parsedSinglePayload !== undefined) {
-        const wrCheck = validateWorkflowRunCompletedPayload(parsedSinglePayload, tenant?.repositoryFullName);
+        const wrCheck = validateWorkflowRunCompletedPayload(parsedSinglePayload, tenant.repositoryFullName);
         if (wrCheck.ok) {
           eventBaseRevision = options.baseRevision ?? wrCheck.headSha;
         }
@@ -1828,7 +1837,7 @@ export async function startGitHubAppControlPlane(options: ControlPlaneOptions): 
           eventName: outcome.eventName,
           commentCommand: outcome.command?.command,
           ...(parsedSinglePayload !== undefined ? { payload: parsedSinglePayload } : {}),
-          ...(tenant !== null ? { repositoryFullName: tenant.repositoryFullName } : {}),
+          repositoryFullName: tenant.repositoryFullName,
           ...(singleChangedFiles !== undefined ? { changedFiles: singleChangedFiles } : {}),
           ...(singleChangedFilesCount !== undefined ? { changedFilesCount: singleChangedFilesCount } : {}),
         })
@@ -1843,7 +1852,6 @@ export async function startGitHubAppControlPlane(options: ControlPlaneOptions): 
         });
       }
       // Accepted (including failed-redelivery retries): enqueue the actionable trigger for the tenant.
-      if (tenant === null) return respond(response, 400, { error: { code: 'TENANT_IDENTITY_INVALID', message: 'accepted webhook without tenant attribution' } });
       const kind = outcome.action === 'revise' ? 'revise' : outcome.action === 'status' ? 'status' : 'discover';
       const entry = outcome.entry;
       if (WEBHOOK_DELIVERY_ID_TEST.test(entry.deliveryId)) deliveryStore.markDeliveryState(entry.deliveryId, 'processing');

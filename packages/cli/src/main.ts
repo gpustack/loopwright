@@ -9,7 +9,7 @@ import { SecretScrubber as CoreSecretScrubber } from '@loopwright/core';
 import { STANDARD_PI_PROVIDER_ENV } from '@loopwright/agent-pi/catalog';
 import { createWebMcpServer, HostMcpRegistry, type InProcessMcpServer } from '@loopwright/agent-pi/mcp';
 import { compilePlan, formatRunReport, inspectRun, loadTrustedConfiguration, parseReportOutputFormats, readStatus, reconcileCycle, resumeCycle, resumeCycleWithPorts, runCycle, runCycleWithPorts, stepCancel, stepNext, stepSubmit, type ControllerDiagnostic, type ControllerPorts, type CycleExecution, type InspectRunValue, type LoadedConfiguration, type ReportCheckItem, type ReportModelInfo, type ReportOutputFormat, type RoleModelOverride, type RunReportInput, type StepTickResult } from '@loopwright/controller';
-import { alignBaselineRevisions, assertCleanArtifact, assertWebSandboxPosture, BASELINE_CONFLICT_REASON, buildDefaultAuthorPrompt, checkTaskpackSuite, collectManifestSecretEnvNames, collectMcpReferencedEnvNames, collectWebReferencedEnvNames, compileDeclarativeTaskpack, computeTaskpackDigests, createTaskpackDecisionPort, DEFAULT_HOST_BUDGETS, DEFAULT_LOCAL_COMMAND_GATE_ENV, discoverTaskpackUpstreamsV2, evaluateUpstreamIntakeDisposition, executeTurnkeyCycle, finalizeLocalTurnkeyMemory, formatWorkspaceResourcesManifest, insideRoot, isWebEnabled, loadDeclarativeTaskpack, loadPiModelsJson, LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV, normalizeRelativePath, openStagedTaskpackStepGate, parseActionInputLimits, parseAllowedHostMounts, parseBaselineAlignmentPolicy, parseLoopwrightEnvLimits, readBoundedRegularFile, REPOSITORY_FULL_NAME_PATTERN, resolveDefaultProviderTokenEnv, resolveDigestLockfilePath, resolveExternalMcpConfigs, resolveRepositoryAndRevisions, resolveTaskpackModelCandidates, resolveTaskpackModelSelection, resolveTaskpackSuite, runTaskpackPreflight, SecretScrubber, selectHealthyModelCandidate, serializePrettyYaml, stageCompiledInstructionResources, stageTaskpackForStep, startLocalCommandGateServer, TaskpackError, validateGateToolchainPath, verifyDigestLockfile, writeDigestLockfile, type BaselineAlignmentOverride, type BaselineAlignmentResult, type CompiledTaskpack, type ExecutionHostPolicy, type HostGateEndpointPlan, type HostRoleSelection, type HostTaskpackBindings, type LoadedTaskpackSuite, type LocalCommandGateServer, type ParsedPiModelsJson, type PiThinkingLevel, type ResolvedModelCandidate, type RunTaskpackPreflightResult, type StagedTaskpackStepGateHandle, type SuiteResolutionResult, type TaskpackErrorCode, type TaskpackManifest, type TaskpackUpstreamRecord, type TurnkeyCycleAttemptSummary, type WrittenCompiledTaskpack } from '@loopwright/taskpack';
+import { alignBaselineRevisions, assertCleanArtifact, assertWebSandboxPosture, BASELINE_CONFLICT_REASON, buildDefaultAuthorPrompt, checkTaskpackSuite, collectHostCredentialEnvNames, collectManifestSecretEnvNames, collectMcpReferencedEnvNames, collectWebReferencedEnvNames, compileDeclarativeTaskpack, computeTaskpackDigests, createTaskpackDecisionPort, DEFAULT_HOST_BUDGETS, DEFAULT_LOCAL_COMMAND_GATE_ENV, discoverTaskpackUpstreamsV2, evaluateUpstreamIntakeDisposition, executeTurnkeyCycle, finalizeLocalTurnkeyMemory, formatWorkspaceResourcesManifest, insideRoot, isWebEnabled, loadDeclarativeTaskpack, loadPiModelsJson, LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV, normalizeRelativePath, openStagedTaskpackStepGate, parseActionInputLimits, parseAllowedHostMounts, parseBaselineAlignmentPolicy, parseLoopwrightEnvLimits, readBoundedRegularFile, REPOSITORY_FULL_NAME_PATTERN, resolveDefaultProviderTokenEnv, resolveDigestLockfilePath, resolveExternalMcpConfigs, resolveRepositoryAndRevisions, resolveTaskpackModelCandidates, resolveTaskpackModelSelection, resolveTaskpackSuite, runTaskpackPreflight, SecretScrubber, selectHealthyModelCandidate, serializePrettyYaml, stageCompiledInstructionResources, stageTaskpackForStep, startLocalCommandGateServer, TaskpackError, validateGateToolchainPath, verifyDigestLockfile, writeDigestLockfile, type BaselineAlignmentOverride, type BaselineAlignmentResult, type CompiledTaskpack, type ExecutionHostPolicy, type HostGateEndpointPlan, type HostRoleSelection, type HostTaskpackBindings, type LoadedTaskpackSuite, type LocalCommandGateServer, type ParsedPiModelsJson, type PiThinkingLevel, type ResolvedModelCandidate, type RunTaskpackPreflightResult, type StagedTaskpackStepGateHandle, type SuiteResolutionResult, type TaskpackErrorCode, type TaskpackManifest, type TaskpackUpstreamRecord, type TurnkeyCycleAttemptSummary, type WrittenCompiledTaskpack } from '@loopwright/taskpack';
 import { EVOLVE_ACTIONS, parseArguments, UsageError, type Arguments } from './arguments.js';
 import { appendStepSummary, initDraft, writeOutput } from './draft.js';
 import { evaluateClosureMatrix, CLOSURE_FALSIFICATION_FORBIDDEN, type ClosureMatrixReport } from './closure.js';
@@ -487,7 +487,15 @@ async function runSuiteCommand(args: Arguments, emit: EmitFn): Promise<number> {
     let changedFiles: readonly string[] | undefined;
     if (args.values.has('changed-files')) {
       const rawFiles = args.values.get('changed-files')!;
-      changedFiles = Object.freeze(rawFiles.split(',').map(s => s.trim()).filter(s => s.length > 0));
+      const parts = rawFiles.split(',').map(s => s.trim());
+      if (parts.some(s => s.length === 0)) {
+        throw new TaskpackError(
+          'ACTION_INPUT_INVALID',
+          '--changed-files must not contain empty comma-separated entries',
+          '/changedFiles',
+        );
+      }
+      changedFiles = Object.freeze(parts);
     }
     const eventName = args.values.get('event');
     const resolution: SuiteResolutionResult = await resolveTaskpackSuite({
@@ -1222,9 +1230,7 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
       upstreamRecords = preflightResult.upstreams;
     }
 
-    let ranUpstreamDiscovery = false;
     if (manifest.spec.upstreams.length > 0 && upstreamRecords.length === 0) {
-      ranUpstreamDiscovery = true;
       const discovered = await discoverTaskpackUpstreamsV2(manifest, {
         repositoryRoot: repoRoot,
         writeObservedSnapshots: false,
@@ -1449,7 +1455,12 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
           hostPolicy,
           env: process.env,
         });
+        const nonWebManifestSecretEnvs = collectManifestSecretEnvNames({
+          ...manifest,
+          spec: { ...manifest.spec, web: undefined },
+        });
         const protectedCredentialEnvs = new Set<string>([
+          ...Object.values(STANDARD_PI_PROVIDER_ENV),
           ...(activeCandidate !== undefined
             ? [
                 activeCandidate.providerEnvName,
@@ -1457,10 +1468,17 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
               ]
             : []),
           ...roleProviderEnvNames,
+          ...(manifest.spec.roles?.map(role => resolveDefaultProviderTokenEnv(role.provider, { env: process.env })) ?? []),
           'LOOPWRIGHT_GATE_SIGNING_SECRET',
           'LOOPWRIGHT_PUBLICATION_SIGNING_SECRET',
           'LOOPWRIGHT_PUBLICATION_AUTH_TOKEN',
           DEFAULT_LOCAL_COMMAND_GATE_ENV,
+          ...collectHostCredentialEnvNames({
+            credentialEnvMap: buildBindings(activeCandidate).credentialEnvMap,
+            gateEndpoints: activeGateEndpoints,
+          }),
+          ...nonWebManifestSecretEnvs,
+          ...collectMcpReferencedEnvNames(effectiveMcpDecls),
         ]);
         for (const webEnv of webReferencedEnvs) {
           if (protectedCredentialEnvs.has(webEnv)) {
@@ -1572,16 +1590,54 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
     }));
 
     if (
-      ranUpstreamDiscovery
-      && caughtSignal === null
+      caughtSignal === null
       && manifest.spec.upstreams.some(u => u.kind === 'git-file' || u.kind === 'http-page')
       && (cycleSummary.status === 'completed' || cycleSummary.status === 'no_change')
     ) {
-      await discoverTaskpackUpstreamsV2(manifest, {
-        repositoryRoot: repoRoot,
-        writeObservedSnapshots: true,
-        scrubber,
-        env: process.env,
+      await withSignalAbort(async (signal) => {
+        try {
+          const snapResult = await new Promise<Awaited<ReturnType<typeof discoverTaskpackUpstreamsV2>>>((resolveSnap, rejectSnap) => {
+            if (signal.aborted) {
+              rejectSnap(new Error('Aborted by signal'));
+              return;
+            }
+            const onAbort = () => rejectSnap(new Error('Aborted by signal'));
+            signal.addEventListener('abort', onAbort, { once: true });
+            discoverTaskpackUpstreamsV2(manifest, {
+              repositoryRoot: repoRoot,
+              writeObservedSnapshots: true,
+              scrubber,
+              env: process.env,
+            }).then(
+              result => {
+                signal.removeEventListener('abort', onAbort);
+                resolveSnap(result);
+              },
+              err => {
+                signal.removeEventListener('abort', onAbort);
+                rejectSnap(err);
+              },
+            );
+          });
+          const failedObserved = snapResult.records.filter(record => record.status === 'failed');
+          if (failedObserved.length > 0) {
+            const detail = scrubber.scrub(
+              failedObserved.map(record => `${record.upstreamId}: ${record.reason ?? 'snapshot write failed'}`).join('; '),
+            );
+            await emit(
+              'diagnostic',
+              { version: 1, code: 'UPSTREAM_SNAPSHOT_WRITE_FAILED', message: detail },
+              `UPSTREAM_SNAPSHOT_WRITE_FAILED: ${detail}`,
+            );
+          }
+        } catch (err) {
+          const detail = scrubber.scrub(err instanceof Error ? err.message : String(err));
+          await emit(
+            'diagnostic',
+            { version: 1, code: 'UPSTREAM_SNAPSHOT_WRITE_FAILED', message: detail },
+            `UPSTREAM_SNAPSHOT_WRITE_FAILED: ${detail}`,
+          );
+        }
       });
     }
 
@@ -2004,6 +2060,9 @@ async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> 
       ...(seedContext !== undefined ? { seedContext } : {}),
     });
 
+    const evolutionHostPolicy: ExecutionHostPolicy | undefined = allowUnisolatedWeb
+      ? { policyProfile: 'local', allowWorkflowWrites: false, allowUnisolatedWeb: true }
+      : undefined;
     const { runResult, exportedBundle, caughtSignal } = await withSignalAbort(async (signal, getSignal) => {
       const supervisorRunner = createCliEvolutionSupervisorRunner({
         coreScrubber,
@@ -2015,6 +2074,7 @@ async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> 
             campaignRoot: resolveStateDir(),
             manifestPath: resolve(get('campaign')),
             repositoryRoot,
+            ...(evolutionHostPolicy !== undefined ? { hostPolicy: evolutionHostPolicy } : {}),
             evaluator,
             supervisorRunner,
             signal,
@@ -2027,6 +2087,7 @@ async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> 
         : await evolution.resumeEvolutionCampaign({
             campaignRoot: resolveCampaignDir(),
             repositoryRoot,
+            ...(evolutionHostPolicy !== undefined ? { hostPolicy: evolutionHostPolicy } : {}),
             evaluator,
             supervisorRunner,
             signal,

@@ -55,6 +55,9 @@ import {
 } from '@loopwright/taskpack';
 import {
   dispatchSuiteHandoffs,
+  HANDOFF_INPUT_NAME_PATTERN,
+  MAX_WORKFLOW_DISPATCH_INPUT_KEYS,
+  MAX_WORKFLOW_DISPATCH_INPUT_VALUE_CHARS,
   WORKFLOW_DISPATCH_HANDOFF_RECEIPT_KIND,
   WORKFLOW_DISPATCH_HANDOFF_RECEIPT_VERSION,
   type WorkflowDispatchAuth,
@@ -81,6 +84,7 @@ import { validateMcpAuthConfiguration, qualifyDeploymentHostProfile } from './qu
 import {
   assertWorkflowRepairSandboxPosture,
   evaluateWorkflowRunRepairIntake,
+  extractDisplayTitleChainId,
   matchWorkflowRunStructuralFilters,
   supersedeOpenRepairPullRequests,
   type RepairChainAuth,
@@ -438,6 +442,38 @@ function serializeSuiteMatrixJson(
 }
 
 const FORBIDDEN_HANDOFF_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+const RESERVED_HANDOFF_MATRIX_KEYS: ReadonlySet<string> = new Set([
+  'handoffId',
+  'domainId',
+  'taskpackPath',
+  'workflow',
+  'ref',
+  'mergeCommitSha',
+  'chainId',
+]);
+
+function validateHandoffMatrixInputKey(key: string, label: string): void {
+  if (FORBIDDEN_HANDOFF_KEYS.has(key) || !HANDOFF_INPUT_NAME_PATTERN.test(key)) {
+    throw new GitHubAppError(
+      'ACTION_INPUT_INVALID',
+      `invalid ${label} key "${key}": must match ${HANDOFF_INPUT_NAME_PATTERN.source}`,
+    );
+  }
+}
+
+function validateHandoffMatrixInputValue(value: unknown, label: string): string {
+  if (
+    typeof value !== 'string'
+    || value.length > MAX_WORKFLOW_DISPATCH_INPUT_VALUE_CHARS
+    || value.includes('\0')
+  ) {
+    throw new GitHubAppError(
+      'ACTION_INPUT_INVALID',
+      `${label} value must be a NUL-free string of at most ${MAX_WORKFLOW_DISPATCH_INPUT_VALUE_CHARS} characters`,
+    );
+  }
+  return value;
+}
 
 /**
  * Deterministically build the GitHub Actions `handoff-matrix` (`{ include: [...] }`) payload from
@@ -449,20 +485,74 @@ export function buildSuiteHandoffMatrix(
   const include: SuiteHandoffMatrixEntry[] = [];
   for (const plan of handoffs ?? []) {
     if (plan.mode !== 'matrix-output') continue;
+    if (
+      typeof plan.chainInputName !== 'string'
+      || FORBIDDEN_HANDOFF_KEYS.has(plan.chainInputName)
+      || !HANDOFF_INPUT_NAME_PATTERN.test(plan.chainInputName)
+    ) {
+      throw new GitHubAppError(
+        'ACTION_INPUT_INVALID',
+        `handoff "${plan.handoffId}" has invalid chainInputName "${String(plan.chainInputName)}"`,
+      );
+    }
+    if (RESERVED_HANDOFF_MATRIX_KEYS.has(plan.chainInputName)) {
+      throw new GitHubAppError(
+        'ACTION_INPUT_INVALID',
+        `handoff "${plan.handoffId}" chainInputName "${plan.chainInputName}" collides with reserved matrix metadata key`,
+      );
+    }
+    const validatedChainId = plan.chainId !== undefined
+      ? validateHandoffMatrixInputValue(plan.chainId, `handoff "${plan.handoffId}" chainId`)
+      : undefined;
+
+    const validatedStaticEntries: Array<readonly [string, string]> = [];
+    if (plan.staticInputs !== undefined) {
+      if (!isPlainRecord(plan.staticInputs)) {
+        throw new GitHubAppError(
+          'ACTION_INPUT_INVALID',
+          `handoff "${plan.handoffId}" staticInputs must be a plain object`,
+        );
+      }
+      for (const key of Object.keys(plan.staticInputs).sort()) {
+        validateHandoffMatrixInputKey(key, `handoff "${plan.handoffId}" staticInputs`);
+        if (key === plan.chainInputName) {
+          throw new GitHubAppError(
+            'ACTION_INPUT_INVALID',
+            `handoff "${plan.handoffId}" staticInputs key "${key}" must not override chainInputName`,
+          );
+        }
+        const val = validateHandoffMatrixInputValue(
+          plan.staticInputs[key],
+          `handoff "${plan.handoffId}" staticInputs.${key}`,
+        );
+        validatedStaticEntries.push([key, val]);
+      }
+    }
+
     const makeRow = (slice?: Readonly<Record<string, string>>): SuiteHandoffMatrixEntry => {
       const row: Record<string, string> = {};
-      if (plan.staticInputs !== undefined) {
-        for (const key of Object.keys(plan.staticInputs).sort()) {
-          if (FORBIDDEN_HANDOFF_KEYS.has(key)) continue;
-          const val = plan.staticInputs[key];
-          if (val !== undefined) row[key] = val;
-        }
+      for (const [key, val] of validatedStaticEntries) {
+        row[key] = val;
       }
       if (slice !== undefined) {
+        if (!isPlainRecord(slice)) {
+          throw new GitHubAppError(
+            'ACTION_INPUT_INVALID',
+            `handoff "${plan.handoffId}" slice must be a plain object`,
+          );
+        }
         for (const key of Object.keys(slice).sort()) {
-          if (FORBIDDEN_HANDOFF_KEYS.has(key) || key === plan.chainInputName) continue;
-          const val = slice[key];
-          if (val !== undefined) row[key] = val;
+          validateHandoffMatrixInputKey(key, `handoff "${plan.handoffId}" slice`);
+          if (key === plan.chainInputName) {
+            throw new GitHubAppError(
+              'ACTION_INPUT_INVALID',
+              `handoff "${plan.handoffId}" slice key "${key}" must not override chainInputName`,
+            );
+          }
+          row[key] = validateHandoffMatrixInputValue(
+            slice[key],
+            `handoff "${plan.handoffId}" slice.${key}`,
+          );
         }
       }
       row['handoffId'] = plan.handoffId;
@@ -471,14 +561,19 @@ export function buildSuiteHandoffMatrix(
       if (plan.workflow !== undefined) row['workflow'] = plan.workflow;
       if (plan.ref !== undefined) row['ref'] = plan.ref;
       if (plan.mergeCommitSha !== undefined) row['mergeCommitSha'] = plan.mergeCommitSha;
-      if (plan.chainId !== undefined) {
-        row['chainId'] = plan.chainId;
-        if (!FORBIDDEN_HANDOFF_KEYS.has(plan.chainInputName)) {
-          row[plan.chainInputName] = plan.chainId;
-        }
+      if (validatedChainId !== undefined) {
+        row['chainId'] = validatedChainId;
+        row[plan.chainInputName] = validatedChainId;
+      }
+      const sortedKeys = Object.keys(row).sort();
+      if (sortedKeys.length > MAX_WORKFLOW_DISPATCH_INPUT_KEYS) {
+        throw new GitHubAppError(
+          'ACTION_INPUT_INVALID',
+          `handoff "${plan.handoffId}" matrix row has ${sortedKeys.length} keys, exceeding maximum of ${MAX_WORKFLOW_DISPATCH_INPUT_KEYS}`,
+        );
       }
       const sortedRow: Record<string, string> = {};
-      for (const key of Object.keys(row).sort()) {
+      for (const key of sortedKeys) {
         sortedRow[key] = row[key]!;
       }
       return Object.freeze(sortedRow);
@@ -802,13 +897,11 @@ export async function runGitHubActionEntrypoint(
         { include: Object.freeze([]) },
         turnkeyScrubber,
       );
-      if (input.eventName === 'pull_request') {
-        await writeSuiteHandoffMatrixGithubOutput(
-          effectiveGithubOutputPath,
-          Object.freeze({ include: Object.freeze([]) }),
-          turnkeyScrubber,
-        );
-      }
+      await writeSuiteHandoffMatrixGithubOutput(
+        effectiveGithubOutputPath,
+        Object.freeze({ include: Object.freeze([]) }),
+        turnkeyScrubber,
+      );
     };
 
     let suitePrValidation: PullRequestMergedValidationResult | undefined;
@@ -840,7 +933,6 @@ export async function runGitHubActionEntrypoint(
         repositoryRoot: input.repositoryRoot,
         eventName: input.eventName,
         baseRevision: effectiveBaseRevision,
-        rawInputBaseRevision,
         explicitSourceRevision,
         pullRequestMergeSha: resolvedPullRequestMergeSha,
         workflowRunHeadSha: resolvedWorkflowRunHeadSha,
@@ -1057,7 +1149,7 @@ export async function runGitHubActionEntrypoint(
     ) {
       const emptyMatrix = Object.freeze({ include: Object.freeze<readonly SuiteMatrixCell[]>([]) });
       try {
-        await writeSuiteMatrixGithubOutput(effectiveGithubOutputPath, emptyMatrix, turnkeyScrubber);
+        await writeEmptySuiteOutputs();
       } catch (outErr) {
         if (outErr instanceof GitHubAppError) {
           return blocked(outErr.code, turnkeyScrubber.scrub(outErr.message));
@@ -1083,11 +1175,25 @@ export async function runGitHubActionEntrypoint(
 
     const matrixHandoffPlans = (suiteResolution.handoffs ?? []).filter(h => h.mode === 'matrix-output');
     const dispatchHandoffPlans = (suiteResolution.handoffs ?? []).filter(h => h.mode === 'workflow-dispatch');
-    const handoffMatrix: SuiteHandoffMatrix | undefined = (
-      input.eventName === 'pull_request' || matrixHandoffPlans.length > 0
-    )
-      ? buildSuiteHandoffMatrix(suiteResolution.handoffs)
-      : undefined;
+    let handoffMatrix: SuiteHandoffMatrix | undefined;
+    if (input.eventName === 'pull_request' || matrixHandoffPlans.length > 0) {
+      try {
+        handoffMatrix = buildSuiteHandoffMatrix(suiteResolution.handoffs);
+      } catch (matrixErr) {
+        if (matrixErr instanceof GitHubAppError) {
+          try {
+            await writeEmptySuiteOutputs();
+          } catch (outErr) {
+            if (outErr instanceof GitHubAppError) {
+              return blocked(outErr.code, turnkeyScrubber.scrub(outErr.message));
+            }
+            throw outErr;
+          }
+          return blocked(matrixErr.code, turnkeyScrubber.scrub(matrixErr.message));
+        }
+        throw matrixErr;
+      }
+    }
 
     try {
       await writeSuiteMatrixGithubOutput(
@@ -1841,7 +1947,6 @@ export async function runGitHubActionEntrypoint(
       repositoryRoot: input.repositoryRoot,
       eventName: input.eventName,
       baseRevision: effectiveBaseRevision,
-      rawInputBaseRevision,
       explicitSourceRevision,
       pullRequestMergeSha: resolvedPullRequestMergeSha,
       workflowRunHeadSha: resolvedWorkflowRunHeadSha,
@@ -3718,10 +3823,14 @@ async function deduplicateWorkflowDispatchHandoffs(options: {
 
     if (effectiveChainId !== undefined && hasPayloads) {
       const existingRuns = await loadRecentWorkflowDispatchRuns(workflowApiId);
-      const matchingRun = existingRuns.find(run =>
-        (run.status.length === 0 || ACTIVE_OR_COMPLETED_RUN_STATUSES.has(run.status))
-        && run.displayTitle.includes(effectiveChainId),
-      );
+      const normalizedChainId = effectiveChainId.toLowerCase();
+      const matchingRun = existingRuns.find(run => {
+        if (run.status.length > 0 && !ACTIVE_OR_COMPLETED_RUN_STATUSES.has(run.status)) {
+          return false;
+        }
+        const parsed = extractDisplayTitleChainId(run.displayTitle);
+        return parsed.kind === 'found' && parsed.chainId === normalizedChainId;
+      });
       if (matchingRun !== undefined) {
         slots.push({
           kind: 'deduplicated',
@@ -3867,7 +3976,20 @@ async function discoverActionUpstreamsAndSnapshots(options: {
       const merged = options.manifest.spec.upstreams
         .map(u => byId.get(u.id))
         .filter((rec): rec is NonNullable<typeof rec> => rec !== undefined);
-      finalRecords = applyUpstreamGroups(merged, options.manifest.spec.upstreamGroups, baselines);
+      const effectiveBaselines = new Map<string, string>(baselines);
+      for (const upstream of observedUpstreams) {
+        if (!effectiveBaselines.has(upstream.id)) {
+          const prevSnap = prevSnapshotsById.get(upstream.id) ?? null;
+          if (prevSnap !== null) {
+            effectiveBaselines.set(upstream.id, prevSnap.canonicalSha256);
+          }
+        }
+      }
+      // Invariant: applyUpstreamGroups is a pure function of the merged flat records and
+      // effective baselines (repository baselines augmented with prior observed snapshot hashes),
+      // so discovering non-observed and observed upstreams separately and applying groups once
+      // after merging preserves accurate lockstep/independent baselines across mixed groups.
+      finalRecords = applyUpstreamGroups(merged, options.manifest.spec.upstreamGroups, effectiveBaselines);
     }
 
     const recordById = new Map(finalRecords.map(rec => [rec.upstreamId, rec]));
@@ -4028,7 +4150,6 @@ async function verifyTriggerEventHeadConsistency(options: {
   readonly repositoryRoot: string;
   readonly eventName: string;
   readonly baseRevision: string;
-  readonly rawInputBaseRevision?: string | undefined;
   readonly explicitSourceRevision?: string | undefined;
   readonly pullRequestMergeSha?: string | undefined;
   readonly workflowRunHeadSha?: string | undefined;
@@ -4048,7 +4169,8 @@ async function verifyTriggerEventHeadConsistency(options: {
       : await resolveGitCommitSha(options.repositoryRoot, options.baseRevision);
 
     // pull_request (merged): baseRevision is pull_request.merge_commit_sha (NOT GITHUB_SHA).
-    // Accept checkout at either merge_commit_sha OR raw GITHUB_SHA while keeping merge_commit_sha authoritative.
+    // Fail closed unless the checked-out HEAD matches pull_request.merge_commit_sha so a
+    // stale or ephemeral checkout (e.g. refs/pull/N/merge) can never drift from merge_commit_sha.
     if (options.eventName === 'pull_request' && options.pullRequestMergeSha !== undefined) {
       const mergeSha = options.pullRequestMergeSha.toLowerCase();
       if (headSha === mergeSha) {
@@ -4059,20 +4181,6 @@ async function verifyTriggerEventHeadConsistency(options: {
             ? await resolveGitCommitSha(options.repositoryRoot, options.explicitSourceRevision)
             : mergeSha,
         };
-      }
-      if (options.rawInputBaseRevision !== undefined && options.rawInputBaseRevision.length > 0) {
-        const rawInputSha = COMMIT_SHA_PATTERN.test(options.rawInputBaseRevision)
-          ? options.rawInputBaseRevision.toLowerCase()
-          : await resolveGitCommitSha(options.repositoryRoot, options.rawInputBaseRevision).catch(() => undefined);
-        if (rawInputSha === headSha) {
-          return {
-            ok: true,
-            resolvedBaseRevision: mergeSha,
-            resolvedSourceRevision: options.explicitSourceRevision !== undefined
-              ? await resolveGitCommitSha(options.repositoryRoot, options.explicitSourceRevision)
-              : mergeSha,
-          };
-        }
       }
       return {
         ok: false,
@@ -4350,7 +4458,9 @@ export async function runActionCli(
 
   const handoffDispatchesOk = !suiteOnly
     || result.handoffReceipts === undefined
-    || result.handoffReceipts.every(receipt => receipt.status === 'dispatched');
+    || result.handoffReceipts.every(
+      receipt => receipt.status === 'dispatched' || receipt.status === 'deduplicated',
+    );
   const executionSucceeded = (suiteOnly && handoffDispatchesOk)
     || (result.kind === 'no_change'
       && (result.delegateOutcome === undefined || result.delegateOutcome === null || result.delegateOutcome.ok))

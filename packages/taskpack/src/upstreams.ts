@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants, existsSync, lstatSync, statSync } from 'node:fs';
 import { lstat, mkdir, open, rename, stat, unlink } from 'node:fs/promises';
 import type * as https from 'node:https';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import {
   MAX_CANONICAL_TOKENS,
@@ -1276,17 +1276,9 @@ export async function readObservedUpstreamSnapshot(
   controlRoot: string,
   upstreamId: string,
 ): Promise<ObservedUpstreamSnapshot | null> {
-  const normalizedRoot = tryNormalizeRelativePath(controlRoot);
-  if (normalizedRoot === undefined) {
-    throw new TaskpackError('ACTION_INPUT_INVALID', `invalid controlRoot "${controlRoot}" for observed snapshot`);
-  }
-  if (!OBSERVED_UPSTREAM_ID_PATTERN.test(upstreamId)) {
-    throw new TaskpackError('ACTION_INPUT_INVALID', `invalid upstreamId "${upstreamId}" for observed snapshot`);
-  }
-  const relPath = `${normalizedRoot}/observed/${upstreamId}.json`;
+  const fullPath = resolveObservedSnapshotPath(repositoryRoot, controlRoot, upstreamId);
   const resolvedBase = resolve(repositoryRoot);
-  const fullPath = resolve(resolvedBase, relPath);
-  assertNoSymlinkSegments(resolvedBase, fullPath);
+  const relPath = relative(resolvedBase, fullPath).split(sep).join('/');
   try {
     const info = await lstat(fullPath);
     if (info.isSymbolicLink()) {
@@ -1368,10 +1360,15 @@ export async function writeObservedUpstreamSnapshot(
   controlRoot: string,
   snapshot: ObservedUpstreamSnapshot,
 ): Promise<string> {
+  if (snapshot.sourceUrl !== undefined) {
+    validateHttpUpstreamUrl(snapshot.sourceUrl, 'http-page');
+  }
+  const resolvedBase = resolve(repositoryRoot);
   const finalPath = resolveObservedSnapshotPath(repositoryRoot, controlRoot, snapshot.upstreamId);
-  const obsDir = join(resolve(repositoryRoot), controlRoot, 'observed');
+  assertNoSymlinkSegments(resolvedBase, finalPath);
+  const obsDir = dirname(finalPath);
   await mkdir(obsDir, { recursive: true });
-  assertNoSymlinkSegments(resolve(repositoryRoot), finalPath);
+  assertNoSymlinkSegments(resolvedBase, finalPath);
   const serialized = `${JSON.stringify(snapshot, null, 2)}\n`;
   if (Buffer.byteLength(serialized, 'utf8') > MAX_OBSERVED_SNAPSHOT_BYTES) {
     throw new TaskpackError(
@@ -1838,6 +1835,7 @@ async function resolveSingleUpstreamDetails(
         contentType: response.contentType,
       });
       const limited = applyExtractTokenLimits(extracted, upstream.extract);
+      const scrubbedSourceUrl = scrubber.scrub(upstream.source);
       const snapshot: ObservedUpstreamSnapshot = Object.freeze({
         version: 1,
         upstreamId: upstream.id,
@@ -1845,11 +1843,11 @@ async function resolveSingleUpstreamDetails(
         canonicalSha256: limited.canonicalSha256,
         tokens: limited.tokens,
         ...(limited.truncatedTokenCount > 0 ? { truncatedTokenCount: limited.truncatedTokenCount } : {}),
-        sourceUrl: upstream.source,
+        sourceUrl: scrubbedSourceUrl,
       });
       const metadata: Record<string, Json> = Object.create(null) as Record<string, Json>;
       metadata['canonicalHash'] = limited.canonicalSha256;
-      metadata['sourceUrl'] = upstream.source;
+      metadata['sourceUrl'] = scrubbedSourceUrl;
       if (limited.truncatedTokenCount > 0) metadata['truncatedTokenCount'] = limited.truncatedTokenCount;
       return { version: limited.canonicalSha256, metadata: Object.freeze(metadata), snapshot };
     }
@@ -2133,6 +2131,7 @@ export function formatUpstreamSummary(
     if (record.watchedPaths !== undefined && record.watchedPaths.length > 0) {
       parts.push(`watchedPaths=[${record.watchedPaths.join(', ')}]`);
     }
+    let diffLines: string[] = [];
     if (record.metadata !== undefined) {
       if (typeof record.metadata['commitSha'] === 'string') {
         parts.push(`commit=${record.metadata['commitSha'].slice(0, 12)}`);
@@ -2147,17 +2146,17 @@ export function formatUpstreamSummary(
         parts.push(`diff=+${addedCount}/-${removedCount}`);
         const removed = Array.isArray(rawDiff['removed']) ? rawDiff['removed'].filter((v): v is string => typeof v === 'string') : [];
         const added = Array.isArray(rawDiff['added']) ? rawDiff['added'].filter((v): v is string => typeof v === 'string') : [];
-        const diffLines = [
+        diffLines = [
           ...removed.map(line => `    - ${sanitizeSingleLine(line)}`),
           ...added.map(line => `    + ${sanitizeSingleLine(line)}`),
         ];
-        if (diffLines.length > 0) {
-          return `${parts.join(' ')}\n${diffLines.join('\n')}`;
-        }
       }
     }
     if (record.reason !== undefined && record.reason.length > 0) {
       parts.push(`reason=${sanitizeSingleLine(record.reason)}`);
+    }
+    if (diffLines.length > 0) {
+      return `${parts.join(' ')}\n${diffLines.join('\n')}`;
     }
     return parts.join(' ');
   });
@@ -2316,6 +2315,7 @@ export async function discoverTaskpackUpstreams(
     options.baselineVersions,
   );
 
+  const effectiveBaselines = new Map(baselines);
   const controlRoot = options.controlRoot ?? manifest.controlRoot ?? '.loopwright';
   const includeMetadata = options.includeMetadata === true;
   const records: UpstreamAcquisitionRecord[] = [];
@@ -2328,6 +2328,7 @@ export async function discoverTaskpackUpstreams(
         : null;
       if (baseline === undefined && previousSnapshot !== null) {
         baseline = previousSnapshot.canonicalSha256;
+        effectiveBaselines.set(upstream.id, baseline);
       }
       const resolved = await resolveSingleUpstreamDetails(upstream, {
         repositoryRoot: options.repositoryRoot,
@@ -2407,6 +2408,8 @@ export async function discoverTaskpackUpstreams(
         ...(targetVersion !== undefined ? { targetVersion } : {}),
         ...(resolved.recentVersions !== undefined ? { recentVersions: resolved.recentVersions } : {}),
         ...(includeMetadata ? { watchedPaths: Object.freeze([...upstream.watchedPaths]) } : {}),
+        // Retain metadata (commit/blob SHAs and observed diffs) for observed-kind upstreams
+        // even when includeMetadata is false so formatUpstreamSummary can always render diffs.
         ...(metadata !== undefined ? { metadata } : {}),
         ...(reason !== undefined ? { reason } : {}),
       });
@@ -2421,7 +2424,7 @@ export async function discoverTaskpackUpstreams(
       });
     }
   }
-  return applyUpstreamGroups(Object.freeze(records), manifest.spec.upstreamGroups, baselines);
+  return applyUpstreamGroups(Object.freeze(records), manifest.spec.upstreamGroups, effectiveBaselines);
 }
 
 /**
