@@ -384,7 +384,7 @@ test('documentation verification: check-docs.mjs passes with zero errors', () =>
   assert.match(run.stdout, /0 error\(s\)/, 'check-docs.mjs must report 0 error(s)');
 });
 
-test('hugo site: site.mjs build builds 17-page site, exports three-zone llms.txt + 6 flat references, and verifies zero excluded-zone leaks in sitemap.xml and index.json', () => {
+test('hugo site: site.mjs build exports docs pages, three-zone llms.txt, and flat references with zero excluded-zone leaks in sitemap.xml and index.json', () => {
   const siteScript = join(REPO_ROOT, 'scripts', 'site.mjs');
   assert.ok(existsSync(siteScript), 'scripts/site.mjs must exist');
 
@@ -421,11 +421,10 @@ test('hugo site: site.mjs build builds 17-page site, exports three-zone llms.txt
   assert.ok(existsSync(join(publicDir, 'index.json')), 'index.json must exist');
   assert.ok(existsSync(join(publicDir, 'sitemap.xml')), 'sitemap.xml must exist');
 
-  // Verify llms.txt content across all 3 zones (Public 17 + Reference 6 + Optional 14 [README + 13 Contribute])
+  // Verify llms.txt content across all 3 zones (Public + Reference + Optional)
   const llms = readFileSync(join(publicDir, 'llms.txt'), 'utf8');
   const llmsPublicMatches = llms.match(/^-\s+\[[^\]]+\]\((?:https?:\/\/[^/]+)?\/docs\/[^)]+\):/gm);
   assert.ok((llmsPublicMatches?.length ?? 0) > 0, 'llms.txt must list the public docs pages');
-  assert.match(llms, /\/docs\/walkthroughs\/evolutionary-campaign\/index\.md\)/, 'llms.txt must link to singular evolutionary-campaign');
 
   const referenceFiles = readdirSync(join(publicDir, 'references')).filter(name => name.endsWith('.md')).sort();
   assert.ok(referenceFiles.length > 0, 'site/public/references must export at least one reference page');
@@ -450,10 +449,6 @@ test('hugo site: site.mjs build builds 17-page site, exports three-zone llms.txt
     assert.ok(!nonGithubLine.includes('/docs/adr/'), `llms.txt must not leak /docs/adr/: ${nonGithubLine}`);
     assert.ok(!nonGithubLine.includes('/docs/references/'), `llms.txt must not leak /docs/references/: ${nonGithubLine}`);
   }
-
-  const exportedBootstrapRef = readFileSync(join(publicDir, 'references', 'bootstrap-interview.md'), 'utf8');
-  assert.match(exportedBootstrapRef, /\(\.\.\/docs\/walkthroughs\/declarative-taskpack\/index\.md\)/, 'exported bootstrap-interview.md must rewrite doc links');
-  assert.ok(!exportedBootstrapRef.includes('](../walkthroughs/'), 'exported bootstrap-interview.md must not retain unrewritten ../<group>/ links');
 
   // Verify site-version.json content
   const version = JSON.parse(readFileSync(join(publicDir, 'site-version.json'), 'utf8')) as { version?: string };
@@ -493,12 +488,38 @@ test('hugo site: site.mjs build builds 17-page site, exports three-zone llms.txt
     );
   }
 
-  // Verify gpustack-style reading footer rendering in built HTML
-  const firstHtmlPath = join(publicDir, 'docs', exportedHtmlPages[0]!, 'index.html');
-  const firstHtml = readFileSync(firstHtmlPath, 'utf8');
-  assert.ok(firstHtml.includes('<nav class="reading-footer"'), `${firstHtmlPath} must render <nav class="reading-footer"`);
-  assert.ok(firstHtml.includes('<ul class="related-pages">'), `${firstHtmlPath} must render <ul class="related-pages"`);
-  assert.ok(firstHtml.includes('<section class="next-page">'), `${firstHtmlPath} must render <section class="next-page"`);
+  // Every exported leaf article page (docs/<group>/<slug>/) is listed in llms.txt and renders the reading footer
+  // (section index pages such as docs/index.html do not carry a **See also** footer)
+  const leafArticlePages = exportedHtmlPages.filter(pageDir => pageDir.replace(/\/$/, '').includes('/'));
+  assert.ok(leafArticlePages.length > 0, 'site build must export at least one leaf docs article page');
+  const docGroups = [...new Set(leafArticlePages.map(pageDir => pageDir.split('/')[0]!))];
+  for (const pageDir of leafArticlePages) {
+    assert.ok(
+      llms.includes(`/docs/${pageDir}index.md):`),
+      `llms.txt must list exported leaf docs page: /docs/${pageDir}index.md`
+    );
+    const articleHtmlPath = join(publicDir, 'docs', pageDir, 'index.html');
+    const articleHtml = readFileSync(articleHtmlPath, 'utf8');
+    assert.ok(articleHtml.includes('<nav class="reading-footer"'), `${articleHtmlPath} must render <nav class="reading-footer"`);
+    assert.ok(articleHtml.includes('<ul class="related-pages">'), `${articleHtmlPath} must render <ul class="related-pages"`);
+    assert.ok(articleHtml.includes('<section class="next-page">'), `${articleHtmlPath} must render <section class="next-page"`);
+  }
+
+  // Exported reference files must rewrite relative ../<group>/ links to ../docs/<group>/.../index.md
+  let sawRewrittenDocLink = false;
+  for (const refName of referenceFiles) {
+    const refContent = readFileSync(join(publicDir, 'references', refName), 'utf8');
+    if (/\(\.\.\/docs\/[^)\s]+\/index\.md(?:#[^)\s]*)?\)/.test(refContent)) {
+      sawRewrittenDocLink = true;
+    }
+    for (const group of docGroups) {
+      assert.ok(
+        !refContent.includes(`](../${group}/`),
+        `exported references/${refName} must not retain unrewritten ../${group}/ links`
+      );
+    }
+  }
+  assert.ok(sawRewrittenDocLink, 'exported references must include rewritten ../docs/<group>/<slug>/index.md links');
 
   // Verify excluded Contribute, ADR, and static reference pages do NOT exist in site/public/docs/
   assert.ok(!existsSync(join(publicDir, 'docs', 'development')), 'docs/development must not exist in site/public');
@@ -514,13 +535,14 @@ test('hugo site: site.mjs build builds 17-page site, exports three-zone llms.txt
     env: { ...process.env, SITE_BASE_URL: 'https://docs.gpustack.ai/loopwright/latest/' }
   });
   assert.equal(subpathBuild.status, 0, `subpath site.mjs build failed:\nstdout: ${subpathBuild.stdout}\nstderr: ${subpathBuild.stderr}`);
-  assert.match(subpathBuild.stdout, /Verified \d+ HTML pages and 17 Markdown exports; 0 broken link\(s\)/);
+  assert.match(subpathBuild.stdout, /Verified \d+ HTML pages and \d+ Markdown exports; 0 broken link\(s\)/);
   const subpathLlms = readFileSync(join(publicDir, 'llms.txt'), 'utf8');
-  assert.match(
-    subpathLlms,
-    /\[Bootstrap Interview Reference\]\(https:\/\/docs\.gpustack\.ai\/loopwright\/latest\/references\/bootstrap-interview\.md\)/,
-    'subpath llms.txt must emit full absURL for flat reference entries'
-  );
+  for (const refName of referenceFiles) {
+    assert.ok(
+      subpathLlms.includes(`(https://docs.gpustack.ai/loopwright/latest/references/${refName}):`),
+      `subpath llms.txt must emit full absURL for references/${refName}`
+    );
+  }
 
   // Restore default "/" build
   const restoreBuild = spawnSync(process.execPath, [siteScript, 'build'], {
