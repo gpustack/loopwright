@@ -317,9 +317,9 @@ export function isAllowedWebDomain(rawHostname: string, allowedDomains: readonly
       Acceptance: `action.ts`, `webhook.ts`, `service.ts`, and `action.yml` admit `pull_request` (merged, same-repo, `merge_commit_sha`, `<= 3000` files), `push` (`refs/tags/*`, ignoring `deleted: true`), and `workflow_run` (`action: completed`, exact `workflowPaths`, non-fork events, explicit `head_sha` vs `GITHUB_SHA` base-revision rule). Emits `handoff-matrix` output cleanly without colliding with suite `matrix`; adds `allow-unisolated-web` dual-key unlock input.
       Verify: `npm run build && npm run typecheck && node --test .test-build/packages/github-app/test/webhook-and-events.test.js && node scripts/run-tests.mjs --pkg cli`
 
-- [ ] **T8b · Add least-privilege `actions` profiles in `token-broker.ts` and `workflow-dispatch` handoff receipts**
+- [x] **T8b · Add least-privilege `actions` profiles in `token-broker.ts` and `workflow-dispatch` handoff receipts**
       Blocked by: T7
-      Owns: `packages/github-app/src/token-broker.ts`, `packages/github-app/src/handoff-dispatch.ts`, `packages/github-app/test/token-broker-actions.test.ts`, `packages/github-app/test/handoff-dispatch.test.ts`
+      Owns: `packages/github-app/src/types.ts`, `packages/github-app/src/token-broker.ts`, `packages/github-app/src/handoff-dispatch.ts`, `packages/github-app/test/token-broker-actions.test.ts`, `packages/github-app/test/handoff-dispatch.test.ts`
       Gate: review
       Acceptance: `INSTALLATION_TOKEN_PROFILES` and `assertTokenScope` add `read_actions` (`actions: read`, `metadata: read`) and `dispatch_workflow` (`actions: write`, `metadata: read`), strictly rejecting `actions: write` combined with `contents: write`. `handoff-dispatch.ts` dispatches target workflows with `loopwright_chain` input, records dispatch receipts, and preserves `unknown` status on timeout/5xx with zero silent retries.
       Verify: `npm run build && npm run typecheck && node --test .test-build/packages/github-app/test/token-broker-actions.test.js .test-build/packages/github-app/test/handoff-dispatch.test.js`
