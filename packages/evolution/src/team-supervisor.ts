@@ -63,9 +63,11 @@ const FORBIDDEN_PATCH_AUTHORITY_KEYS: ReadonlySet<string> = new Set([
   'mounts',
   'mcp',
   'mcpServers',
+  'web',
   'credentials',
   'capabilities',
   'allowWorkflowWrites',
+  'allowUnisolatedWeb',
   'heldOutWorkloadId',
 ]);
 

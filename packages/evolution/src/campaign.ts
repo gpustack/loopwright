@@ -40,6 +40,7 @@ import {
   stepSubmit,
   type ControllerPolicyProfile,
   type RunEvalReport,
+  type StepMcpServerMetadata,
   type StepVerdict,
 } from '@loopwright/controller';
 import {
@@ -1841,6 +1842,13 @@ export function createControllerChildRunEvaluator(
         url: new URL(ep.url).href,
       }));
 
+      const webToolNames: string[] = [];
+      if (scopedTaskpack.spec.web?.fetch?.enabled === true) webToolNames.push('mcp__web__fetch');
+      if (scopedTaskpack.spec.web?.search?.enabled === true) webToolNames.push('mcp__web__search');
+      const stepMcpServers: readonly StepMcpServerMetadata[] = webToolNames.length > 0
+        ? Object.freeze([Object.freeze({ id: 'web', transport: 'http' as const, toolNames: Object.freeze(webToolNames) })])
+        : Object.freeze([]);
+
       const compiled = await compileDeclarativeTaskpack(scopedTaskpack, {
         mode: 'candidate',
         executionMode: 'delegated',
@@ -1853,6 +1861,7 @@ export function createControllerChildRunEvaluator(
         baseRevision: proposal.baseRevision,
         sourceRevision: proposal.baseRevision,
         taskpackPath: proposal.manifest.spec.taskpack,
+        ...(webToolNames.length > 0 ? { externalMcpTools: Object.freeze(webToolNames) } : {}),
         ...(normalizedGateEndpoints !== undefined ? { gateEndpoints: normalizedGateEndpoints } : {}),
         ...(options.credentialEnvMap !== undefined ? { credentialEnvMap: options.credentialEnvMap } : {}),
         budgets: DEFAULT_CHILD_TASK_BUDGETS,
@@ -2051,6 +2060,8 @@ export function createControllerChildRunEvaluator(
         mode: 'candidate',
         policyProfile: options.policyProfile ?? 'local',
         allowWorkflowWrites: false,
+        ...(compiled.roleMcpServers !== undefined ? { roleMcpServers: compiled.roleMcpServers } : {}),
+        ...(stepMcpServers.length > 0 ? { mcpServers: stepMcpServers } : {}),
         environment: envLookup,
         ...(proposal.signal !== undefined ? { signal: proposal.signal } : {}),
       });
@@ -2308,6 +2319,9 @@ async function computeBaselineCampaignLockHash(
   baseRevision: string,
   repositoryRoot: string | undefined,
 ): Promise<{ readonly lockHash: Digest; readonly baseTaskContract: TaskContract }> {
+  const webToolNames: string[] = [];
+  if (taskpack.spec.web?.fetch?.enabled === true) webToolNames.push('mcp__web__fetch');
+  if (taskpack.spec.web?.search?.enabled === true) webToolNames.push('mcp__web__search');
   const compiled = await compileDeclarativeTaskpack(taskpack, {
     mode: 'candidate',
     executionMode: 'delegated',
@@ -2316,6 +2330,7 @@ async function computeBaselineCampaignLockHash(
     ...(repositoryRoot !== undefined ? { repositoryRoot } : {}),
     baseRevision,
     sourceRevision: baseRevision,
+    ...(webToolNames.length > 0 ? { externalMcpTools: Object.freeze(webToolNames) } : {}),
     gateEndpoints: taskpack.spec.verification.externalGates.map(g => ({
       id: g.endpointId,
       url: g.url ?? 'http://127.0.0.1:9/unused',

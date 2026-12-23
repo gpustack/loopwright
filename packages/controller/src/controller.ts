@@ -173,6 +173,7 @@ export interface ControllerPorts {
   readonly allowWorkflowWrites?: boolean | undefined;
   readonly roleMcpServers?: Readonly<Record<string, readonly string[]>>;
   readonly mcpServers?: readonly StepMcpServerMetadata[];
+  readonly mcpRegistry?: { bindRunStore(store: LocalRunStore): void } | undefined;
   readonly watchedPaths?: readonly string[] | undefined;
 }
 export function normalizeWatchedPaths(
@@ -1813,7 +1814,9 @@ let cleanupKnown = false, reader: Promise<void> | null = null, nativeOutcome: Ar
       if (reader) { const draining = reader; reader = null; try { await draining; } catch { cleanupKnown = false; this.#cleanup = 'failed'; this.deadline.stop('OUTPUT_LIMIT'); } }
     };
     try {
-      this.deadline.assert(); const opened = await (this.context.ports.openAdapter ?? openPiAdapterV2)(host, input);
+      this.deadline.assert();
+      this.context.ports.mcpRegistry?.bindRunStore(store);
+      const opened = await (this.context.ports.openAdapter ?? openPiAdapterV2)(host, input);
       if (!opened.ok) { cleanupKnown = opened.error.code !== 'CLEANUP_FAILED'; noEffectBudget = isNoEffectBudgetRefusal(opened.error); if (opened.error.effect !== 'none' || !cleanupKnown) this.#candidateKnown = false; refuse(opened.error.code === 'MCP_AUTHENTICATION_REQUIRED' ? 'MCP_AUTHENTICATION_REQUIRED' : 'CAPABILITY_UNSUPPORTED', '', 'execution', { piCode: opened.error.code, stateCode: opened.error.stateErrorCode, effect: opened.error.effect }); }
       const adapter = opened.value; this.#activeAdapter = adapter;
       this.deadline.onStop(async reason => { const stopped = await adapter.cancel({ reason: reason === 'DEADLINE' ? 'deadline' : reason === 'CANCELLED' ? 'operator' : 'consumer_disconnected' }); if (!stopped.ok || stopped.value.localCleanup !== 'complete') refuse('CLEANUP_FAILED', '', 'finalization'); });

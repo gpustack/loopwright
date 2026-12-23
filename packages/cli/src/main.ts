@@ -7,9 +7,9 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { SecretScrubber as CoreSecretScrubber } from '@loopwright/core';
 import { STANDARD_PI_PROVIDER_ENV } from '@loopwright/agent-pi/catalog';
-import { HostMcpRegistry } from '@loopwright/agent-pi/mcp';
+import { createWebMcpServer, HostMcpRegistry, type InProcessMcpServer } from '@loopwright/agent-pi/mcp';
 import { compilePlan, formatRunReport, inspectRun, loadTrustedConfiguration, parseReportOutputFormats, readStatus, reconcileCycle, resumeCycle, resumeCycleWithPorts, runCycle, runCycleWithPorts, stepCancel, stepNext, stepSubmit, type ControllerDiagnostic, type ControllerPorts, type CycleExecution, type InspectRunValue, type LoadedConfiguration, type ReportCheckItem, type ReportModelInfo, type ReportOutputFormat, type RoleModelOverride, type RunReportInput, type StepTickResult } from '@loopwright/controller';
-import { alignBaselineRevisions, assertCleanArtifact, BASELINE_CONFLICT_REASON, buildDefaultAuthorPrompt, checkTaskpackSuite, collectManifestSecretEnvNames, collectMcpReferencedEnvNames, compileDeclarativeTaskpack, computeTaskpackDigests, createTaskpackDecisionPort, DEFAULT_HOST_BUDGETS, DEFAULT_LOCAL_COMMAND_GATE_ENV, discoverTaskpackUpstreamsV2, evaluateUpstreamIntakeDisposition, executeTurnkeyCycle, finalizeLocalTurnkeyMemory, formatWorkspaceResourcesManifest, insideRoot, loadDeclarativeTaskpack, loadPiModelsJson, LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV, normalizeRelativePath, openStagedTaskpackStepGate, parseActionInputLimits, parseAllowedHostMounts, parseBaselineAlignmentPolicy, parseLoopwrightEnvLimits, REPOSITORY_FULL_NAME_PATTERN, resolveDefaultProviderTokenEnv, resolveDigestLockfilePath, resolveExternalMcpConfigs, resolveRepositoryAndRevisions, resolveTaskpackModelCandidates, resolveTaskpackModelSelection, resolveTaskpackSuite, runTaskpackPreflight, SecretScrubber, selectHealthyModelCandidate, serializePrettyYaml, stageCompiledInstructionResources, stageTaskpackForStep, startLocalCommandGateServer, TaskpackError, validateGateToolchainPath, verifyDigestLockfile, writeDigestLockfile, type BaselineAlignmentOverride, type BaselineAlignmentResult, type CompiledTaskpack, type ExecutionHostPolicy, type HostGateEndpointPlan, type HostRoleSelection, type HostTaskpackBindings, type LoadedTaskpackSuite, type LocalCommandGateServer, type ParsedPiModelsJson, type PiThinkingLevel, type ResolvedModelCandidate, type RunTaskpackPreflightResult, type StagedTaskpackStepGateHandle, type SuiteResolutionResult, type TaskpackErrorCode, type TaskpackManifest, type TaskpackUpstreamRecord, type TurnkeyCycleAttemptSummary, type WrittenCompiledTaskpack } from '@loopwright/taskpack';
+import { alignBaselineRevisions, assertCleanArtifact, BASELINE_CONFLICT_REASON, buildDefaultAuthorPrompt, checkTaskpackSuite, collectManifestSecretEnvNames, collectMcpReferencedEnvNames, collectWebReferencedEnvNames, compileDeclarativeTaskpack, computeTaskpackDigests, createTaskpackDecisionPort, DEFAULT_HOST_BUDGETS, DEFAULT_LOCAL_COMMAND_GATE_ENV, discoverTaskpackUpstreamsV2, evaluateUpstreamIntakeDisposition, executeTurnkeyCycle, finalizeLocalTurnkeyMemory, formatWorkspaceResourcesManifest, insideRoot, loadDeclarativeTaskpack, loadPiModelsJson, LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV, negotiateSandboxBackend, normalizeRelativePath, openStagedTaskpackStepGate, parseActionInputLimits, parseAllowedHostMounts, parseBaselineAlignmentPolicy, parseLoopwrightEnvLimits, REPOSITORY_FULL_NAME_PATTERN, resolveDefaultProviderTokenEnv, resolveDigestLockfilePath, resolveEffectiveTaskpackSandboxPolicy, resolveExternalMcpConfigs, resolveRepositoryAndRevisions, resolveTaskpackModelCandidates, resolveTaskpackModelSelection, resolveTaskpackSuite, runTaskpackPreflight, SecretScrubber, selectHealthyModelCandidate, serializePrettyYaml, stageCompiledInstructionResources, stageTaskpackForStep, startLocalCommandGateServer, TaskpackError, validateGateToolchainPath, verifyDigestLockfile, writeDigestLockfile, type BaselineAlignmentOverride, type BaselineAlignmentResult, type CompiledTaskpack, type ExecutionHostPolicy, type HostGateEndpointPlan, type HostRoleSelection, type HostTaskpackBindings, type LoadedTaskpackSuite, type LocalCommandGateServer, type ParsedPiModelsJson, type PiThinkingLevel, type ResolvedModelCandidate, type RunTaskpackPreflightResult, type StagedTaskpackStepGateHandle, type SuiteResolutionResult, type TaskpackErrorCode, type TaskpackManifest, type TaskpackUpstreamRecord, type TurnkeyCycleAttemptSummary, type WrittenCompiledTaskpack } from '@loopwright/taskpack';
 import { EVOLVE_ACTIONS, parseArguments, UsageError, type Arguments } from './arguments.js';
 import { appendStepSummary, initDraft, writeOutput } from './draft.js';
 import { evaluateClosureMatrix, CLOSURE_FALSIFICATION_FORBIDDEN, type ClosureMatrixReport } from './closure.js';
@@ -599,6 +599,7 @@ async function runStepCommand(args: Arguments, json: boolean, emit: EmitFn): Pro
   const runRoot = resolve(get('run-root'));
   const allowPrivileged = args.flags.has('allow-privileged');
   const allowWorkflowWrites = args.flags.has('allow-workflow-writes');
+  const allowUnisolatedWeb = args.flags.has('allow-unisolated-web');
   let gateHandle: StagedTaskpackStepGateHandle | null = null;
   let stagedDirToCleanOnUnadmittedFailure: string | null = null;
   try {
@@ -607,6 +608,7 @@ async function runStepCommand(args: Arguments, json: boolean, emit: EmitFn): Pro
       policyProfile: 'local',
       allowPrivileged,
       allowWorkflowWrites,
+      ...(allowUnisolatedWeb ? { allowUnisolatedWeb: true } : {}),
       allowedHostMounts,
     };
     let loadedConfiguration: LoadedConfiguration | undefined;
@@ -647,6 +649,7 @@ async function runStepCommand(args: Arguments, json: boolean, emit: EmitFn): Pro
           policyProfile: 'local',
           allowPrivileged,
           allowWorkflowWrites,
+          ...(allowUnisolatedWeb ? { allowUnisolatedWeb: true } : {}),
           allowedHostMounts,
           hostPolicy: stepHostPolicy,
           runPreflight: true,
@@ -963,11 +966,43 @@ async function validateManifestCommandToolchainPaths(
   }
 }
 
+function assertLocalWebSandboxPosture(options: {
+  readonly manifest: TaskpackManifest;
+  readonly repositoryRoot: string;
+  readonly relativeTaskpackPath: string;
+  readonly hostPolicy: ExecutionHostPolicy;
+  readonly env: NodeJS.ProcessEnv;
+}): void {
+  const webEnabled = options.manifest.spec.web?.fetch?.enabled === true
+    || options.manifest.spec.web?.search?.enabled === true;
+  if (!webEnabled) return;
+  const sandboxPolicy = resolveEffectiveTaskpackSandboxPolicy(options.manifest, {
+    workspaceRoot: options.repositoryRoot,
+    relativeTaskpackPath: options.relativeTaskpackPath,
+    policyProfile: 'local',
+    hostPolicy: options.hostPolicy,
+    env: options.env,
+  });
+  const negotiated = negotiateSandboxBackend(sandboxPolicy);
+  if (!negotiated.capabilities.includes('networkIsolation')) {
+    const manifestAllowed = options.manifest.spec.execution?.capabilities.allowUnisolatedWeb === true;
+    const hostAllowed = options.hostPolicy.allowUnisolatedWeb === true;
+    if (!(manifestAllowed && hostAllowed)) {
+      throw new TaskpackError(
+        'SANDBOX_CAPABILITY_INSUFFICIENT',
+        `spec.web requires a sandbox backend with networkIsolation capability; "${negotiated.backendId}" lacks networkIsolation and dual-key allowUnisolatedWeb unlock is not enabled`,
+        '/spec/web',
+      );
+    }
+  }
+}
+
 async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn): Promise<number> {
   const get = (key: string) => args.values.get(key)!;
   const dryRun = args.flags.has('dry-run');
   const allowPrivileged = args.flags.has('allow-privileged');
   const allowWorkflowWrites = args.flags.has('allow-workflow-writes');
+  const allowUnisolatedWeb = args.flags.has('allow-unisolated-web');
   const output = args.values.get('output');
   const scrubber = createCliScrubber();
   let localGateServer: LocalCommandGateServer | undefined;
@@ -993,6 +1028,7 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
       policyProfile: 'local',
       allowPrivileged,
       allowWorkflowWrites,
+      ...(allowUnisolatedWeb ? { allowUnisolatedWeb: true } : {}),
       allowedHostMounts,
     };
     const rawManifest = await loadDeclarativeTaskpack({
@@ -1384,6 +1420,8 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
     }
 
     const effectiveMcpDecls = manifest.spec.mcp?.servers ?? [];
+    const webEnabled = manifest.spec.web?.fetch?.enabled === true || manifest.spec.web?.search?.enabled === true;
+    const webReferencedEnvs = collectWebReferencedEnvNames(manifest.spec.web);
     const forbiddenCommandEnvNames = new Set<string>([
       ...Object.values(STANDARD_PI_PROVIDER_ENV),
       ...(activeCandidate !== undefined
@@ -1400,18 +1438,62 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
       DEFAULT_LOCAL_COMMAND_GATE_ENV,
       ...manifestSecretEnvs,
       ...collectMcpReferencedEnvNames(effectiveMcpDecls),
+      ...webReferencedEnvs,
     ]);
     trackedSourceTokenEnvNames = [...forbiddenCommandEnvNames];
 
-    if (!isAutoNoChange && effectiveMcpDecls.length > 0) {
-      const resolvedMcpConfigs = resolveExternalMcpConfigs({
-        declarations: effectiveMcpDecls,
-        runtimeEnv: process.env,
-        allowLoopbackHttp: allowManifestCustomBaseUrl,
-        scrubber,
-      });
-      if (resolvedMcpConfigs.length > 0) {
+    if (!isAutoNoChange && (effectiveMcpDecls.length > 0 || webEnabled)) {
+      if (webEnabled) {
+        assertLocalWebSandboxPosture({
+          manifest,
+          repositoryRoot: repoRoot,
+          relativeTaskpackPath,
+          hostPolicy,
+          env: process.env,
+        });
+        const protectedCredentialEnvs = new Set<string>([
+          ...(activeCandidate !== undefined
+            ? [
+                activeCandidate.providerEnvName,
+                ...(activeCandidate.sourceTokenEnvName !== undefined ? [activeCandidate.sourceTokenEnvName] : []),
+              ]
+            : []),
+          ...roleProviderEnvNames,
+          'LOOPWRIGHT_GATE_SIGNING_SECRET',
+          'LOOPWRIGHT_PUBLICATION_SIGNING_SECRET',
+          'LOOPWRIGHT_PUBLICATION_AUTH_TOKEN',
+          DEFAULT_LOCAL_COMMAND_GATE_ENV,
+        ]);
+        for (const webEnv of webReferencedEnvs) {
+          if (protectedCredentialEnvs.has(webEnv)) {
+            throw new TaskpackError(
+              'TASKPACK_HOST_BINDING_INVALID',
+              `spec.web.search.apiKeyEnv "${webEnv}" conflicts with host credential binding`,
+              '/spec/web/search/apiKeyEnv',
+            );
+          }
+        }
+      }
+      const resolvedMcpConfigs = effectiveMcpDecls.length > 0
+        ? resolveExternalMcpConfigs({
+            declarations: effectiveMcpDecls,
+            runtimeEnv: process.env,
+            allowLoopbackHttp: allowManifestCustomBaseUrl,
+            scrubber,
+          })
+        : [];
+      const inProcessServers: InProcessMcpServer[] = [];
+      if (webEnabled && manifest.spec.web !== undefined) {
+        inProcessServers.push(createWebMcpServer({
+          config: manifest.spec.web,
+          runtimeEnv: process.env,
+          scrub: text => scrubber.scrub(text),
+          usageReceiptPath: join(realRunRoot, `.lw-web-usage-${runId}.json`),
+        }));
+      }
+      if (resolvedMcpConfigs.length > 0 || inProcessServers.length > 0) {
         mcpRegistry = await HostMcpRegistry.connect(resolvedMcpConfigs, {
+          inProcessServers,
           untrustedRoots: [repoRoot],
           trustedPathEnv: process.env['PATH'],
           scrub: text => scrubber.scrub(text),

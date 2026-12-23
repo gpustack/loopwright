@@ -294,7 +294,7 @@ export function isAllowedWebDomain(rawHostname: string, allowedDomains: readonly
       Acceptance: `spec.upstreams[]` validates as a discriminated union supporting `git-file` (rejecting symlink/submodule, recording commit+blob SHA) and `http-page` (forbidding `monotonicSemver`, storing protected host-owned observed token sets for accurate old-vs-new diff staging); `spec.web` schema validates `fetch` (`allowedDomains`, caps) and `search` (`custom-http` contract) and rejects reserved `spec.mcp` server id `'web'`.
       Verify: `npm run build && npm run typecheck && node scripts/run-tests.mjs --pkg taskpack`
 
-- [ ] **T6 · Implement reserved in-process MCP server `web` (`mcp__web__fetch`, `mcp__web__search`) and wire across all execution entrypoints**
+- [x] **T6 · Implement reserved in-process MCP server `web` (`mcp__web__fetch`, `mcp__web__search`) and wire across all execution entrypoints**
       Blocked by: T2, T3, T4, T5 *(T3 serialization edge on `packages/cli/src/main.ts`; T2 serialization edge on `packages/evolution/src/`)*
       Owns: `packages/agent-pi/src/web-tools.ts`, `packages/agent-pi/src/external-mcp.ts`, `packages/agent-pi/test/web-tools.test.ts`, `packages/taskpack/src/turnkey.ts`, `packages/taskpack/test/turnkey.test.ts`, `packages/controller/src/controller.ts`, `packages/controller/src/step.ts`, `packages/cli/src/main.ts`, `packages/evolution/src/campaign.ts`, `packages/evolution/src/team-supervisor.ts`
       Gate: review
