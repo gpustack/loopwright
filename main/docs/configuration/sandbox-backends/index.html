@@ -609,6 +609,12 @@ Self-hosted Actions runners (where <code>RUNNER_ENVIRONMENT</code> is not <code>
 			</tr>
 	</tbody>
 </table>
+<h3 id="web-and-repair-posture">Web and repair posture</h3>
+<ul>
+<li><strong><code>spec.web</code> requirement</strong>: Enabling <code>spec.web</code> requires a sandbox backend declaring <code>networkIsolation</code> (<code>macos-seatbelt</code>, <code>linux-bwrap</code>, <code>linux-landlock</code>, or <code>docker</code>).</li>
+<li><strong><code>workflow_run</code> repair requirement</strong>: Running <code>spec.repairChain</code> on <code>workflow_run</code> requires <code>networkIsolation</code> with <code>networkMode != allow-outbound</code> so untrusted CI logs cannot drive exfiltration.</li>
+<li><strong><code>direct-dedicated</code> unlock</strong>: Under <code>direct-dedicated</code>, both <code>spec.web</code> and <code>workflow_run</code> repair fail closed (<code>SANDBOX_CAPABILITY_INSUFFICIENT</code>) unless <code>spec.execution.capabilities.allowUnisolatedWeb: true</code> is paired with host <code>allow-privileged-execution</code> and <code>allow-unisolated-web</code> (<code>--allow-privileged</code> and <code>--allow-unisolated-web</code>).</li>
+</ul>
 <h2 id="host-qualification">Host qualification</h2>
 <h3 id="live-observations">Live observations</h3>
 <p>Local fixture checks do not qualify a production host. Before relying on a backend in CI or production, verify the host OS/architecture (<code>darwin/arm64</code>, <code>linux/arm64</code>, <code>linux/x64</code>), installed sandbox binaries, and kernel user-namespace or Landlock support.</p>
@@ -641,6 +647,7 @@ Self-hosted Actions runners (where <code>RUNNER_ENVIRONMENT</code> is not <code>
       <ul>
         <li><a href="#network-modes">Network modes</a></li>
         <li><a href="#sandbox-capabilities">Sandbox capabilities</a></li>
+        <li><a href="#web-and-repair-posture">Web and repair posture</a></li>
       </ul>
     </li>
     <li><a href="#host-qualification">Host qualification</a>

@@ -95,7 +95,9 @@ Map each automated domain to explicit `spec.upstreams[]` entries, `spec.upstream
 | `github-release` | GitHub repositories publishing Releases | Set `allowPrerelease: false`; avoids archive or branch git tags |
 | `git-tag` | Repositories without Releases | Filter non-SemVer tags deterministically in `spec.preflight` |
 | `git-commit` | Path-scoped source synchronization | Set `watchedPaths`; Taskpack 2.0 wires `watchedPaths` into intake summaries and prompts |
+| `git-file` | Repository files on GitHub | Set `filePath` and optional `ref` + `extract`; stores snapshots in `<controlRoot>/observed/<id>.json` |
 | `http-json` | JSON catalogs, OCI registries, PyPI, npm | Use native `versionPath` selector and `monotonicSemver: true` (default) to block downgrades |
+| `http-page` | HTML tables, docs, RSS/Atom feeds | Set mandatory `extract` (`html-table` with `afterHeading`/`headerContains`/`columns`); SSRF DNS pinned |
 | `custom-table` | Repository-local version matrix | Keep source table outside `scope.writable` |
 
 Prefer `github-release` with `allowPrerelease: false` over `git-tag` whenever an upstream repository carries non-SemVer branch or archive tags. Sort non-prerelease `vX.Y.Z` releases by numeric SemVer tuple so older-branch patch releases never downgrade newer minor releases. For `http-json` feeds, configure `versionPath` and `monotonicSemver` natively instead of custom parser glue.
@@ -139,6 +141,7 @@ Configure `verification.localChecks` with `json-artifact.v1`, `json-keys-guard.v
 - **Inner sandboxes and host mounts**: Checks running inner OS sandboxes (such as macOS `sandbox-exec`) should opt into `allowCheckNetwork: true` under dual-key `allow-privileged-execution` to prevent nested Seatbelt `EPERM`. Checks requiring host sockets, files, or directories (such as `docker` / `docker buildx` over `/var/run/docker.sock`) declare `parameters.mounts: [{ source: /var/run/docker.sock, mode: rw }]` on the `command.v1` check plus workflow `allow-privileged-execution: 'true'` and `allow-host-mounts: /var/run/docker.sock`.
 - **Conditional rules and handoffs**: Split large instruction sets with conditional `{ path, when }` rules (`changedPaths`, `extensions`, `phases`, `failedChecks`, `failureCodes`) and use `spec.steps[].handoffs` (`markdown_heading`, `json_pointer`, `full`) in multi-step DAGs to bound prompt size.
 - **Baseline conflict alignment**: Enable `spec.baselineAlignment: { policy: extract-context }` (or `fail-fast`) for comment-revised PRs or detached `source_revision` preflight commits to detect 3-way conflicts in an isolated object store before spending model turns.
+- **Opt-in web verification (`spec.web`)**: Enable `mcp__web__fetch` (domain-allowlisted) and `mcp__web__search` (`custom-http` contract) only when author roles must verify linked release notes; reviewer roles stay offline by default, and sandboxes require `networkIsolation` unless dual-key `allowUnisolatedWeb` is unlocked.
 
 ## Stage 4: Workflow governance
 
@@ -233,6 +236,7 @@ Use `mode: auto` in `.github/workflows/loopwright.yml` so Loopwright dispatches 
 Follow four operational rules when authoring `.github/workflows/loopwright.yml`:
 
 - **Suite matrix and comment routing**: For multi-domain repositories, run a `resolve-domains` job with `suite-path: .auto-sync/suite.yaml` and `resolve-suite-only: 'true'` to emit `outputs.matrix` (verifying PR ownership and blocking cross-fork comments automatically), then pass `suite-path` and `domain: ${{ matrix.domainId }}` in each matrix job.
+- **Composable triggers, handoffs, and repair**: Use `spec.triggers.events[]` (`pull_request.merged`, `tag.pushed`, `workflow_run.completed`), `spec.outputs.slices` + Suite `spec.handoffs[]` (`handoff-matrix` or `workflow-dispatch` passing `loopwright_chain` into downstream `run-name`), and bounded host-derived `spec.repairChain` (requires `Actions` App permission approval and `networkIsolation` unless dual-key `allowUnisolatedWeb` is unlocked).
 - **Staggered schedule parity**: When one workflow file carries staggered per-domain crons in `on.schedule`, mirror those cron strings in `suite.yaml` `domains[].schedules` and verify exact set parity in CI; omit `schedules` when domains share one cron or use separate trigger workflows.
 - **Revise checkout**: Check out `refs/heads/main` with `fetch-depth: 0` and `persist-credentials: false`. Fetch `+refs/pull/<number>/head` into `.git/objects` without checking it out so `/auto-sync revise` can materialize the PR head commit.
 - **Action auth and diagnostics**: Prefer `github-app-id` and `github-app-private-key` (or explicit `with: github-token:`), enable `allow-privileged-execution: 'true'` or `allow-workflow-writes: 'true'` only when needed, and preserve `Run Health` (`run-eval.json`) diagnostics in step summaries or uploaded artifacts.
@@ -289,11 +293,11 @@ When Stage 1 selects Mode 2, keep `registry.yaml` and `controller.yaml` outside 
 When Stage 1 selects Mode 3, keep campaign state (`--state`) strictly outside `--repo` and bind every mutable region to `evolve-block-guard.v1`:
 
 1. Fetch the Mode 3 Markdown guides linked from `llms.txt` (`Evolutionary Campaign`, `Evolution Campaign`, `Taskpack`, and `CLI`) before authoring schemas.
-2. Confirm guarded `EVOLVE-BLOCK` source files (`allowedBlockIds`, `maxBlockBytes`), hardware `target.matrix` cell (`accelerator`, `isolationMode`, `driverConstraint`, Stage A static audit bounds), and held-out `benchmark-gate.v1` workloads plus `runner relay|worker` topology one question at a time.
-3. Confirm search `stages` (`single-target` or `specialist-then-portfolio`), `population` islands and `nicheAxes`, multi-objective `objectives`, `budgets`, optional read-only `teamEvolution`, `export` format (`dir` or `oci-layout`), and required secrets (`LOOPWRIGHT_PROVIDER_TOKEN`, `LOOPWRIGHT_BENCHMARK_GATE_URL`, `LOOPWRIGHT_GATE_SIGNING_SECRET`).
+2. Confirm guarded `EVOLVE-BLOCK` source files (`allowedBlockIds`, `maxBlockBytes`), `evaluationMode` (`host-execution` default, or `benchmark-gate` with hardware `target.matrix` cell and external `benchmark-gate.v1` endpoint), one question at a time.
+3. Confirm search `stages` (`single-target` or `specialist-then-portfolio`), `population` islands and `nicheAxes`, multi-objective `objectives`, `budgets`, optional read-only `teamEvolution`, `export` format (`dir` or `oci-layout`), and required secrets (`LOOPWRIGHT_PROVIDER_TOKEN`, plus `LOOPWRIGHT_BENCHMARK_GATE_URL` and `LOOPWRIGHT_GATE_SIGNING_SECRET` for `benchmark-gate`).
 4. Confirm the Stage 5 summary table before writing `.loopwright/taskpack.yaml` and `.loopwright/campaign.yaml`.
 5. Validate offline with `loopwright evolve check --campaign .loopwright/campaign.yaml --repo . --json`.
-6. Qualify locally with a loopback `runner relay` + `runner worker` (`probeMode: synthetic_fixture`, `--allow-synthetic-probe`) before running against live physical hardware (`loopwright evolve run|resume|status|inspect|export`).
+6. Qualify locally with `evaluationMode: host-execution` (or an external loopback `benchmark-gate.v1` fixture with `--allow-synthetic-probe`) before running production campaigns (`loopwright evolve run|resume|status|inspect|summary|export`).
 
 ---
 

@@ -395,9 +395,9 @@
       <article>
         
   <h1 id="evolutionary-campaign">Evolutionary Campaign</h1>
-<p>Evolutionary campaign mode coordinates bounded multi-generation optimization over mutable <code>EVOLVE-BLOCK</code> source regions, isolated child <code>LocalRunStore</code> runs, and hardware-verified <code>benchmark-gate.v1</code> receipts. Loopwright maintains a fenced <code>campaign.sqlite</code> Pareto archive and exports signed <code>evolution-bundle.v1</code> packages without delegating verification authority to models.</p>
-<p>For single-run repository automation, follow <a href="/loopwright/main/docs/walkthroughs/declarative-taskpack/">Declarative Taskpack</a>
-. For manual out-of-repo controller governance, follow <a href="/loopwright/main/docs/walkthroughs/managed-controller/">Managed Controller</a>
+<p>Evolutionary campaign mode coordinates bounded multi-generation optimization over mutable <code>EVOLVE-BLOCK</code> source regions and isolated child <code>LocalRunStore</code> runs. By default, <code>evaluationMode</code> uses <code>host-execution</code> (<code>targetCellId</code> optional); opt into <code>benchmark-gate</code> to require a hardware <code>targetCellId</code> and external <code>benchmark-gate.v1</code> receipts.</p>
+<p>Loopwright maintains a fenced <code>campaign.sqlite</code> Pareto archive and exports signed <code>evolution-bundle.v1</code> packages without delegating verification authority to models. For single-run repository automation, follow <a href="/loopwright/main/docs/walkthroughs/declarative-taskpack/">Declarative Taskpack</a>
+; for manual controller governance, follow <a href="/loopwright/main/docs/walkthroughs/managed-controller/">Managed Controller</a>
 .</p>
 <h2 id="contents">Contents</h2>
 <ul>
@@ -411,17 +411,13 @@
 </li>
 <li><a href="#step-3-author-campaign">Step 3: Author campaign</a>
 </li>
-<li><a href="#step-4-start-runner">Step 4: Start runner</a>
+<li><a href="#step-4-configure-evaluator">Step 4: Configure evaluator</a>
 </li>
 <li><a href="#step-5-run-and-export">Step 5: Run and export</a>
 </li>
 </ul>
 <h2 id="overview">Overview</h2>
-<p><span class="diagram-scroll"><img src="/loopwright/main/docs/assets/diagrams/hardware-relay-flow.svg" alt="Hardware relay and outbound worker topology" decoding="async"></span></p>
-<!-- flowchart LR
-  Control["Zone 1: Control Plane (CLI or GitHub Actions, Outbound HTTPS)"] -> DMZ["Zone 2: Relay DMZ (HTTPS Gate, HMAC Auth, Lease Fence, CAS)"] -> Firewall["Cluster Firewall (Zero Inbound Ports)"] -> Worker["Zone 3: Private GPU Cluster (Outbound Pull)"] -> Sandbox["Offline Zero-Network Docker (Stage A Build + Stage B Bench)"] -> Receipt["Signed Verdict Receipt"]
--->
-<p>Evolutionary campaign mode separates candidate authoring from blind hardware evaluation across three zones:</p>
+<p>Evolutionary campaign mode separates candidate authoring from independent verification across four invariants:</p>
 <table>
 	<thead>
 			<tr>
@@ -437,14 +433,14 @@
 					<td>Outside bytes must match baseline SHA-256 exactly</td>
 			</tr>
 			<tr>
-					<td>Hardware contract</td>
-					<td><code>target.matrix[].hardware</code> and <code>benchmark-gate.v1</code></td>
-					<td>Stage A static audit blocks forbidden symbols and excess spills</td>
+					<td>Evaluation contract</td>
+					<td><code>evaluationMode</code> (<code>host-execution</code> or <code>benchmark-gate</code>)</td>
+					<td>Host checks or signed <code>benchmark-gate.v1</code> verdicts verify every candidate</td>
 			</tr>
 			<tr>
-					<td>Blind evaluation</td>
-					<td>Outbound <code>runner relay</code> and <code>runner worker</code></td>
-					<td>Zero inbound GPU cluster ports; offline Stage B holdout data</td>
+					<td>Hardware contract</td>
+					<td>Optional <code>target.matrix[].hardware</code> and <code>benchmark-gate.v1</code></td>
+					<td>Optional external endpoint enforces static audit and holdout thresholds</td>
 			</tr>
 			<tr>
 					<td>Archive and export</td>
@@ -457,7 +453,7 @@
 <p>To configure an evolutionary campaign through an interview-first flow before writing YAML files, paste this prompt into your coding agent inside the target repository:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>text</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
-  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">Read https://docs.gpustack.ai/loopwright/llms.txt and its Bootstrap Interview Reference (https://docs.gpustack.ai/loopwright/references/bootstrap-interview.md). Inspect this repository first WITHOUT editing any files yet, then follow Evolutionary campaign mode (Mode 3) to interview me one question at a time with repository-grounded defaults on EVOLVE-BLOCK guarded files, target hardware cell and Stage A static audit limits, held-out benchmark-gate.v1 workloads and runner relay/worker topology, objectives, island/niche budgets, optional teamEvolution, and bundle export. Wait for my approval on the design summary before generating .loopwright/taskpack.yaml and .loopwright/campaign.yaml and validating with loopwright evolve check.</span></span></code></pre></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">Read https://docs.gpustack.ai/loopwright/llms.txt and its Bootstrap Interview Reference (https://docs.gpustack.ai/loopwright/references/bootstrap-interview.md). Inspect this repository first WITHOUT editing any files yet, then follow Evolutionary campaign mode (Mode 3) to interview me one question at a time with repository-grounded defaults on EVOLVE-BLOCK guarded files, evaluationMode (host-execution or optional benchmark-gate with target hardware cell), objectives, island/niche budgets, optional teamEvolution, and bundle export. Wait for my approval on the design summary before generating .loopwright/taskpack.yaml and .loopwright/campaign.yaml and validating with loopwright evolve check.</span></span></code></pre></div>
 </div>
 <h2 id="step-1-mark-evolve-blocks">Step 1: Mark evolve blocks</h2>
 <p>Wrap only editable spans in guarded source files with matching <code>EVOLVE-BLOCK-START: &lt;id&gt;</code> and <code>EVOLVE-BLOCK-END: &lt;id&gt;</code> comments (<code>//</code>, <code>#</code>, or <code>/* */</code>):</p>
@@ -558,6 +554,7 @@
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">flash-decode-sm90a</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">taskpack</span><span class="p">:</span><span class="w"> </span><span class="l">.loopwright/taskpack.yaml</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">evaluationMode</span><span class="p">:</span><span class="w"> </span><span class="l">benchmark-gate</span><span class="w"> </span><span class="c"># Optional</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">targetCellId</span><span class="p">:</span><span class="w"> </span><span class="l">cuda-h100-whole</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">tracks</span><span class="p">:</span><span class="w"> </span><span class="c"># Optional</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="l">triton</span><span class="w">
@@ -600,25 +597,24 @@
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">format</span><span class="p">:</span><span class="w"> </span><span class="l">oci-layout</span><span class="w"> </span><span class="c"># Optional</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">outputDir</span><span class="p">:</span><span class="w"> </span><span class="l">.loopwright-out/bundles/flash-decode-sm90a</span></span></span></code></pre></div>
 </div>
-<p>Validate both manifests and guarded files offline before starting any worker:</p>
+<p>Validate both manifests and guarded files offline before starting a campaign:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>sh</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-sh" data-lang="sh"><span class="line"><span class="cl">loopwright evolve check --campaign .loopwright/campaign.yaml --repo . --json</span></span></code></pre></div>
 </div>
-<h2 id="step-4-start-runner">Step 4: Start runner</h2>
-<p>Start the relay in a reachable DMZ or loopback host, then start outbound workers on private GPU hosts:</p>
-<div class="code-block">
-  <div class="code-toolbar"><span>sh</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
-  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-sh" data-lang="sh"><span class="line"><span class="cl">loopwright runner relay --config <span class="s2">&#34;</span><span class="nv">$HOME</span><span class="s2">/loopwright-ops/relay.yaml&#34;</span> --json
-</span></span><span class="line"><span class="cl">loopwright runner worker --config <span class="s2">&#34;</span><span class="nv">$HOME</span><span class="s2">/loopwright-ops/worker.yaml&#34;</span> --json</span></span></code></pre></div>
-</div>
-<p>For offline smoke tests without GPUs, set <code>probeMode: synthetic_fixture</code> on the worker and pass <code>--allow-synthetic-probe</code> to <code>evolve run</code>. Omit <code>--allow-synthetic-probe</code> on real hardware so synthetic receipts fail closed (<code>HARDWARE_PROVENANCE_MISMATCH</code>).</p>
+<h2 id="step-4-configure-evaluator">Step 4: Configure evaluator</h2>
+<p>Choose one evaluation mode for <code>spec.evaluationMode</code>:</p>
+<ul>
+<li><strong><code>host-execution</code> (default)</strong>: Runs local <code>command.v1</code> checks directly on the host with <code>spec.targetCellId</code> optional and no external <code>benchmark-gate.v1</code> endpoint required.</li>
+<li><strong><code>benchmark-gate</code> (opt-in)</strong>: Requires a hardware <code>spec.targetCellId</code> plus a matching <code>benchmark-gate.v1</code> <code>externalGate</code>, submitting candidates to your external HMAC-signed HTTPS or loopback endpoint (<code>LOOPWRIGHT_BENCHMARK_GATE_URL</code> and <code>LOOPWRIGHT_GATE_SIGNING_SECRET</code>). The pre-1.0 <code>@loopwright/hardware-runner</code> package and <code>loopwright runner relay|worker</code> commands are removed.</li>
+</ul>
+<p>For synthetic benchmark fixtures without live hardware, pass <code>--allow-synthetic-probe</code> to <code>evolve run</code>. Omit <code>--allow-synthetic-probe</code> on real hardware so synthetic receipts fail closed (<code>HARDWARE_PROVENANCE_MISMATCH</code>).</p>
 <h2 id="step-5-run-and-export">Step 5: Run and export</h2>
 <p>Export required secrets and point <code>--state</code> strictly outside <code>--repo</code>:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>sh</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-sh" data-lang="sh"><span class="line"><span class="cl"><span class="nb">export</span> <span class="nv">LOOPWRIGHT_PROVIDER_TOKEN</span><span class="o">=</span><span class="s2">&#34;&lt;provider-token&gt;&#34;</span>
-</span></span><span class="line"><span class="cl"><span class="nb">export</span> <span class="nv">LOOPWRIGHT_BENCHMARK_GATE_URL</span><span class="o">=</span><span class="s2">&#34;https://relay.example.internal/v1/benchmark/jobs&#34;</span>
+</span></span><span class="line"><span class="cl"><span class="nb">export</span> <span class="nv">LOOPWRIGHT_BENCHMARK_GATE_URL</span><span class="o">=</span><span class="s2">&#34;https://gate.example.internal/v1/benchmark/jobs&#34;</span>
 </span></span><span class="line"><span class="cl"><span class="nb">export</span> <span class="nv">LOOPWRIGHT_GATE_SIGNING_SECRET</span><span class="o">=</span><span class="s2">&#34;&lt;hmac-secret&gt;&#34;</span>
 </span></span><span class="line"><span class="cl">
 </span></span><span class="line"><span class="cl">loopwright evolve run --campaign .loopwright/campaign.yaml --state <span class="s2">&#34;</span><span class="nv">$HOME</span><span class="s2">/evo-state/flash-decode&#34;</span> --repo . --json</span></span></code></pre></div>
@@ -636,7 +632,7 @@
       <h2>See also</h2>
       <ul class="related-pages"><li><a href="/loopwright/main/docs/configuration/evolution-campaign/">Evolution Campaign</a>
  (<code>EvolutionCampaign</code> schema and bundle contract)</li><li><a href="/loopwright/main/docs/operations/cli/#evolution-campaigns">CLI</a>
- (<code>runner</code> and <code>evolve</code> subcommands)</li><li><a href="/loopwright/main/docs/configuration/taskpack/">Taskpack</a>
+ (<code>evolve</code> subcommands and exit codes)</li><li><a href="/loopwright/main/docs/configuration/taskpack/">Taskpack</a>
  (<code>evolve-block-guard.v1</code> and <code>benchmark-gate.v1</code> declarations)</li></ul>
     </section><section class="next-page">
         <h2>Next</h2>
@@ -657,7 +653,7 @@
     <li><a href="#step-1-mark-evolve-blocks">Step 1: Mark evolve blocks</a></li>
     <li><a href="#step-2-author-taskpack">Step 2: Author taskpack</a></li>
     <li><a href="#step-3-author-campaign">Step 3: Author campaign</a></li>
-    <li><a href="#step-4-start-runner">Step 4: Start runner</a></li>
+    <li><a href="#step-4-configure-evaluator">Step 4: Configure evaluator</a></li>
     <li><a href="#step-5-run-and-export">Step 5: Run and export</a></li>
   </ul>
 </nav>

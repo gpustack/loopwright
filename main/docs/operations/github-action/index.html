@@ -454,7 +454,7 @@
 <ul>
 <li><strong>Mode <code>auto</code></strong>: Runs preflight or upstream discovery, dispatches <code>candidate</code> on changes, or settles <code>no-change</code> without model calls.</li>
 <li><strong>Suite matrix</strong>: Pass <code>suite-path</code> with <code>resolve-suite-only: 'true'</code> to emit <code>outputs.matrix</code>, then run each job with <code>domain</code>.</li>
-<li><strong>Dual-key authority</strong>: Privileged capabilities require <code>allow-privileged-execution: 'true'</code>; workflow edits require <code>allow-workflow-writes: 'true'</code>; host mounts require <code>allow-host-mounts</code>.</li>
+<li><strong>Dual-key authority</strong>: Privileged capabilities require <code>allow-privileged-execution: 'true'</code>; workflow edits require <code>allow-workflow-writes: 'true'</code>; unisolated <code>spec.web</code> or <code>workflow_run</code> repair requires <code>allow-unisolated-web: 'true'</code> plus <code>allow-privileged-execution: 'true'</code>; host mounts require <code>allow-host-mounts</code>.</li>
 <li><strong>Provider</strong>: Set the token environment variable expected by the model selected in <code>spec.models</code>.</li>
 <li><strong>Runtime</strong>: The Action provisions Node.js <code>26</code> and builds the workspace if its entrypoint is absent.</li>
 </ul>
@@ -493,9 +493,14 @@
 <p>Pass <code>base-revision</code> (for example <code>HEAD</code> or a resolved branch SHA) when re-running older scheduled or dispatched events against current <code>main</code>. Workflows adopting <code>base-revision</code> can drop local stale-event guards so re-runs succeed against current <code>main</code>.</p>
 <p>On trigger events (<code>schedule</code>, <code>workflow_dispatch</code>, <code>repository_dispatch</code>, <code>release</code>), intake verifies workspace <code>HEAD</code> matches <code>base-revision</code> (or <code>source-revision</code>) before API, preflight, or model calls. Mismatches fail fast with <code>TARGET_MISMATCH</code>.</p>
 <p>Pass <code>source-revision</code> when preflight stages writable files onto a commit separate from <code>base-revision</code> (or <code>GITHUB_SHA</code> when unset). Uncertain external outcomes stay <code>unknown</code> and are never retried silently.</p>
-<p>Memory finalization follows <code>spec.memory.apply</code> (<code>separate-pull-request</code>, <code>inline-with-candidate</code>, <code>local-only</code>, or <code>disabled</code>) without blocking primary task completion. On GitHub-hosted runners (<code>RUNNER_ENVIRONMENT=github-hosted</code>), an omitted <code>spec.sandbox</code> selects <code>direct-dedicated</code>; self-hosted runners negotiate host OS sandboxes instead (see <a href="/loopwright/main/docs/configuration/sandbox-backends/">Sandbox Backends</a>
+<p>Memory finalization follows <code>spec.memory.apply</code> (<code>separate-pull-request</code>, <code>inline-with-candidate</code>, <code>local-only</code>, or <code>disabled</code>) without blocking primary task completion. On GitHub-hosted runners (<code>RUNNER_ENVIRONMENT=github-hosted</code>), an omitted <code>spec.sandbox</code> selects <code>direct-dedicated</code>, which blocks <code>spec.web</code> and <code>workflow_run</code> <code>repairChain</code> unless <code>allow-unisolated-web: 'true'</code> is explicitly unlocked (see <a href="/loopwright/main/docs/configuration/sandbox-backends/#web-and-repair-posture">Sandbox Backends</a>
 ).</p>
 <p>Protected paths override writable paths. <code>.github/workflows/**</code> stays write-protected unless both <code>allowWorkflowWrites: true</code> and <code>allow-workflow-writes: 'true'</code> are set.</p>
+<h3 id="handoffs-and-repair-chains">Handoffs and repair chains</h3>
+<ul>
+<li><strong>Suite handoffs (<code>pull_request.merged</code>)</strong>: Evaluates <code>spec.outputs.slices</code> against merged files. <code>mode: matrix-output</code> emits <code>outputs.handoff-matrix</code>; <code>mode: workflow-dispatch</code> dispatches the target workflow with <code>loopwright_chain</code> via <code>dispatch_workflow</code> App tokens or <code>github-token</code> (requiring downstream <code>run-name</code> or <code>display_title</code> to carry the chain marker).</li>
+<li><strong>Bounded <code>repairChain</code> (<code>workflow_run.completed</code>)</strong>: Streams failed job logs across 302 redirects (stripping <code>Authorization</code>), derives <code>&lt;branchPrefix&gt;&lt;chainId&gt;/&lt;attempt&gt;</code> and <code>Loopwright-*</code> commit trailers host-side, rejects agent-written chain fields in <code>proposal.json</code>, supersedes open PRs on rerun success, and emits <code>breakout-request.v1.json</code> on <code>REPAIR_CHAIN_EXHAUSTED</code>.</li>
+</ul>
 <h2 id="secrets-and-environment">Secrets and environment</h2>
 <p>Pass <code>github-token</code>, or pass <code>github-app-id</code> and <code>github-app-private-key</code> to mint an installation token. Precedence is explicit <code>github-token</code> &gt; App credentials &gt; ambient <code>GITHUB_TOKEN</code> (<code>GH_TOKEN</code> is not the Action fallback).</p>
 <table>
@@ -586,6 +591,11 @@
 					<td>Dual-key <code>.github/workflows/**</code> write unlock and host mount allowlist</td>
 			</tr>
 			<tr>
+					<td><code>allow-unisolated-web</code></td>
+					<td><code>false</code></td>
+					<td>Dual-key unlock for <code>spec.web</code> or <code>workflow_run</code> repair without <code>networkIsolation</code></td>
+			</tr>
+			<tr>
 					<td><code>provider</code>, <code>model</code>, <code>thinking</code>, <code>api</code>, <code>base-url</code></td>
 					<td>Taskpack model pool</td>
 					<td>Model, reasoning level, wire API, and gateway overrides</td>
@@ -632,13 +642,18 @@
 					<td><code>matrix</code></td>
 					<td>Deterministic JSON matrix (<code>{ include: [...] }</code>) when <code>suite-path</code> resolves</td>
 			</tr>
+			<tr>
+					<td><code>handoff-matrix</code></td>
+					<td>Deterministic JSON matrix (<code>{ include: [...] }</code>) for <code>matrix-output</code> Suite handoffs</td>
+			</tr>
 	</tbody>
 </table>
 <p>Extended formats (<code>json</code>, <code>github-step-summary</code>, <code>markdown</code>, <code>text</code>) append a sanitized <code>Run Health</code> (<code>RunEval</code>) section with <code>toolRepeats</code>, <code>pingPong</code>, <code>repairConvergence</code>, and <code>autoApplied: false</code> hints. Missing cost is unknown, not zero.</p>
 <h2 id="triggers">Triggers</h2>
-<p>Intake enforces <code>spec.triggers</code> strictly before <code>spec.preflight</code> or execution. Omitted or disabled triggers reject <code>schedule</code>, <code>workflow_dispatch</code>, <code>release</code>, <code>repository_dispatch</code>, and comment events fail-closed.</p>
-<p>Install a workflow in each consumer repository. For centralized webhook intake and token brokering, see <a href="/loopwright/main/docs/operations/github-app/">GitHub App</a>
-.</p>
+<p>Intake enforces <code>spec.triggers</code> strictly before <code>spec.preflight</code> or execution. Omitted or disabled triggers reject <code>schedule</code>, <code>workflow_dispatch</code>, <code>release</code>, <code>repository_dispatch</code>, <code>pull_request</code>, <code>push</code>, <code>workflow_run</code>, and comment events fail-closed.</p>
+<p>Composable <code>spec.triggers.events[]</code> matchers evaluate <code>pull_request.merged</code> (using <code>merge_commit_sha</code> and <code>&lt;= 3000</code> files), <code>tag.pushed</code> (ignoring <code>deleted: true</code>), and <code>workflow_run.completed</code> (exact <code>.github/workflows/*.yml|yaml</code> paths, non-fork events, same-repo <code>head_repository</code>, and <code>workflow_run.head_sha</code> base consistency).</p>
+<p>Using a GitHub App installation token (<code>github-app-id</code> / <code>github-app-private-key</code>) ensures candidate and repair PRs trigger <code>pull_request</code> CI checks; <code>workflow-dispatch</code> handoffs and <code>workflow_run</code> log staging require <code>Actions</code> read/write App permissions (see <a href="/loopwright/main/docs/operations/github-app/">GitHub App</a>
+).</p>
 <nav class="reading-footer" aria-label="Further reading">
     <section>
       <h2>See also</h2>
@@ -661,7 +676,11 @@
   <ul>
     <li><a href="#contents">Contents</a></li>
     <li><a href="#workflow">Workflow</a></li>
-    <li><a href="#execution-and-publication">Execution and publication</a></li>
+    <li><a href="#execution-and-publication">Execution and publication</a>
+      <ul>
+        <li><a href="#handoffs-and-repair-chains">Handoffs and repair chains</a></li>
+      </ul>
+    </li>
     <li><a href="#secrets-and-environment">Secrets and environment</a></li>
     <li><a href="#core-inputs">Core inputs</a></li>
     <li><a href="#outputs">Outputs</a></li>

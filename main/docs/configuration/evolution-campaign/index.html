@@ -395,7 +395,7 @@
       <article>
         
   <h1 id="evolution-campaign">Evolution Campaign</h1>
-<p><code>EvolutionCampaign</code> (<code>&lt;= 64 KiB</code>) defines a bounded multi-generation search over a repository <code>Taskpack</code>, an isolated <code>campaign.sqlite</code> Pareto archive, and signed <code>evolution-bundle.v1</code> exports. Loopwright binds each candidate to an isolated child <code>LocalRunStore</code> and never lets models self-certify hardware results.</p>
+<p><code>EvolutionCampaign</code> (<code>&lt;= 64 KiB</code>) defines a bounded multi-generation search over a repository <code>Taskpack</code>, an isolated <code>campaign.sqlite</code> Pareto archive, and signed <code>evolution-bundle.v1</code> exports. Loopwright binds each candidate to an isolated child <code>LocalRunStore</code>, defaults <code>evaluationMode</code> to <code>host-execution</code>, and never lets models self-certify results.</p>
 <p>For an end-to-end setup walkthrough, follow <a href="/loopwright/main/docs/walkthroughs/evolutionary-campaign/">Evolutionary Campaign</a>
 . For <code>TaskContract</code> hardware target cells and threshold rules, see <a href="/loopwright/main/docs/configuration/task-contract/#hardware-target-cells">Task Contract</a>
 .</p>
@@ -421,6 +421,7 @@
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">flash-decode-sm90a</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">taskpack</span><span class="p">:</span><span class="w"> </span><span class="l">.loopwright/taskpack.yaml</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">evaluationMode</span><span class="p">:</span><span class="w"> </span><span class="l">benchmark-gate</span><span class="w"> </span><span class="c"># Optional</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">targetCellId</span><span class="p">:</span><span class="w"> </span><span class="l">cuda-h100-whole</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">tracks</span><span class="p">:</span><span class="w"> </span><span class="c"># Optional</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="l">triton</span><span class="w">
@@ -494,7 +495,7 @@
 <h2 id="stages-and-population">Stages and population</h2>
 <p>Campaigns optimize either one target workload (<code>single-target</code>) or bucket-specialized kernels merged into a verified dispatcher (<code>specialist-then-portfolio</code>):</p>
 <ul>
-<li><strong>Taskpack &amp; cell binding</strong>: <code>spec.taskpack</code> must point to a repository taskpack whose <code>target.matrix</code> declares <code>spec.targetCellId</code>.</li>
+<li><strong>Taskpack &amp; evaluation mode</strong>: <code>spec.taskpack</code> points to a repository taskpack. Default <code>evaluationMode: host-execution</code> evaluates candidates locally with <code>spec.targetCellId</code> optional, whereas opt-in <code>evaluationMode: benchmark-gate</code> requires a hardware <code>spec.targetCellId</code> and <code>benchmark-gate.v1</code> externalGate (replacing the removed pre-1.0 <code>@loopwright/hardware-runner</code> and <code>loopwright runner relay|worker</code> commands).</li>
 <li><strong>Holdout isolation</strong>: In <code>specialist-then-portfolio</code>, <code>portfolioHeldOutWorkloadId</code> must differ from every specialist <code>heldOutWorkloadId</code> and never enters specialist prompts.</li>
 <li><strong>Ring-topology islands</strong>: <code>1..16</code> islands maintain independent MAP-Elites archives and migrate rank-1 elites clockwise every <code>migrationIntervalGenerations</code>.</li>
 <li><strong>Niche projection</strong>: <code>1..4</code> <code>nicheAxes[]</code> (<code>enum</code> or <code>numeric_bins</code>) map observed metrics or hardware diagnostics into discrete cells.</li>
@@ -557,11 +558,11 @@
       <ul class="related-pages"><li><a href="/loopwright/main/docs/walkthroughs/evolutionary-campaign/">Evolutionary Campaign</a>
  (end-to-end setup and <code>loopwright evolve</code> walkthrough)</li><li><a href="/loopwright/main/docs/configuration/task-contract/#hardware-target-cells">Task Contract</a>
  (hardware target cells, thresholds, and provenance)</li><li><a href="/loopwright/main/docs/operations/cli/#evolution-campaigns">CLI</a>
- (<code>runner</code> and <code>evolve</code> subcommands)</li></ul>
+ (<code>evolve</code> subcommands and exit codes)</li></ul>
     </section><section class="next-page">
         <h2>Next</h2>
         <div><a href="/loopwright/main/docs/walkthroughs/evolutionary-campaign/">Evolutionary Campaign</a>
- — mark <code>EVOLVE-BLOCK</code> spans, run a hardware relay, and export signed bundles.</div>
+ — mark <code>EVOLVE-BLOCK</code> spans, configure an evaluator, and export signed bundles.</div>
       </section></nav>
 
       </article>
