@@ -121,7 +121,7 @@ npm run site                           # Stage references, build Hugo site, veri
 | Interactive agent interview protocol for Mode 1, Mode 2, and Mode 3 repository onboarding | Reference | [Bootstrap Interview Reference](../../../docs/references/bootstrap-interview.md) |
 | Exhaustive `Taskpack`, `TaskpackSuite`, `TaskContract`, `AttemptReceipt`, and `EvolutionCampaign` bounds | Reference | [Taskpack and Contract Reference](../../../docs/references/taskpack-and-contract-schema.md) |
 | Exhaustive `TrustedRegistry`, `ControllerConfig`, `DecisionPolicy`, and `AdvisoryDecisionPort` tables | Reference | [Controller and Registry Reference](../../../docs/references/controller-and-registry-schema.md) |
-| Exhaustive 44 `action.yml` inputs, 21 CLI subcommand actions, exit codes, and `GitHubAppConfig` bounds | Reference | [CLI and Action Reference](../../../docs/references/cli-and-action-reference.md) |
+| Exhaustive 46 `action.yml` inputs, 21 CLI subcommand actions, exit codes, and `GitHubAppConfig` bounds | Reference | [CLI and Action Reference](../../../docs/references/cli-and-action-reference.md) |
 | `StepYield` JSON schema, lease diagnostics, exit codes, and verified `node -e` overlay-apply script | Reference | [Coding Agent Protocol Reference](../../../docs/references/coding-agent-protocol.md) |
 | Repository build, test, lint, site commands, and contributor workflow | Contribute | [Development](../../../docs/development.md) |
 | Package layer boundaries, security invariants, and workspace internals | Contribute | [Internals](../../../docs/contribute/internals.md) |

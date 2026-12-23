@@ -21,13 +21,18 @@ Create a GitHub App in your personal [Developer settings](https://github.com/set
 | Contents | Read and write |
 | Pull requests | Read and write |
 | Issues | Read and write |
+| Actions | Read-only (`read_actions`) or Read and write (`dispatch_workflow` handoffs) |
 | Metadata | Read-only |
 | Webhooks | Inactive for Action mode; active for `app-serve` |
-| Events | For `app-serve`: Issue comment, Pull request review, Release |
+| Events | For `app-serve`: Issue comment, Pull request, Push, Workflow run, Release |
 | App secrets | Repository or organization secrets: `LOOPWRIGHT_APP_ID`, `LOOPWRIGHT_APP_PRIVATE_KEY` |
 | Webhook secret | `LOOPWRIGHT_WEBHOOK_SECRET` when `app-serve` is enabled |
 
 Use `actions/create-github-app-token@v1` with `gpustack/loopwright@main` in the [consumer workflow](github-action.md). Supply the App webhook secret and private key in the trusted daemon environment when `app-serve` is enabled.
+
+### App permission migration
+
+Adding `Actions: Read-only` (required for `workflow_run` log staging via `read_actions`) or `Actions: Read and write` (required for `workflow-dispatch` suite handoffs via `dispatch_workflow`) to an existing GitHub App requires an organization or repository owner to review and approve the permission update on every existing installation before tokens gain `actions` scope.
 
 ## Admission and permissions
 
@@ -39,7 +44,11 @@ Use `actions/create-github-app-token@v1` with `gpustack/loopwright@main` in the 
 
 Subscribe only to the event types used by your taskpack. Comment commands require authorized actors. The receiver verifies `X-Hub-Signature-256` over raw request bytes with HMAC-SHA256 and fails closed on mismatches or conflicting delivery IDs.
 
-Installation tokens are restricted to one repository. The `read_only` profile grants contents and metadata read; `publish_pull_request` grants contents and pull requests write plus metadata read.
+Installation tokens are restricted to one repository across four fixed broker profiles:
+
+- **`read_only` / `publish_pull_request`**: `read_only` grants `contents: read` and `metadata: read`; `publish_pull_request` grants `contents: write`, `pull_requests: write`, and `metadata: read`.
+- **`read_actions` / `dispatch_workflow`**: `read_actions` grants `actions: read` and `metadata: read`; `dispatch_workflow` grants `actions: write` and `metadata: read`.
+- **Profile isolation**: `InstallationTokenBroker` rejects combining `actions: write` with `contents: write` or `pull_requests: write` in the same token (`TOKEN_SCOPE_VIOLATION`).
 
 ## GitHubAppConfig
 
@@ -88,6 +97,9 @@ With `spec.suitePath`, one verified `X-GitHub-Delivery` fans out across matching
 | Event | Trigger surface | Admission rule |
 | --- | --- | --- |
 | `release` | Published upstream release | Enabled via `spec.triggers.releasePublished` |
+| `pull_request` | Merged same-repo pull request | Matches `pull_request.merged` in `spec.triggers.events` |
+| `push` | Created or updated Git tag | Matches `tag.pushed` (`refs/tags/*`, ignores `deleted: true`) |
+| `workflow_run` | Completed CI workflow run | Matches `workflow_run.completed` with exact `workflowPaths` |
 | `issue_comment` | Issue or PR `/loopwright` command | Requires collaborator or `operatorAllowlist` actor |
 | `pull_request_review` | Managed PR review comment | Requires authorized actor and enabled command |
 | `schedule` | Cron workflow run | Enabled via `spec.triggers.schedule` |

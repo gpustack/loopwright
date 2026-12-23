@@ -1,6 +1,6 @@
 # Evolution Campaign
 
-`EvolutionCampaign` (`<= 64 KiB`) defines a bounded multi-generation search over a repository `Taskpack`, an isolated `campaign.sqlite` Pareto archive, and signed `evolution-bundle.v1` exports. Loopwright binds each candidate to an isolated child `LocalRunStore` and never lets models self-certify hardware results.
+`EvolutionCampaign` (`<= 64 KiB`) defines a bounded multi-generation search over a repository `Taskpack`, an isolated `campaign.sqlite` Pareto archive, and signed `evolution-bundle.v1` exports. Loopwright binds each candidate to an isolated child `LocalRunStore`, defaults `evaluationMode` to `host-execution`, and never lets models self-certify results.
 
 For an end-to-end setup walkthrough, follow [Evolutionary Campaign](../walkthroughs/evolutionary-campaign.md). For `TaskContract` hardware target cells and threshold rules, see [Task Contract](task-contract.md#hardware-target-cells).
 
@@ -97,7 +97,7 @@ spec:
 
 Campaigns optimize either one target workload (`single-target`) or bucket-specialized kernels merged into a verified dispatcher (`specialist-then-portfolio`):
 
-- **Taskpack & cell binding**: `spec.taskpack` points to a repository taskpack. Default `evaluationMode: host-execution` leaves `spec.targetCellId` optional; `evaluationMode: benchmark-gate` requires `spec.targetCellId` to match a `target.matrix` entry.
+- **Taskpack & evaluation mode**: `spec.taskpack` points to a repository taskpack. Default `evaluationMode: host-execution` evaluates candidates locally with `spec.targetCellId` optional, whereas opt-in `evaluationMode: benchmark-gate` requires a hardware `spec.targetCellId` and `benchmark-gate.v1` externalGate (replacing the removed pre-1.0 `@loopwright/hardware-runner` and `loopwright runner relay|worker` commands).
 - **Holdout isolation**: In `specialist-then-portfolio`, `portfolioHeldOutWorkloadId` must differ from every specialist `heldOutWorkloadId` and never enters specialist prompts.
 - **Ring-topology islands**: `1..16` islands maintain independent MAP-Elites archives and migrate rank-1 elites clockwise every `migrationIntervalGenerations`.
 - **Niche projection**: `1..4` `nicheAxes[]` (`enum` or `numeric_bins`) map observed metrics or hardware diagnostics into discrete cells.

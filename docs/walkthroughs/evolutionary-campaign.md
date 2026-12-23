@@ -1,8 +1,8 @@
 # Evolutionary Campaign
 
-Evolutionary campaign mode coordinates bounded multi-generation optimization over mutable `EVOLVE-BLOCK` source regions, isolated child `LocalRunStore` runs, and hardware-verified `benchmark-gate.v1` receipts. Loopwright maintains a fenced `campaign.sqlite` Pareto archive and exports signed `evolution-bundle.v1` packages without delegating verification authority to models.
+Evolutionary campaign mode coordinates bounded multi-generation optimization over mutable `EVOLVE-BLOCK` source regions and isolated child `LocalRunStore` runs. By default, `evaluationMode` uses `host-execution` (`targetCellId` optional); opt into `benchmark-gate` to require a hardware `targetCellId` and external `benchmark-gate.v1` receipts.
 
-For single-run repository automation, follow [Declarative Taskpack](declarative-taskpack.md). For manual out-of-repo controller governance, follow [Managed Controller](managed-controller.md).
+Loopwright maintains a fenced `campaign.sqlite` Pareto archive and exports signed `evolution-bundle.v1` packages without delegating verification authority to models. For single-run repository automation, follow [Declarative Taskpack](declarative-taskpack.md); for manual controller governance, follow [Managed Controller](managed-controller.md).
 
 ## Contents
 
@@ -189,8 +189,8 @@ loopwright evolve check --campaign .loopwright/campaign.yaml --repo . --json
 
 Choose one evaluation mode for `spec.evaluationMode`:
 
-- **`host-execution` (default)**: Runs local `command.v1` checks directly on the host without requiring `targetCellId` or an external `benchmark-gate.v1` endpoint.
-- **`benchmark-gate` (opt-in)**: Submits candidates to your external HMAC-signed `benchmark-gate.v1` HTTPS or loopback endpoint (`LOOPWRIGHT_BENCHMARK_GATE_URL` and `LOOPWRIGHT_GATE_SIGNING_SECRET`).
+- **`host-execution` (default)**: Runs local `command.v1` checks directly on the host with `spec.targetCellId` optional and no external `benchmark-gate.v1` endpoint required.
+- **`benchmark-gate` (opt-in)**: Requires a hardware `spec.targetCellId` plus a matching `benchmark-gate.v1` `externalGate`, submitting candidates to your external HMAC-signed HTTPS or loopback endpoint (`LOOPWRIGHT_BENCHMARK_GATE_URL` and `LOOPWRIGHT_GATE_SIGNING_SECRET`). The pre-1.0 `@loopwright/hardware-runner` package and `loopwright runner relay|worker` commands are removed.
 
 For synthetic benchmark fixtures without live hardware, pass `--allow-synthetic-probe` to `evolve run`. Omit `--allow-synthetic-probe` on real hardware so synthetic receipts fail closed (`HARDWARE_PROVENANCE_MISMATCH`).
 

@@ -40,7 +40,7 @@ loopwright resume --config CONFIG --registry REGISTRY --registry-sha256 DIGEST -
 
 - **Local taskpack mode**: `--taskpack` accepts `--mode`, `--baseline-alignment`, `--source-revision`, and `--role-model`. PR publication or PR memory fails closed locally (`TASKPACK_HOST_BINDING_INVALID`).
 - **Exec role plans**: `run` and `resume` admit all-`exec` plans (refusing mixed `exec` + `pi`/`delegated` plans with `CONFIG_SCHEMA`); `step` refuses `exec` plans (`CAPABILITY_UNSUPPORTED`).
-- **Dual-key privileges**: `run`, `resume`, `step next`, and `step submit` accept `--allow-privileged` and `--allow-workflow-writes`; `run` and `step` also accept `--allow-host-mounts <csv>`.
+- **Dual-key privileges**: `run`, `resume`, `step next`, and `step submit` accept `--allow-privileged` and `--allow-workflow-writes`; `run`, `step next`, and `step submit` also accept `--allow-host-mounts <csv>` and `--allow-unisolated-web`.
 - **Diagnostics & decisions**: `--output-format` (`json`, `github-step-summary`, `markdown`, `text`) and `--step-summary-file` emit `RunEval`. Enabled `spec.decisions` wires live adapters with fallback.
 
 ## Step 3: Inspect and recover
@@ -95,9 +95,10 @@ Validate multi-domain `TaskpackSuite` manifests and resolve GitHub Actions matri
 ```sh
 loopwright suite check --suite .loopwright/suite.yaml --repo . --verify-digests --json
 loopwright suite resolve --suite .loopwright/suite.yaml --repo . --event schedule --schedule nightly --json
+loopwright suite resolve --suite .loopwright/suite.yaml --repo . --event pull_request --event-path event.json --changed-files a.ts,b.ts --json
 ```
 
-`suite resolve` emits `{ include: [...] }` in `--json` mode, exiting `0` for `eligible`/`deferred`/`ignored`, `2` for schema or unknown `--domain` errors, and `3` for blocked probes or branch mismatches.
+`suite resolve` emits `{ include: [...] }` in `--json` mode (and evaluates `outputs.slices` and `handoffs` when `--event-path` and `--changed-files` are supplied), exiting `0` for `eligible`/`deferred`/`ignored`, `2` for schema or unknown `--domain` errors, and `3` for blocked probes or branch mismatches.
 
 ### App daemon
 
@@ -122,7 +123,9 @@ loopwright evolve check --bundle ../snapshot --receipt-secret-env RECEIPT_HMAC -
 loopwright evolve import --bundle ../snapshot --state ../fresh-state --receipt-secret-env RECEIPT_HMAC --json
 ```
 
-Keep `--state` strictly outside `--repo` (`EVOLUTION_SCHEMA_INVALID`, exit `2` otherwise). Bundle and snapshot commands verify signed HMAC receipts fail-closed (`EXPORT_UNVERIFIED_FORBIDDEN`, exit `3`), refusing `synthetic_fixture` without `--allow-synthetic-probe` and `host_attested` without `--allow-host-attested`.
+Keep `--state` strictly outside `--repo` (`EVOLUTION_SCHEMA_INVALID`, exit `2` otherwise). Default `evaluationMode: host-execution` leaves `targetCellId` optional; `benchmark-gate` is opt-in (replacing the removed `loopwright runner relay|worker` commands). After `REPAIR_CHAIN_EXHAUSTED`, maintainers can inspect `breakout-request.v1.json` and run `loopwright evolve run` manually.
+
+Bundle and snapshot commands verify signed HMAC receipts fail-closed (`EXPORT_UNVERIFIED_FORBIDDEN`, exit `3`), refusing `synthetic_fixture` without `--allow-synthetic-probe` and `host_attested` without `--allow-host-attested`.
 
 `evolve export --snapshot`, `evolve check --bundle`, and `evolve import` treat `--receipt-secret-env NAME` as optional when no individual carries a signed receipt and fail closed when any receipt exists or `NAME` is unset. See [Campaign Snapshots](../configuration/campaign-snapshots.md) and [Managed Controller in Isolated Host](../walkthroughs/managed-controller-in-isolated-host.md).
 

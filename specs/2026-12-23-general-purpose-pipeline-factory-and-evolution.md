@@ -1,6 +1,6 @@
 # Spec: General-Purpose Pipeline Factory, Web Upstreams, and Decoupled Evolution
 
-Status: Building
+Status: Built
 Type: Feature
 
 ## Summary
@@ -333,7 +333,7 @@ export function isAllowedWebDomain(rawHostname: string, allowedDomains: readonly
 
 #### Phase 4 — Documentation, Site Sync, and Full Regression Gate
 
-- [ ] **T9 · Update guides, flat references, skills, and Hugo site for all three pillars**
+- [x] **T9 · Update guides, flat references, skills, and Hugo site for all three pillars**
       Blocked by: T3, T6, T8c
       Owns: `docs/**`, `site/**`, `.agents/skills/**`, `README.md`
       Acceptance: Configuration guides, GitHub Action/App guides (including App `actions` permission approval migration step, backend-specific sandbox posture, and downstream `run-name` chain contract), CLI reference, evolutionary campaign docs, and `docs/references/` accurately reflect all three pillars with zero broken links or lint errors.
