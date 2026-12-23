@@ -207,6 +207,10 @@ export function collectManifestSecretEnvNames(
   for (const mcpEnv of collectMcpReferencedEnvNames(manifest.spec.mcp?.servers)) {
     names.add(mcpEnv.toUpperCase());
   }
+  const webSearchApiKeyEnv = extractEnvRefName(manifest.spec.web?.search?.apiKeyEnv);
+  if (webSearchApiKeyEnv !== undefined) {
+    names.add(webSearchApiKeyEnv.toUpperCase());
+  }
   for (const gate of manifest.spec.verification.externalGates) {
     const signingEnv = extractEnvRefName(gate.signingCredentialRef);
     if (signingEnv !== undefined) names.add(signingEnv.toUpperCase());

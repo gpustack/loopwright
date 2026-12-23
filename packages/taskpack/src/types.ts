@@ -18,13 +18,16 @@ import type { ClockBasis, ClockSample } from '@loopwright/state';
 import type {
   PiCustomModelCompat, PiCustomProviderConfig, PiModelCost, PiModelSelection, PiSamplingParams, PiThinkingLevel, PiWireApi,
 } from '@loopwright/agent-pi';
+import type { ExtractSpec, TableColumnSelector } from '@loopwright/agent-pi/web';
 import type { openPiHostSessionAdapterV2 } from '@loopwright/agent-pi/host-session';
 import type { ControllerConfiguration, RunEvalReport, TrustedRegistry } from '@loopwright/controller';
 import type { ParsedPiModelsJson } from './models-config.js';
+import type { Json } from './yaml.js';
 
 export type {
   ClockBasis,
   ClockSample,
+  ExtractSpec,
   HardwareTargetSpec,
   MetricBoundsRule,
   MetricBucketScope,
@@ -43,6 +46,7 @@ export type {
   StepHandoffSelect,
   StepHandoffSelector,
   StepHandoffSource,
+  TableColumnSelector,
 };
 
 /** Closed set of matchable failure codes for @loopwright/taskpack (and drop-in superset for @loopwright/github-app). */
@@ -113,6 +117,7 @@ export interface TaskpackExecutionCapabilitiesDeclaration {
   readonly allowCheckNetwork?: boolean | undefined;
   readonly allowWorkflowWrites?: boolean | undefined;
   readonly allowAgentNetwork?: boolean | undefined;
+  readonly allowUnisolatedWeb?: boolean | undefined;
 }
 
 export interface ResolvedTaskpackExecutionCapabilities {
@@ -122,6 +127,7 @@ export interface ResolvedTaskpackExecutionCapabilities {
   readonly allowCheckNetwork: boolean;
   readonly allowWorkflowWrites: boolean;
   readonly allowAgentNetwork: boolean;
+  readonly allowUnisolatedWeb?: boolean | undefined;
 }
 
 export interface TaskpackExecutionDigestsDeclaration {
@@ -140,6 +146,7 @@ export interface ExecutionHostPolicy {
   readonly policyProfile?: PolicyProfile | undefined;
   readonly allowPrivileged?: boolean | undefined;
   readonly allowWorkflowWrites?: boolean | undefined;
+  readonly allowUnisolatedWeb?: boolean | undefined;
   readonly allowedHostMounts?: readonly string[] | undefined;
 }
 
@@ -148,6 +155,7 @@ export const MULTI_TENANT_HOST_POLICY: ExecutionHostPolicy = Object.freeze({
   policyProfile: 'github',
   allowPrivileged: false,
   allowWorkflowWrites: false,
+  allowUnisolatedWeb: false,
   allowedHostMounts: Object.freeze([]),
 });
 
@@ -242,7 +250,45 @@ export type TaskpackDigestVerificationResult =
     readonly expected: TaskpackDigestLockfile | null;
   };
 
-export type TaskpackUpstreamKind = 'github-release' | 'git-tag' | 'git-commit' | 'http-json' | 'custom-table';
+export type TaskpackLegacyUpstreamKind = 'github-release' | 'git-tag' | 'git-commit' | 'http-json' | 'custom-table';
+export type TaskpackUpstreamKind = TaskpackLegacyUpstreamKind | 'git-file' | 'http-page';
+export type TaskpackUpstreamExtractMode = ExtractSpec['mode'];
+
+export interface TaskpackUpstreamExtractBounds {
+  readonly maxTokens?: number | undefined;
+  readonly maxTokenBytes?: number | undefined;
+}
+
+export type TaskpackUpstreamExtractSpec = ExtractSpec & TaskpackUpstreamExtractBounds;
+
+export interface TaskpackWebFetchDeclaration {
+  readonly enabled: boolean;
+  readonly allowedDomains: readonly string[];
+  readonly maxBytes?: number | undefined;
+  readonly maxCallsPerRun?: number | undefined;
+  readonly timeoutSeconds?: number | undefined;
+}
+
+export interface TaskpackWebSearchDeclaration {
+  readonly enabled: boolean;
+  readonly provider: 'custom-http';
+  readonly endpointUrl: string;
+  readonly method?: 'GET' | 'POST' | undefined;
+  readonly queryParam?: string | undefined;
+  readonly bodyTemplate?: Readonly<Record<string, Json>> | undefined;
+  readonly resultPointer: string;
+  readonly apiKeyEnv?: string | undefined;
+  readonly authHeader?: string | undefined;
+  readonly allowedDomains?: readonly string[] | undefined;
+  readonly maxResults?: number | undefined;
+  readonly maxCallsPerRun?: number | undefined;
+  readonly timeoutSeconds?: number | undefined;
+}
+
+export interface TaskpackWebDeclaration {
+  readonly fetch?: TaskpackWebFetchDeclaration | undefined;
+  readonly search?: TaskpackWebSearchDeclaration | undefined;
+}
 export type TaskpackCommentCommand = 'retry' | 'revise' | 'status';
 export const TASKPACK_COMMENT_COMMANDS: readonly TaskpackCommentCommand[] = Object.freeze(['retry', 'revise', 'status']);
 export const DEFAULT_COMMENT_PREFIXES: readonly string[] = Object.freeze(['/loopwright']);
@@ -341,15 +387,35 @@ export interface EffectiveTaskpackLimits {
   } | undefined;
 }
 
-export interface TaskpackUpstreamDescriptor {
+export interface TaskpackUpstreamBaseDescriptor {
   readonly id: string;
-  readonly kind: TaskpackUpstreamKind;
   readonly source: string;
   readonly watchedPaths: readonly string[];
   readonly allowPrerelease?: boolean | undefined;
+}
+
+export interface TaskpackLegacyUpstreamDescriptor extends TaskpackUpstreamBaseDescriptor {
+  readonly kind: TaskpackLegacyUpstreamKind;
   readonly versionPath?: string | undefined;
   readonly monotonicSemver?: boolean | undefined;
 }
+
+export interface TaskpackGitFileUpstreamDescriptor extends TaskpackUpstreamBaseDescriptor {
+  readonly kind: 'git-file';
+  readonly ref?: string | undefined;
+  readonly filePath: string;
+  readonly extract?: TaskpackUpstreamExtractSpec | undefined;
+}
+
+export interface TaskpackHttpPageUpstreamDescriptor extends TaskpackUpstreamBaseDescriptor {
+  readonly kind: 'http-page';
+  readonly extract: TaskpackUpstreamExtractSpec;
+}
+
+export type TaskpackUpstreamDescriptor =
+  | TaskpackLegacyUpstreamDescriptor
+  | TaskpackGitFileUpstreamDescriptor
+  | TaskpackHttpPageUpstreamDescriptor;
 
 export type CommandMountMode = 'ro' | 'rw';
 
@@ -501,6 +567,7 @@ export interface TaskpackManifestSpecBase<TCheck> {
   readonly decisions?: TaskpackDecisionsDeclaration | undefined;
   readonly models?: readonly TaskpackModelDeclaration[] | undefined;
   readonly mcp?: TaskpackMcpDeclaration | undefined;
+  readonly web?: TaskpackWebDeclaration | undefined;
   readonly limits?: TaskpackLimitsDeclaration | undefined;
   readonly roles?: readonly TaskpackRoleDeclaration[] | undefined;
   readonly steps?: readonly TaskpackStepDeclaration[] | undefined;

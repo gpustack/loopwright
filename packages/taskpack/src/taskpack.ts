@@ -77,6 +77,7 @@ import {
   assertManifestScopeInvariants,
   canonicalizeResourceActivationRule,
   collectMcpReferencedEnvNames,
+  collectWebReferencedEnvNames,
   compileScopePatterns,
   extractTaskpackResourcePaths,
   IDENTIFIER_PATTERN,
@@ -1116,7 +1117,11 @@ export async function compileDeclarativeTaskpack(manifest: TaskpackManifest, bin
   const runtime = isDelegated ? null : await runtimeIdentity();
   const installed = await installedHandlerDigests();
 
-  const declaredMcpServerIds = Object.freeze((manifest.spec.mcp?.servers ?? []).map(s => s.id));
+  const webEnabled = manifest.spec.web?.fetch?.enabled === true || manifest.spec.web?.search?.enabled === true;
+  const declaredMcpServerIds = Object.freeze([
+    ...(manifest.spec.mcp?.servers ?? []).map(s => s.id),
+    ...(webEnabled ? ['web'] : []),
+  ]);
   const roleMcpServersMap: Record<string, readonly string[]> = Object.create(null) as Record<string, readonly string[]>;
 
   const compiledRoles: CompiledRoleSpec[] = [];
@@ -1521,6 +1526,7 @@ export async function compileDeclarativeTaskpack(manifest: TaskpackManifest, bin
         ? []
         : manifest.spec.roles.map(r => resolveDefaultProviderTokenEnv(r.provider))),
       ...collectMcpReferencedEnvNames(manifest.spec.mcp?.servers),
+      ...collectWebReferencedEnvNames(manifest.spec.web),
     ]);
     const activeCredentialEnvs = new Set<string>(baseCredentialEnvs);
     for (const envName of baseCredentialEnvs) {
@@ -2461,6 +2467,14 @@ export async function compileDeclarativeTaskpack(manifest: TaskpackManifest, bin
         manifestInvalid(
           `MCP server must not reference host gate credential environment variable "${mcpEnvName}"`,
           '/spec/mcp/servers',
+        );
+      }
+    }
+    for (const webEnvName of collectWebReferencedEnvNames(manifest.spec.web)) {
+      if (protectedGateEnvs.has(webEnvName)) {
+        manifestInvalid(
+          `spec.web.search.apiKeyEnv must not reference host gate credential environment variable "${webEnvName}"`,
+          '/spec/web/search/apiKeyEnv',
         );
       }
     }

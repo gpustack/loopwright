@@ -287,9 +287,9 @@ export function isAllowedWebDomain(rawHostname: string, allowedDomains: readonly
       Acceptance: `ssrf-guard.ts` implements `https.request({ lookup })` DNS pinning blocking all private/loopback/CGNAT (`100.64.0.0/10`)/link-local/IPv4-mapped/ULA/multicast CIDRs, manual redirects (`<= 3` hops, re-checking scheme + `allowedDomains` + SSRF + stripping `Authorization` cross-origin), `zlib` decompression-bomb limits, proxy fail-closed check, and strict `isAllowedWebDomain`. `html-extract.ts` implements deterministic HTML noise stripping, `headerContains`/`afterHeading`/`columns` table extraction, GBK/UTF-8 `TextDecoder`, worker-isolated safe-subset regex extraction, and `sha256:<64hex>` canonical fingerprinting.
       Verify: `npm run build && npm run typecheck && node --test .test-build/packages/agent-pi/test/ssrf-guard.test.js .test-build/packages/agent-pi/test/html-extract.test.js`
 
-- [ ] **T5 · Add discriminated `git-file` & `http-page` upstreams, reusable `extract`, and `spec.web` schema in `@loopwright/taskpack`**
+- [x] **T5 · Add discriminated `git-file` & `http-page` upstreams, reusable `extract`, and `spec.web` schema in `@loopwright/taskpack`**
       Blocked by: T4
-      Owns: `packages/taskpack/src/types.ts`, `packages/taskpack/src/schema.ts`, `packages/taskpack/src/upstreams.ts`, `packages/taskpack/src/taskpack.ts`, `packages/taskpack/test/upstreams.test.ts`, `packages/taskpack/test/schema.test.ts`
+      Owns: `packages/taskpack/src/types.ts`, `packages/taskpack/src/schema.ts`, `packages/taskpack/src/upstreams.ts`, `packages/taskpack/src/taskpack.ts`, `packages/taskpack/src/preflight.ts`, `packages/taskpack/src/index.ts`, `packages/taskpack/test/upstreams.test.ts`, `packages/taskpack/test/schema.test.ts`
       Gate: review
       Acceptance: `spec.upstreams[]` validates as a discriminated union supporting `git-file` (rejecting symlink/submodule, recording commit+blob SHA) and `http-page` (forbidding `monotonicSemver`, storing protected host-owned observed token sets for accurate old-vs-new diff staging); `spec.web` schema validates `fetch` (`allowedDomains`, caps) and `search` (`custom-http` contract) and rejects reserved `spec.mcp` server id `'web'`.
       Verify: `npm run build && npm run typecheck && node scripts/run-tests.mjs --pkg taskpack`
