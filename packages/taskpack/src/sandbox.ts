@@ -2870,6 +2870,9 @@ export function resolveEffectiveTaskpackSandboxPolicy(
     instructions: allInstructions.length > 0 ? allInstructions : undefined,
     skills: allSkills.length > 0 ? allSkills : undefined,
     preflightScript: manifest.spec.preflight?.script,
+    sliceScript: manifest.spec.outputs?.slices?.kind === 'script'
+      ? manifest.spec.outputs.slices.script
+      : undefined,
     commandScripts,
     toolchainPaths: toolchainPaths.length > 0 ? toolchainPaths : undefined,
     proposalPath,

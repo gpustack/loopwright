@@ -17,6 +17,7 @@ import {
   assertManifestScopeInvariants,
   assertMultiTenantManifestAuthority,
   canCarveOutControlRootProposal,
+  collectWebReferencedEnvNames,
   effectiveProtectedPaths,
   hasAnyDeclaredGitHubTrigger,
   isControlRootProposalWritableAllowed,
@@ -25,12 +26,14 @@ import {
   parseTaskpackManifest,
   resolveEffectiveProtectedPaths,
   validateExecutionAuthority,
+  validateExtractSpec,
   validateManifestExecutionAuthority,
   validateTaskpackLimitsDeclaration,
   validateTaskpackManifestObject,
   validateTaskpackV2Manifest,
   type Json,
 } from '../src/schema.js';
+import { collectManifestSecretEnvNames } from '../src/preflight.js';
 import { serializePrettyYaml } from '../src/yaml.js';
 
 const MINIMAL_LOCAL_YAML = `apiVersion: loopwright.dev/v1alpha1
@@ -509,5 +512,384 @@ spec:
     const verifyShPath = resolve(repoRoot, '.auto-sync/checks/verify.sh');
     const bashCheck = spawnSync('bash', ['-n', verifyShPath], { encoding: 'utf8' });
     assert.equal(bashCheck.status, 0, bashCheck.stderr);
+  });
+});
+
+describe('schema.ts: T5 git-file/http-page upstreams, extract, spec.web, and secret hygiene', () => {
+  const baseManifest = (extraSpec: Readonly<Record<string, Json>>): Json => ({
+    apiVersion: 'loopwright.dev/v1alpha1',
+    kind: 'Taskpack',
+    metadata: { name: 'web-sync' },
+    spec: {
+      goal: { candidate: 'Sync upstream tables.', noChange: 'Confirm up to date.' },
+      scope: { writable: ['docs/**'], protected: [] },
+      verification: { localChecks: [], externalGates: [] },
+      ...extraSpec,
+    },
+  });
+
+  it('validates DTK git-file and PPU http-page discriminated upstreams and all extract modes', () => {
+    const manifest = validateTaskpackV2Manifest(baseManifest({
+      upstreams: [
+        {
+          id: 'hygon-dtk-images',
+          kind: 'git-file',
+          source: 'HYGON-AI/inference-cookbook-das',
+          ref: 'main',
+          filePath: 'docs/model-deployment/docker_images.md',
+          extract: {
+            mode: 'markdown-table',
+            headerContains: ['框架', '版本号', '推荐镜像'],
+            columns: ['框架', '版本号', '推荐镜像'],
+            maxTokens: 32,
+            maxTokenBytes: 200,
+          },
+          watchedPaths: ['docs'],
+        },
+        {
+          id: 'alibaba-ppu-sglang-images',
+          kind: 'http-page',
+          source: 'https://help.aliyun.com/en/document_detail/3172891.html',
+          extract: {
+            mode: 'html-table',
+            afterHeading: 'Images',
+            headerContains: ['Image type', 'Image address', 'SGLang version'],
+            columns: ['Image type', 'Image address', 'SGLang version'],
+          },
+          watchedPaths: ['docs'],
+        },
+      ],
+    }));
+
+    assert.equal(manifest.spec.upstreams.length, 2);
+    assert.equal(manifest.spec.upstreams[0]!.kind, 'git-file');
+    assert.equal(manifest.spec.upstreams[1]!.kind, 'http-page');
+
+    for (const spec of [
+      { mode: 'raw' },
+      { mode: 'html-text' },
+      { mode: 'rss-atom' },
+      { mode: 'section', heading: 'Release Notes', includeSubheadings: false },
+      { mode: 'markdown-table', columns: [0, 'Version'] },
+      { mode: 'html-table', afterHeading: 'Images', columns: [0, 1] },
+      { mode: 'regex-all', pattern: 'v\\d+\\.\\d+\\.\\d+(?:-[a-z0-9.]+)?', flags: 'gi', group: 0, timeoutMs: 250 },
+    ]) {
+      const parsed = validateExtractSpec(spec, '/extract');
+      assert.equal(parsed.mode, spec.mode);
+    }
+  });
+
+  it('rejects invalid git-file, http-page, legacy cross-fields, selector, and unsafe regex-all specs', () => {
+    const invalidUpstreams: readonly { readonly label: string; readonly upstream: Json }[] = [
+      {
+        label: 'git-file traversal',
+        upstream: { id: 'u1', kind: 'git-file', source: 'org/repo', filePath: '../secret.md', watchedPaths: [] },
+      },
+      {
+        label: 'git-file absolute path',
+        upstream: { id: 'u1', kind: 'git-file', source: 'org/repo', filePath: '/etc/passwd', watchedPaths: [] },
+      },
+      {
+        label: 'git-file backslash',
+        upstream: { id: 'u1', kind: 'git-file', source: 'org/repo', filePath: 'docs\\a.md', watchedPaths: [] },
+      },
+      {
+        label: 'git-file bad source',
+        upstream: { id: 'u1', kind: 'git-file', source: 'https://github.com/org/repo', filePath: 'README.md', watchedPaths: [] },
+      },
+      {
+        label: 'git-file bad ref',
+        upstream: { id: 'u1', kind: 'git-file', source: 'org/repo', ref: 'main..evil', filePath: 'README.md', watchedPaths: [] },
+      },
+      {
+        label: 'git-file missing filePath',
+        upstream: { id: 'u1', kind: 'git-file', source: 'org/repo', watchedPaths: [] },
+      },
+      {
+        label: 'git-file monotonicSemver',
+        upstream: { id: 'u1', kind: 'git-file', source: 'org/repo', filePath: 'a.md', monotonicSemver: true, watchedPaths: [] },
+      },
+      {
+        label: 'http-page plain http loopback',
+        upstream: { id: 'u1', kind: 'http-page', source: 'http://127.0.0.1/page.html', extract: { mode: 'html-text' }, watchedPaths: [] },
+      },
+      {
+        label: 'http-page missing extract',
+        upstream: { id: 'u1', kind: 'http-page', source: 'https://example.com/page.html', watchedPaths: [] },
+      },
+      {
+        label: 'http-page monotonicSemver true',
+        upstream: {
+          id: 'u1', kind: 'http-page', source: 'https://example.com/page.html',
+          extract: { mode: 'html-text' }, monotonicSemver: true, watchedPaths: [],
+        },
+      },
+      {
+        label: 'http-page ref forbidden',
+        upstream: {
+          id: 'u1', kind: 'http-page', source: 'https://example.com/page.html',
+          ref: 'main', extract: { mode: 'html-text' }, watchedPaths: [],
+        },
+      },
+      {
+        label: 'legacy http-json extract forbidden',
+        upstream: {
+          id: 'u1', kind: 'http-json', source: 'https://example.com/a.json',
+          extract: { mode: 'raw' }, watchedPaths: [],
+        },
+      },
+      {
+        label: 'extract.selector unsupported',
+        upstream: {
+          id: 'u1', kind: 'http-page', source: 'https://example.com/a.html',
+          extract: { mode: 'html-table', selector: 'table.versions' }, watchedPaths: [],
+        },
+      },
+      {
+        label: 'unsafe ReDoS regex-all',
+        upstream: {
+          id: 'u1', kind: 'http-page', source: 'https://example.com/a.html',
+          extract: { mode: 'regex-all', pattern: '(a+)+$' }, watchedPaths: [],
+        },
+      },
+      {
+        label: 'backref regex-all',
+        upstream: {
+          id: 'u1', kind: 'http-page', source: 'https://example.com/a.html',
+          extract: { mode: 'regex-all', pattern: '(a)\\1' }, watchedPaths: [],
+        },
+      },
+      {
+        label: 'lookahead regex-all',
+        upstream: {
+          id: 'u1', kind: 'http-page', source: 'https://example.com/a.html',
+          extract: { mode: 'regex-all', pattern: '(?=a+)' }, watchedPaths: [],
+        },
+      },
+    ];
+
+    for (const tc of invalidUpstreams) {
+      assert.throws(
+        () => validateTaskpackV2Manifest(baseManifest({ upstreams: [tc.upstream] })),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+        tc.label,
+      );
+    }
+  });
+
+  it('always protects <controlRoot>/observed even when proposalPath is carved out', () => {
+    const protectedPaths = effectiveProtectedPaths([], {
+      controlRoot: '.ops',
+      proposalPath: '.ops/proposal.json',
+    });
+    assert.ok(protectedPaths.includes('.ops/observed'));
+
+    assert.throws(
+      () => validateTaskpackV2Manifest(baseManifest({
+        proposal: { path: '.ops/proposal.json', requiredFields: ['version'], schemaVersion: 1 },
+        scope: { writable: ['.ops/proposal.json', '.ops/observed/u1.json'], protected: [] },
+      }), { controlRoot: '.ops' }),
+      (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_SCOPE_VIOLATION',
+    );
+  });
+
+  it('validates spec.web, rejects bad domains/reserved web server id/confused-deputy apiKeyEnv, and enforces secret hygiene', () => {
+    const validManifest = validateTaskpackV2Manifest(baseManifest({
+      web: {
+        fetch: {
+          enabled: true,
+          allowedDomains: ['DOCS.Example.COM.', '*.aliyun.com'],
+          maxBytes: 262_144,
+          maxCallsPerRun: 16,
+          timeoutSeconds: 15,
+        },
+        search: {
+          enabled: true,
+          provider: 'custom-http',
+          endpointUrl: 'https://search.example.com/v1/query',
+          method: 'POST',
+          bodyTemplate: { q: '{{query}}', limit: '{{maxResults}}' },
+          resultPointer: '/results',
+          apiKeyEnv: 'CUSTOM_WEB_SEARCH_KEY',
+          authHeader: 'X-Search-Key',
+          allowedDomains: ['*.example.com'],
+          maxResults: 5,
+          maxCallsPerRun: 8,
+          timeoutSeconds: 10,
+        },
+      },
+      roles: [
+        { id: 'worker', purpose: 'task', provider: 'openai', model: 'gpt-5', mcpServers: ['web'] },
+        { id: 'verifier-default', purpose: 'review', provider: 'openai', model: 'gpt-5' },
+        { id: 'verifier-web', purpose: 'review', provider: 'openai', model: 'gpt-5', mcpServers: ['web'] },
+      ],
+    }));
+
+    assert.deepEqual(validManifest.spec.web?.fetch?.allowedDomains, ['docs.example.com', '*.aliyun.com']);
+    assert.deepEqual(validManifest.spec.roles?.[1]?.mcpServers, []);
+    assert.deepEqual(validManifest.spec.roles?.[2]?.mcpServers, ['web']);
+    assert.ok(collectWebReferencedEnvNames(validManifest.spec.web).has('CUSTOM_WEB_SEARCH_KEY'));
+    assert.ok(collectManifestSecretEnvNames(validManifest).has('CUSTOM_WEB_SEARCH_KEY'));
+
+    // command.v1 must not reference spec.web.search.apiKeyEnv
+    assert.throws(
+      () => validateTaskpackV2Manifest(baseManifest({
+        web: {
+          search: {
+            enabled: true,
+            provider: 'custom-http',
+            endpointUrl: 'https://search.example.com/q',
+            resultPointer: '/items',
+            apiKeyEnv: 'CUSTOM_WEB_SEARCH_KEY',
+          },
+        },
+        verification: {
+          localChecks: [
+            { id: 'chk', implementation: 'command.v1', parameters: { script: '.loopwright/checks/v.sh', env: ['CUSTOM_WEB_SEARCH_KEY'] } },
+          ],
+          externalGates: [],
+        },
+      })),
+      (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+    );
+
+    // Reserved mcp.servers[].id === 'web'
+    assert.throws(
+      () => validateTaskpackV2Manifest(baseManifest({
+        mcp: {
+          servers: [
+            { id: 'web', transport: 'http', url: 'https://mcp.example.com/mcp' },
+          ],
+        },
+      })),
+      (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+    );
+
+    // Role referencing 'web' when spec.web is absent fails closed
+    assert.throws(
+      () => validateTaskpackV2Manifest(baseManifest({
+        roles: [
+          { id: 'worker', purpose: 'task', provider: 'openai', model: 'gpt-5', mcpServers: ['web'] },
+        ],
+      })),
+      (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+    );
+
+    // Empty allowedDomains when fetch.enabled === true
+    assert.throws(
+      () => validateTaskpackV2Manifest(baseManifest({
+        web: { fetch: { enabled: true, allowedDomains: [] } },
+      })),
+      (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+    );
+
+    // Invalid allowedDomains patterns
+    for (const badDomain of ['*', '*.com', '*.*.example.com', '93.184.216.34', '[2606:4700::1]', 'help.\u0430liyun.com', 'evil.com/path']) {
+      assert.throws(
+        () => validateTaskpackV2Manifest(baseManifest({
+          web: { fetch: { enabled: true, allowedDomains: [badDomain] } },
+        })),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+        `bad domain: ${badDomain}`,
+      );
+    }
+
+    // Invalid search endpointUrl, resultPointer, authHeader, provider
+    for (const badSearch of [
+      { enabled: true, provider: 'other', endpointUrl: 'https://search.example.com/q', resultPointer: '/items' },
+      { enabled: true, provider: 'custom-http', endpointUrl: 'http://search.example.com/q', resultPointer: '/items' },
+      { enabled: true, provider: 'custom-http', endpointUrl: 'https://93.184.216.34/q', resultPointer: '/items' },
+      { enabled: true, provider: 'custom-http', endpointUrl: 'https://search.example.com/q', resultPointer: 'items' },
+      { enabled: true, provider: 'custom-http', endpointUrl: 'https://search.example.com/q', resultPointer: '/__proto__/x' },
+      { enabled: true, provider: 'custom-http', endpointUrl: 'https://search.example.com/q', resultPointer: '/items', authHeader: 'Host' },
+    ]) {
+      assert.throws(
+        () => validateTaskpackV2Manifest(baseManifest({ web: { search: badSearch } })),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+        `bad search: ${JSON.stringify(badSearch)}`,
+      );
+    }
+
+    // Sum-18: spec.web.search: { enabled: false } allowed without endpointUrl/resultPointer/provider,
+    // while invalid fields provided while disabled still fail closed
+    const disabledSearch = validateTaskpackV2Manifest(baseManifest({
+      web: { search: { enabled: false } },
+    }));
+    assert.equal(disabledSearch.spec.web?.search?.enabled, false);
+    for (const badDisabledSearch of [
+      { enabled: false, provider: 'other' },
+      { enabled: false, endpointUrl: 'http://search.example.com/q' },
+      { enabled: false, resultPointer: 'not-a-pointer' },
+    ]) {
+      assert.throws(
+        () => validateTaskpackV2Manifest(baseManifest({ web: { search: badDisabledSearch } })),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+        `bad disabled search: ${JSON.stringify(badDisabledSearch)}`,
+      );
+    }
+
+    // Confused-deputy apiKeyEnv blocklist (carbon trap #7)
+    for (const forbiddenEnv of [
+      'GITHUB_TOKEN',
+      'GH_TOKEN',
+      'OPENAI_API_KEY',
+      'OPENAI_API_KEY_1',
+      'TYPESAFE_API_KEY',
+      'LOOPWRIGHT_GATE_SIGNING_SECRET',
+      'INPUT_GITHUB_TOKEN',
+      'GITHUB_APP_PRIVATE_KEY',
+      'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
+      'RUNNER_TEMP',
+      'AWS_CUSTOM_KEY',
+      'NPM_TOKEN',
+      'NODE_AUTH_TOKEN',
+      'LLM_TOKEN',
+      'MY_MODEL_KEY',
+      'MY_MODEL_KEY_2',
+      'MY_GATE_SIGN_KEY',
+      'MY_GATE_SIGN_KEY_1',
+    ]) {
+      assert.throws(
+        () => validateTaskpackV2Manifest(baseManifest({
+          models: [{ provider: 'custom', id: 'm1', apiKeyEnv: 'MY_MODEL_KEY' }],
+          verification: {
+            localChecks: [],
+            externalGates: [{ id: 'ext', gateId: 'g1', endpointId: 'e1', required: true, signingCredentialRef: 'MY_GATE_SIGN_KEY' }],
+          },
+          web: {
+            search: {
+              enabled: true,
+              provider: 'custom-http',
+              endpointUrl: 'https://search.example.com/q',
+              resultPointer: '/items',
+              apiKeyEnv: forbiddenEnv,
+            },
+          },
+        })),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+        `forbidden apiKeyEnv: ${forbiddenEnv}`,
+      );
+    }
+
+    // allowUnisolatedWeb dual-key handshake
+    const privNoWeb = validateTaskpackV2Manifest(
+      baseManifest({ execution: { mode: 'privileged' } }),
+      { hostPolicy: { allowPrivileged: true } },
+    );
+    assert.notEqual(privNoWeb.spec.execution?.capabilities.allowUnisolatedWeb, true);
+
+    assert.throws(
+      () => validateTaskpackV2Manifest(
+        baseManifest({ execution: { mode: 'privileged', capabilities: { allowUnisolatedWeb: true } } }),
+        { hostPolicy: { allowPrivileged: true } },
+      ),
+      (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_HOST_BINDING_INVALID',
+    );
+
+    const dualKeyWeb = validateTaskpackV2Manifest(
+      baseManifest({ execution: { mode: 'privileged', capabilities: { allowUnisolatedWeb: true } } }),
+      { hostPolicy: { allowPrivileged: true, allowUnisolatedWeb: true } },
+    );
+    assert.equal(dualKeyWeb.spec.execution?.capabilities.allowUnisolatedWeb, true);
   });
 });

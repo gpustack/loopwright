@@ -106,11 +106,11 @@ npm run site                           # Stage references, build Hugo site, veri
 | Laptop CLI installation (`@gpustack/loopwright` via `npm`/`pnpm`), release tarballs, Action setup, and bootstrap prompts | Public | [Installation](../../../docs/getting-started/installation.md) |
 | Reusable GitHub Action (`action.yml`) workflow setup, permissions, and common inputs | Public | [GitHub Action](../../../docs/operations/github-action.md) |
 | GitHub App deployment, `github-app.yaml` overview, webhook server, and installation tokens | Public | [GitHub App](../../../docs/operations/github-app.md) |
-| Local CLI workflows (`init`, `check`, `run`, `suite`, `runner`, `evolve`, `inspect`, `reconcile`, `closure`) | Public | [CLI](../../../docs/operations/cli.md) |
+| Local CLI workflows (`init`, `check`, `run`, `suite`, `evolve`, `inspect`, `reconcile`, `closure`) | Public | [CLI](../../../docs/operations/cli.md) |
 | Zero-secret OAuth coding agent operation (`loopwright step`), `--role-model` routing, and overlay workflow | Public | [Coding Agents](../../../docs/operations/coding-agents.md) |
 | End-to-end `.loopwright/taskpack.yaml` onboarding and prompt migration walkthrough | Public | [Declarative Taskpack](../../../docs/walkthroughs/declarative-taskpack.md) |
 | End-to-end out-of-repo `TrustedRegistry`, `ControllerConfig`, relationship topology SVG, and CLI governance | Public | [Managed Controller](../../../docs/walkthroughs/managed-controller.md) |
-| End-to-end evolutionary campaign setup (`EVOLVE-BLOCK`, `runner relay\|worker`, `loopwright evolve`, bundle export) | Public | [Evolutionary Campaign](../../../docs/walkthroughs/evolutionary-campaign.md) |
+| End-to-end evolutionary campaign setup (`EVOLVE-BLOCK`, `host-execution` or `benchmark-gate.v1`, `loopwright evolve`, bundle export) | Public | [Evolutionary Campaign](../../../docs/walkthroughs/evolutionary-campaign.md) |
 | Core `Taskpack` (`.loopwright/taskpack.yaml`) and `TaskpackSuite` (`.loopwright/suite.yaml`) mental model and YAML | Public | [Taskpack](../../../docs/configuration/taskpack.md) |
 | Core `TaskContract`, `VerificationProfile`, and `AttemptReceipt` mental model, budgets, and evidence tiers | Public | [Task Contract](../../../docs/configuration/task-contract.md) |
 | Bounded controller loop, `ControllerConfig`, `TrustedRegistry`, and repair retry controls | Public | [Controller and Registry](../../../docs/configuration/controller-and-registry.md) |
@@ -121,7 +121,7 @@ npm run site                           # Stage references, build Hugo site, veri
 | Interactive agent interview protocol for Mode 1, Mode 2, and Mode 3 repository onboarding | Reference | [Bootstrap Interview Reference](../../../docs/references/bootstrap-interview.md) |
 | Exhaustive `Taskpack`, `TaskpackSuite`, `TaskContract`, `AttemptReceipt`, and `EvolutionCampaign` bounds | Reference | [Taskpack and Contract Reference](../../../docs/references/taskpack-and-contract-schema.md) |
 | Exhaustive `TrustedRegistry`, `ControllerConfig`, `DecisionPolicy`, and `AdvisoryDecisionPort` tables | Reference | [Controller and Registry Reference](../../../docs/references/controller-and-registry-schema.md) |
-| Exhaustive 44 `action.yml` inputs, 23 CLI subcommand actions, exit codes, and `GitHubAppConfig` bounds | Reference | [CLI and Action Reference](../../../docs/references/cli-and-action-reference.md) |
+| Exhaustive 46 `action.yml` inputs, 21 CLI subcommand actions, exit codes, and `GitHubAppConfig` bounds | Reference | [CLI and Action Reference](../../../docs/references/cli-and-action-reference.md) |
 | `StepYield` JSON schema, lease diagnostics, exit codes, and verified `node -e` overlay-apply script | Reference | [Coding Agent Protocol Reference](../../../docs/references/coding-agent-protocol.md) |
 | Repository build, test, lint, site commands, and contributor workflow | Contribute | [Development](../../../docs/development.md) |
 | Package layer boundaries, security invariants, and workspace internals | Contribute | [Internals](../../../docs/contribute/internals.md) |

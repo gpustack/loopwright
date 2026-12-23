@@ -10,6 +10,16 @@ import {
   RUNNER_PARITY_SCENARIOS, buildParityFixtureRepository, buildParityReport, corpusDigestOf,
   legacyCase, normalizeLegacyStatus, runLegacyScenario, runRunnerParitySuite,
 } from '../src/parity.js';
+import {
+  JOB_LOG_LIMIT,
+  WORKFLOW_RUN_JOB_LOG_LIMIT,
+  boundJobLog,
+} from '../src/intake.js';
+import {
+  DIAGNOSTIC_LOG_LIMIT,
+  WORKFLOW_RUN_DIAGNOSTIC_LOG_LIMIT,
+  boundDiagnosticLog,
+} from '@loopwright/taskpack';
 import { PythonBridge } from '../src/python-bridge.js';
 import type { RunnerParityReport, RunnerParityScenario } from '../src/parity.js';
 
@@ -199,5 +209,42 @@ describe('parity harness: full 14-scenario suite on both sides', () => {
     assert.equal(report.summary.intentionalImprovement, 2);
     assert.equal(byScenario.get('publication_receipt_lost_then_reconciled')?.remoteWrites, 1);
     assert.equal(byScenario.get('publication_receipt_lost_then_reconciled')?.classification, 'exact_match');
+  });
+});
+
+describe('diagnostic log ceiling parity: frozen 4000 legacy vs unified 16 KiB workflow_run repair', () => {
+  it('preserves frozen 4000-char legacy defaults and enforces byte-identical 16 KiB workflow_run tail + sentinel + surrogate parity', () => {
+    assert.equal(JOB_LOG_LIMIT, 4_000);
+    assert.equal(DIAGNOSTIC_LOG_LIMIT, 4_000);
+    assert.equal(WORKFLOW_RUN_JOB_LOG_LIMIT, 16_384);
+    assert.equal(WORKFLOW_RUN_DIAGNOSTIC_LOG_LIMIT, 16_384);
+
+    // Position a surrogate pair ('\u{1F680}', length 2) straddling the exact 16_384-char boundary:
+    // prefix length = 10_000, emoji at [10_000..10_001], suffix length = 16_383 -> total = 26_385.
+    // text.slice(-16_384) starts at index 10_001 (the low surrogate of '\u{1F680}').
+    const prefix = 'a'.repeat(10_000);
+    const sentinel = '=== STAGE INPUT ===';
+    const tailError = 'ERROR: linker exited with status 1';
+    const suffixBody = 'x'.repeat(16_383 - sentinel.length - tailError.length - 2);
+    const input = `${prefix}\u{1F680}${sentinel}\n${suffixBody}\n${tailError}`;
+
+    const legacyRunner = boundJobLog(input);
+    const legacyTaskpack = boundDiagnosticLog(input);
+    assert.equal(legacyRunner.truncated, true);
+    assert.equal(legacyRunner.jobLogText.length <= 4_000, true);
+    assert.equal(legacyRunner.jobLogText, legacyTaskpack.jobLogText);
+    assert.equal(legacyRunner.truncated, legacyTaskpack.truncated);
+
+    const repairRunner = boundJobLog(input, WORKFLOW_RUN_JOB_LOG_LIMIT);
+    const repairTaskpack = boundDiagnosticLog(input, WORKFLOW_RUN_DIAGNOSTIC_LOG_LIMIT);
+    assert.equal(repairRunner.truncated, true);
+    assert.equal(repairTaskpack.truncated, true);
+    assert.equal(repairRunner.jobLogText.length <= WORKFLOW_RUN_JOB_LOG_LIMIT, true);
+    assert.equal(Buffer.from(repairRunner.jobLogText, 'utf8').toString('utf8'), repairRunner.jobLogText);
+    assert.equal(Buffer.from(repairTaskpack.jobLogText, 'utf8').toString('utf8'), repairTaskpack.jobLogText);
+    assert.equal(/=== .*? ===/.test(repairRunner.jobLogText), false);
+    assert.equal(repairRunner.jobLogText.endsWith(tailError), true);
+    assert.equal(repairRunner.jobLogText, repairTaskpack.jobLogText);
+    assert.equal(repairRunner.truncated, repairTaskpack.truncated);
   });
 });

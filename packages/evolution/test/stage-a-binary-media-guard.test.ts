@@ -215,13 +215,16 @@ test('collectChildBenchmarkArtifacts rejects all 6 forbidden binary media types 
       { name: 'nv.cubin', bytes: elfBytes, mediaType: 'application/x-nvidia-cubin' },
       { name: 'module.o', bytes: elfBytes, mediaType: 'application/x-object' },
     ]);
-    for (const bgMode of [undefined, 'benchmark-gate'] as const) {
-      const bgRes = await collectChildBenchmarkArtifacts(bgDir, true, undefined, bgMode);
-      assert.equal(bgRes.stageABlobs.length, 4);
-      assert.equal(bgRes.outputArtifacts.length, 4);
-      assert.equal(bgRes.stageABlobs[0]!.mediaType, 'application/octet-stream');
-      assert.equal(bgRes.stageABlobs[1]!.mediaType, 'application/octet-stream');
-    }
+    // Default (omitted evaluationMode) now resolves to host-execution and rejects binary media types
+    await assert.rejects(
+      () => collectChildBenchmarkArtifacts(bgDir, true, undefined, undefined),
+      (err: unknown) => err instanceof EvolutionError && err.code === 'ARTIFACT_INVALID',
+    );
+    const bgRes = await collectChildBenchmarkArtifacts(bgDir, true, undefined, 'benchmark-gate');
+    assert.equal(bgRes.stageABlobs.length, 4);
+    assert.equal(bgRes.outputArtifacts.length, 4);
+    assert.equal(bgRes.stageABlobs[0]!.mediaType, 'application/octet-stream');
+    assert.equal(bgRes.stageABlobs[1]!.mediaType, 'application/octet-stream');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -264,13 +267,26 @@ test('collectChildBenchmarkArtifacts rejects ELF magic unconditionally in host-e
     assert.equal(validRes.stageABlobs[0]!.name, 'audit-report.json');
     assert.equal(validRes.stageABlobs[1]!.name, 'compile.log');
 
-    // Existing benchmark-gate.v1 path: untyped and octet-stream ELF blobs remain allowed
+    // Default evaluationMode is host-execution: omits 4th arg -> rejects ELF magic
+    const defaultHostDir = join(root, 'default-host-execution-elf');
+    await writeBenchProofFixture(defaultHostDir, [
+      { name: 'kernel.cubin', bytes: elfBytes },
+    ]);
+    await assert.rejects(
+      () => collectChildBenchmarkArtifacts(defaultHostDir, true),
+      (err: unknown) =>
+        err instanceof EvolutionError
+        && err.code === 'ARTIFACT_INVALID'
+        && err.path === '/verdict/outputArtifacts/kernel.cubin',
+    );
+
+    // Explicit benchmark-gate.v1 path: untyped and octet-stream ELF blobs remain allowed
     const untypedDir = join(root, 'untyped-benchmark-gate');
     await writeBenchProofFixture(untypedDir, [
       { name: 'kernel.cubin', bytes: elfBytes },
       { name: 'default-cubin.bin', bytes: elfBytes, mediaType: 'application/octet-stream' },
     ]);
-    const untypedRes = await collectChildBenchmarkArtifacts(untypedDir, true);
+    const untypedRes = await collectChildBenchmarkArtifacts(untypedDir, true, undefined, 'benchmark-gate');
     assert.equal(untypedRes.stageABlobs.length, 2);
     assert.equal(untypedRes.stageABlobs[0]!.name, 'kernel.cubin');
     assert.equal(untypedRes.stageABlobs[1]!.name, 'default-cubin.bin');

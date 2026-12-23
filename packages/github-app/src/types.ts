@@ -199,14 +199,19 @@ export interface QueueCounts {
 // Installation token broker
 // ---------------------------------------------------------------------------
 
-export type InstallationTokenProfile = 'read_only' | 'publish_pull_request';
+export type InstallationTokenProfile =
+  | 'read_only'
+  | 'publish_pull_request'
+  | 'read_actions'
+  | 'dispatch_workflow';
 export const INSTALLATION_TOKEN_TTL_LIMIT_MS = 3_600_000;
 export const DEFAULT_TOKEN_REFRESH_MARGIN_MS = 300_000;
 
 export type InstallationTokenPermissions = Readonly<{
-  contents: 'read' | 'write';
+  contents?: 'read' | 'write';
   metadata: 'read' | 'write';
   pull_requests?: 'read' | 'write';
+  actions?: 'read' | 'write';
 }>;
 
 export interface InstallationTokenRequest {

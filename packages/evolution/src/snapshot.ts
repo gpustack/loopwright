@@ -12,7 +12,7 @@ import {
   type HardwareProvenance,
   type StructuredFinding,
 } from '@loopwright/core';
-import { MAX_RECEIPT_FILE_BYTES } from '@loopwright/hardware-runner';
+import { MAX_RECEIPT_FILE_BYTES } from '@loopwright/controller';
 import { EVOLUTION_BLOB_DEFAULT_MEDIA_TYPE, EVOLUTION_RECEIPT_MEDIA_TYPE } from './bundle.js';
 import {
   DEFAULT_MAX_BLOB_BYTES,
@@ -994,7 +994,9 @@ export async function writeCampaignSnapshot(options: WriteCampaignSnapshotOption
           );
         }
         const parsed = await verifyIndividualReceiptBytes(rawBytes, ind, {
-          expectedTargetCellId: campaign.manifest.spec.targetCellId,
+          ...(campaign.manifest.spec.targetCellId !== undefined
+            ? { expectedTargetCellId: campaign.manifest.spec.targetCellId }
+            : {}),
           allowSyntheticProbe: resolved.allowSyntheticProbe,
           allowHostAttested: resolved.allowHostAttested,
           ...(resolved.receiptSigningSecret !== undefined ? { receiptSigningSecret: resolved.receiptSigningSecret } : {}),
@@ -1445,7 +1447,9 @@ async function loadAndVerifySnapshot(options: VerifyCampaignSnapshotOptions): Pr
       );
     }
     const parsed = await verifyIndividualReceiptBytes(bytes, ind, {
-      expectedTargetCellId: campaign.manifest.spec.targetCellId,
+      ...(campaign.manifest.spec.targetCellId !== undefined
+        ? { expectedTargetCellId: campaign.manifest.spec.targetCellId }
+        : {}),
       allowSyntheticProbe: resolved.allowSyntheticProbe,
       allowHostAttested: resolved.allowHostAttested,
       ...(resolved.receiptSigningSecret !== undefined ? { receiptSigningSecret: resolved.receiptSigningSecret } : {}),

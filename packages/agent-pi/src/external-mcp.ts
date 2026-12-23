@@ -10,12 +10,16 @@ import {
   type McpTransport,
   type Tool,
 } from '@earendil-works/pi-mcp';
+import type { PageCursor } from '@loopwright/state';
 import { list } from './boundary.js';
-import { refuse } from './errors.js';
+import { PiFailure, refuse } from './errors.js';
 import type { ExternalMcpExecutorPort } from './execution.js';
 import { clampToolResultBytes, type ToolResult } from './tools.js';
+import { SsrfGuardError } from './ssrf-guard.js';
 
 export type { ExternalMcpExecutorPort, ToolResult };
+
+export const RESERVED_MCP_SERVER_IDS: ReadonlySet<string> = new Set(['workspace', 'web']);
 
 export const EXTERNAL_MCP_TOOL_NAME_PATTERN = /^mcp__([a-z][a-z0-9]*(?:[_-][a-z0-9]+)*)__([A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*)$/;
 const MCP_SERVER_ID_PATTERN = /^[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$/;
@@ -71,11 +75,43 @@ export interface ConnectedMcpServerSummary {
   readonly error: string | null;
 }
 
+export interface WebOperationLedgerRecord {
+  readonly state: string;
+  readonly intent: { readonly operationId: string; readonly targetIdentity: string };
+  readonly initialReceipt?: { readonly outcome: string } | null | undefined;
+  readonly reconciliation?: { readonly outcome: string } | null | undefined;
+}
+
+export interface WebOperationLedgerReader {
+  listOperations(input: { limit: number; cursor: PageCursor | null }):
+    | { readonly ok: true; readonly value: { readonly items: readonly WebOperationLedgerRecord[]; readonly next: PageCursor | null } }
+    | { readonly ok: false; readonly error: unknown };
+}
+
+export interface InProcessMcpToolDefinition {
+  readonly upstreamName: string;
+  readonly description: string;
+  readonly inputSchema: Readonly<Record<string, unknown>>;
+}
+
+export interface InProcessMcpServer {
+  readonly id: string;
+  readonly tools: readonly InProcessMcpToolDefinition[];
+  bindRunStore?(store: WebOperationLedgerReader | null): void;
+  callTool(
+    upstreamName: string,
+    args: Readonly<Record<string, unknown>>,
+    options: CallExternalMcpToolOptions,
+  ): Promise<ToolResult>;
+  close?(): Promise<void> | void;
+}
+
 export interface ConnectHostMcpOptions {
   readonly untrustedRoots?: readonly string[] | undefined;
   readonly trustedPathEnv?: string | undefined;
   readonly scrub?: ((text: string) => string) | undefined;
   readonly onLog?: ((message: string) => void) | undefined;
+  readonly inProcessServers?: readonly InProcessMcpServer[] | undefined;
 }
 
 export interface CallExternalMcpToolOptions {
@@ -354,11 +390,18 @@ export function sanitizeMcpToolInputSchema(rawSchema: unknown): Readonly<Record<
   return Object.freeze(obj);
 }
 
-interface RegisteredExternalTool {
-  readonly schema: ExternalMcpToolSchema;
-  readonly client: McpClient;
-  readonly timeoutMs: number;
-}
+type RegisteredToolEntry =
+  | {
+    readonly kind: 'external';
+    readonly schema: ExternalMcpToolSchema;
+    readonly client: McpClient;
+    readonly timeoutMs: number;
+  }
+  | {
+    readonly kind: 'in_process';
+    readonly schema: ExternalMcpToolSchema;
+    readonly server: InProcessMcpServer;
+  };
 
 interface ConnectedServerHandle {
   readonly id: string;
@@ -367,14 +410,16 @@ interface ConnectedServerHandle {
 }
 
 /**
- * Host-owned multi-server MCP client registry supporting both `stdio` and Streamable `http`
- * MCP servers. Keeps credentials and network/child-process authority strictly inside the
- * trusted host process while exposing scrubbed, byte-bounded `read_only` tool definitions.
+ * Host-owned multi-server MCP client registry supporting `stdio`, Streamable `http`,
+ * and reserved in-process MCP servers. Keeps credentials and network/child-process
+ * authority strictly inside the trusted host process while exposing scrubbed,
+ * byte-bounded `read_only` tool definitions.
  */
 export class HostMcpRegistry {
   readonly #servers: readonly ConnectedMcpServerSummary[];
   readonly #handles: readonly ConnectedServerHandle[];
-  readonly #toolsByName: ReadonlyMap<string, RegisteredExternalTool>;
+  readonly #inProcessServers: readonly InProcessMcpServer[];
+  readonly #toolsByName: ReadonlyMap<string, RegisteredToolEntry>;
   readonly #scrub: (text: string) => string;
   readonly #onLog: ((message: string) => void) | undefined;
   #closed = false;
@@ -382,12 +427,14 @@ export class HostMcpRegistry {
   private constructor(
     servers: readonly ConnectedMcpServerSummary[],
     handles: readonly ConnectedServerHandle[],
-    toolsByName: ReadonlyMap<string, RegisteredExternalTool>,
+    inProcessServers: readonly InProcessMcpServer[],
+    toolsByName: ReadonlyMap<string, RegisteredToolEntry>,
     scrub: (text: string) => string,
     onLog: ((message: string) => void) | undefined,
   ) {
     this.#servers = Object.freeze([...servers]);
     this.#handles = handles;
+    this.#inProcessServers = Object.freeze([...inProcessServers]);
     this.#toolsByName = toolsByName;
     this.#scrub = scrub;
     this.#onLog = onLog;
@@ -403,16 +450,62 @@ export class HostMcpRegistry {
 
     const summaries: ConnectedMcpServerSummary[] = [];
     const handles: ConnectedServerHandle[] = [];
-    const toolsByName = new Map<string, RegisteredExternalTool>();
+    const inProcessServers: InProcessMcpServer[] = [];
+    const toolsByName = new Map<string, RegisteredToolEntry>();
     const usedNames = new Set<string>(['mcp__workspace__read_file']);
     const seenServerIds = new Set<string>();
 
     try {
+      for (const srv of options.inProcessServers ?? []) {
+        if (
+          srv.id.length > MAX_MCP_SERVER_ID_LENGTH
+          || !MCP_SERVER_ID_PATTERN.test(srv.id)
+          || srv.id === 'workspace'
+        ) {
+          throw new Error(`Invalid or reserved in-process MCP server id "${srv.id}"`);
+        }
+        if (seenServerIds.has(srv.id)) {
+          throw new Error(`Duplicate MCP server id "${srv.id}"`);
+        }
+        seenServerIds.add(srv.id);
+        const registeredForServer: string[] = [];
+        for (const tool of srv.tools.slice(0, MAX_TOOLS_PER_SERVER)) {
+          if (toolsByName.size >= MAX_TOTAL_EXTERNAL_MCP_TOOLS) break;
+          const segment = sanitizeToolSegment(tool.upstreamName, usedNames, srv.id);
+          const fullName = `mcp__${srv.id}__${segment}`;
+          usedNames.add(fullName);
+          const description = scrub((tool.description || `MCP tool ${tool.upstreamName} from ${srv.id}`).slice(0, 2048));
+          const schema: ExternalMcpToolSchema = Object.freeze({
+            name: fullName,
+            serverId: srv.id,
+            upstreamName: tool.upstreamName,
+            description: `[MCP ${srv.id}/${tool.upstreamName}] ${description}`,
+            inputSchema: sanitizeMcpToolInputSchema(tool.inputSchema),
+          });
+          toolsByName.set(fullName, { kind: 'in_process', schema, server: srv });
+          registeredForServer.push(fullName);
+        }
+        inProcessServers.push(srv);
+        summaries.push(Object.freeze({
+          id: srv.id,
+          transport: 'http',
+          status: 'connected',
+          toolNames: Object.freeze(registeredForServer),
+          error: null,
+        }));
+        options.onLog?.(
+          `Connected in-process MCP server "${srv.id}": ${registeredForServer.length} tool${registeredForServer.length === 1 ? '' : 's'} ready`,
+        );
+      }
+
+      usedNames.add('mcp__web__fetch');
+      usedNames.add('mcp__web__search');
+
       for (const config of configs) {
         if (
           config.id.length > MAX_MCP_SERVER_ID_LENGTH
           || !MCP_SERVER_ID_PATTERN.test(config.id)
-          || config.id === 'workspace'
+          || RESERVED_MCP_SERVER_IDS.has(config.id)
         ) {
           throw new Error(`Invalid or reserved MCP server id "${config.id}"`);
         }
@@ -509,7 +602,7 @@ export class HostMcpRegistry {
               description: `[MCP ${config.id}/${tool.name}] ${description}`,
               inputSchema: sanitizeMcpToolInputSchema(tool.inputSchema),
             });
-            toolsByName.set(fullName, { schema, client, timeoutMs });
+            toolsByName.set(fullName, { kind: 'external', schema, client, timeoutMs });
             registeredForServer.push(fullName);
           }
 
@@ -542,13 +635,22 @@ export class HostMcpRegistry {
         }
       }
 
-      return new HostMcpRegistry(summaries, handles, toolsByName, scrub, options.onLog);
+      return new HostMcpRegistry(summaries, handles, inProcessServers, toolsByName, scrub, options.onLog);
     } catch (error) {
       for (const handle of handles) {
         await handle.client.close().catch(() => undefined);
         await handle.transport.close().catch(() => undefined);
       }
+      for (const srv of inProcessServers) {
+        await Promise.resolve(srv.close?.()).catch(() => undefined);
+      }
       throw error;
+    }
+  }
+
+  bindRunStore(store: WebOperationLedgerReader | null): void {
+    for (const srv of this.#inProcessServers) {
+      srv.bindRunStore?.(store);
     }
   }
 
@@ -612,6 +714,39 @@ export class HostMcpRegistry {
     }
 
     try {
+      if (entry.kind === 'in_process') {
+        const rawResult = await entry.server.callTool(
+          entry.schema.upstreamName,
+          { ...args },
+          options,
+        );
+        const textParts: string[] = [];
+        let nonTextCount = 0;
+        for (const block of rawResult.content) {
+          if (block.type === 'text') {
+            textParts.push(this.#scrub(block.text));
+          } else {
+            nonTextCount += 1;
+          }
+        }
+        if (nonTextCount > 0) {
+          textParts.push(`[${nonTextCount} non-text MCP content block(s) omitted in text-only session]`);
+        }
+        if (textParts.length === 0) {
+          textParts.push(rawResult.isError ? 'MCP tool returned an empty error response.' : '(empty MCP tool response)');
+        }
+        const elapsedMs = Math.max(1, Math.round(performance.now() - startedMs));
+        this.#onLog?.(
+          `MCP ${entry.schema.serverId}/${entry.schema.upstreamName} ${rawResult.isError ? 'returned error' : 'completed'} (${elapsedMs}ms)`,
+        );
+        const shaped: ToolResult = {
+          content: [{ type: 'text', text: textParts.join('\n') }],
+          ...(rawResult.isError === true ? { isError: true } : {}),
+          details: null,
+        };
+        return clampToolResultBytes(shaped, options.maxResultBytes, { tool: 'bash' });
+      }
+
       const rawResult = await entry.client.callTool(
         entry.schema.upstreamName,
         { ...args },
@@ -645,6 +780,14 @@ export class HostMcpRegistry {
     } catch (error) {
       const elapsedMs = Math.max(1, Math.round(performance.now() - startedMs));
       const detail = this.#scrub(error instanceof Error ? error.message : String(error));
+      if (
+        error instanceof PiFailure
+        || options.signal?.aborted === true
+        || (error instanceof SsrfGuardError && error.code === 'SSRF_ABORTED')
+      ) {
+        this.#onLog?.(`MCP ${entry.schema.serverId}/${entry.schema.upstreamName} aborted/refused (${elapsedMs}ms): ${detail}`);
+        throw error;
+      }
       this.#onLog?.(`MCP ${entry.schema.serverId}/${entry.schema.upstreamName} failed (${elapsedMs}ms): ${detail}`);
       return clampToolResultBytes(
         {
@@ -665,5 +808,30 @@ export class HostMcpRegistry {
       await handle.client.close().catch(() => undefined);
       await handle.transport.close().catch(() => undefined);
     }
+    for (const srv of this.#inProcessServers) {
+      await Promise.resolve(srv.close?.()).catch(() => undefined);
+    }
   }
 }
+
+export {
+  DEFAULT_WEB_FETCH_MAX_BYTES,
+  DEFAULT_WEB_FETCH_MAX_CALLS,
+  DEFAULT_WEB_FETCH_TIMEOUT_SECONDS,
+  DEFAULT_WEB_SEARCH_MAX_CALLS,
+  DEFAULT_WEB_SEARCH_MAX_RESULTS,
+  DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS,
+  countPersistedWebCalls,
+  createWebMcpServer,
+  escapeUntrustedDelimiters,
+  escapeUntrustedWebDelimiters,
+  frameUntrustedWebContent,
+  renderSearchBodyTemplate,
+  resolveRfc6901Pointer,
+  stripGuidanceSentinels,
+  type CreateWebMcpServerOptions,
+  type PersistedWebCallCounts,
+  type WebFetchToolConfig,
+  type WebSearchToolConfig,
+  type WebToolsConfig,
+} from './web-tools.js';

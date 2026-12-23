@@ -4,14 +4,12 @@ export class UsageError extends Error { constructor() { super('CLI_USAGE'); } }
 export type StepAction = 'next' | 'submit' | 'cancel';
 export type DigestAction = 'sync';
 export type SuiteAction = 'check' | 'resolve';
-export type RunnerAction = 'relay' | 'worker';
 export type EvolveAction = 'check' | 'run' | 'resume' | 'status' | 'inspect' | 'summary' | 'export' | 'import';
 export interface Arguments {
-  readonly command: 'init' | 'check' | 'run' | 'resume' | 'reconcile' | 'status' | 'inspect' | 'closure' | 'app-serve' | 'step' | 'digest' | 'suite' | 'runner' | 'evolve';
+  readonly command: 'init' | 'check' | 'run' | 'resume' | 'reconcile' | 'status' | 'inspect' | 'closure' | 'app-serve' | 'step' | 'digest' | 'suite' | 'evolve';
   readonly stepAction?: StepAction;
   readonly digestAction?: DigestAction;
   readonly suiteAction?: SuiteAction;
-  readonly runnerAction?: RunnerAction;
   readonly evolveAction?: EvolveAction;
   readonly roleModelOverrides?: readonly RoleModelOverride[];
   readonly values: ReadonlyMap<string, string>;
@@ -23,10 +21,10 @@ interface CommandRule {
   readonly flags: readonly string[];
   readonly allowRoleModel?: boolean;
 }
-const commands: Record<Exclude<Arguments['command'], 'step' | 'digest' | 'suite' | 'runner' | 'evolve'>, CommandRule> = {
+const commands: Record<Exclude<Arguments['command'], 'step' | 'digest' | 'suite' | 'evolve'>, CommandRule> = {
   init: { required: ['directory'], values: ['directory'], flags: ['force', 'json'] },
   check: { required: ['config', 'registry', 'registry-sha256'], values: ['config', 'registry', 'registry-sha256', 'output'], flags: ['json'], allowRoleModel: true },
-  run: { required: [], values: ['config', 'registry', 'registry-sha256', 'taskpack', 'mode', 'baseline-alignment', 'source-revision', 'repo', 'run-root', 'run-id', 'output', 'output-format', 'step-summary-file', 'allow-host-mounts'], flags: ['json', 'dry-run', 'allow-privileged', 'allow-workflow-writes'], allowRoleModel: true },
+  run: { required: [], values: ['config', 'registry', 'registry-sha256', 'taskpack', 'mode', 'baseline-alignment', 'source-revision', 'repo', 'run-root', 'run-id', 'output', 'output-format', 'step-summary-file', 'allow-host-mounts'], flags: ['json', 'dry-run', 'allow-privileged', 'allow-workflow-writes', 'allow-unisolated-web'], allowRoleModel: true },
   resume: { required: ['config', 'registry', 'registry-sha256', 'repo', 'run-root', 'run-id'], values: ['config', 'registry', 'registry-sha256', 'repo', 'run-root', 'run-id', 'output-format', 'step-summary-file'], flags: ['json', 'allow-privileged', 'allow-workflow-writes'], allowRoleModel: true },
   reconcile: { required: ['config', 'registry', 'registry-sha256', 'repo', 'run-root', 'run-id', 'receipt'], values: ['config', 'registry', 'registry-sha256', 'repo', 'run-root', 'run-id', 'receipt', 'output', 'output-format', 'step-summary-file'], flags: ['json', 'allow-workflow-writes'] },
   status: { required: ['run-root', 'run-id'], values: ['run-root', 'run-id'], flags: ['json'] },
@@ -49,20 +47,8 @@ const suiteRules: Record<SuiteAction, CommandRule> = {
   },
   resolve: {
     required: ['suite'],
-    values: ['suite', 'repo', 'event', 'schedule', 'comment-body', 'pr-head-ref', 'pr-base-ref', 'domain'],
+    values: ['suite', 'repo', 'event', 'event-path', 'changed-files', 'schedule', 'comment-body', 'pr-head-ref', 'pr-base-ref', 'domain'],
     flags: ['json'],
-  },
-};
-const runnerRules: Record<RunnerAction, CommandRule> = {
-  relay: {
-    required: ['config'],
-    values: ['config'],
-    flags: ['json'],
-  },
-  worker: {
-    required: ['config'],
-    values: ['config'],
-    flags: ['once', 'json'],
   },
 };
 const evolveRules: Record<EvolveAction, CommandRule> = {
@@ -73,13 +59,13 @@ const evolveRules: Record<EvolveAction, CommandRule> = {
   },
   run: {
     required: ['campaign'],
-    values: ['campaign', 'state', 'campaign-dir', 'root', 'repo', 'out', 'format'],
-    flags: ['allow-synthetic-probe', 'json'],
+    values: ['campaign', 'state', 'campaign-dir', 'root', 'repo', 'out', 'format', 'seed-from'],
+    flags: ['allow-synthetic-probe', 'allow-unisolated-web', 'json'],
   },
   resume: {
     required: [],
     values: ['campaign', 'campaign-dir', 'root', 'repo', 'out', 'format'],
-    flags: ['allow-synthetic-probe', 'json'],
+    flags: ['allow-synthetic-probe', 'allow-unisolated-web', 'json'],
   },
   status: {
     required: [],
@@ -112,13 +98,13 @@ const stepRules: Record<StepAction, CommandRule> = {
   next: {
     required: ['run-root', 'run-id'],
     values: ['run-root', 'run-id', 'config', 'registry', 'registry-sha256', 'taskpack', 'repo', 'mode', 'baseline-alignment', 'source-revision', 'output-format', 'step-summary-file', 'allow-host-mounts'],
-    flags: ['reissue-lease', 'json', 'allow-privileged', 'allow-workflow-writes'],
+    flags: ['reissue-lease', 'json', 'allow-privileged', 'allow-workflow-writes', 'allow-unisolated-web'],
     allowRoleModel: true,
   },
   submit: {
     required: ['run-root', 'run-id', 'lease'],
     values: ['run-root', 'run-id', 'lease', 'submission-file', 'status', 'reason', 'output-format', 'step-summary-file', 'allow-host-mounts'],
-    flags: ['json', 'allow-privileged', 'allow-workflow-writes'],
+    flags: ['json', 'allow-privileged', 'allow-workflow-writes', 'allow-unisolated-web'],
   },
   cancel: {
     required: ['run-root', 'run-id'],
@@ -293,27 +279,12 @@ export function parseArguments(argv: readonly string[]): Arguments {
     parseOptions(2, key => rule.flags.includes(key), key => rule.values.includes(key), false);
     if (rule.required.some(key => !values.has(key))) throw new UsageError();
     if (values.get('suite')!.trim().length === 0) throw new UsageError();
-    for (const nonEmptyKey of ['repo', 'event', 'schedule', 'pr-head-ref', 'pr-base-ref', 'domain']) {
+    for (const nonEmptyKey of ['repo', 'event', 'event-path', 'schedule', 'pr-head-ref', 'pr-base-ref', 'domain']) {
       if (values.has(nonEmptyKey) && values.get(nonEmptyKey)!.trim().length === 0) throw new UsageError();
     }
     return {
       command: 'suite',
       suiteAction: rawAction,
-      values,
-      flags,
-    };
-  }
-
-  if (rawCommand === 'runner') {
-    const rawAction = argv[1];
-    if (rawAction !== 'relay' && rawAction !== 'worker') throw new UsageError();
-    const rule = runnerRules[rawAction];
-    parseOptions(2, key => rule.flags.includes(key), key => rule.values.includes(key), false);
-    if (rule.required.some(key => !values.has(key))) throw new UsageError();
-    if (values.get('config')!.trim().length === 0) throw new UsageError();
-    return {
-      command: 'runner',
-      runnerAction: rawAction,
       values,
       flags,
     };
@@ -371,7 +342,7 @@ export function parseArguments(argv: readonly string[]): Arguments {
     };
   }
 
-  const command = rawCommand as Exclude<Arguments['command'], 'step' | 'digest' | 'suite' | 'runner' | 'evolve'>;
+  const command = rawCommand as Exclude<Arguments['command'], 'step' | 'digest' | 'suite' | 'evolve'>;
   if (!Object.hasOwn(commands, command)) throw new UsageError();
   const rule = commands[command];
   parseOptions(1, key => rule.flags.includes(key), key => rule.values.includes(key), rule.allowRoleModel === true);
@@ -406,6 +377,7 @@ export function parseArguments(argv: readonly string[]): Arguments {
         ['repo', 'run-root', 'run-id', 'output-format', 'step-summary-file', 'allow-host-mounts'].some(key => values.has(key))
         || flags.has('allow-privileged')
         || flags.has('allow-workflow-writes')
+        || flags.has('allow-unisolated-web')
       )) throw new UsageError();
     }
   }

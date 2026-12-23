@@ -22,6 +22,16 @@ import {
 } from '@loopwright/core';
 import { SecretScrubber } from './scrubber.js';
 import { STANDARD_PI_PROVIDER_ENV } from '@loopwright/agent-pi/catalog';
+import {
+  HtmlExtractError,
+  MAX_CANONICAL_TOKENS,
+  MAX_CANONICAL_TOKEN_BYTES,
+  MAX_REGEX_WORKER_TIMEOUT_MS,
+  MAX_SSRF_RESPONSE_BYTES,
+  normalizeDnsHostname,
+  validateSafeSubsetRegex,
+  validateWebDomainPattern,
+} from '@loopwright/agent-pi/web';
 import { DECISION_PROVIDER_API_KEY_ENV } from '@loopwright/decisions';
 import {
   DEFAULT_MEMORY_MAX_ENTRIES,
@@ -31,19 +41,27 @@ import {
 import {
   BASELINE_ALIGNMENT_POLICIES, DEFAULT_BASELINE_ALIGNMENT_POLICY,
   DEFAULT_BASELINE_MAX_CONFLICT_BYTES, DEFAULT_BASELINE_MAX_CONFLICT_FILES,
-  DEFAULT_COMMENT_PREFIXES, GITHUB_PROTECTED_AUTOMATION_PATHS, LOCAL_PROTECTED_AUTOMATION_PATHS,
+  DEFAULT_COMMENT_PREFIXES, DEFAULT_REPAIR_CHAIN_BRANCH_PREFIX,
+  DEFAULT_REPAIR_CHAIN_MAX_ITERATIONS, DEFAULT_REPAIR_CHAIN_MAX_PRS_PER_24H,
+  DEFAULT_WORKFLOW_RUN_TRIGGER_CONCLUSIONS, DEFAULT_WORKFLOW_RUN_TRIGGER_EVENTS,
+  GITHUB_PROTECTED_AUTOMATION_PATHS, LOCAL_PROTECTED_AUTOMATION_PATHS,
   LOCAL_COMMAND_GATE_ENDPOINT_ID, MAX_BASELINE_MAX_CONFLICT_BYTES, MAX_BASELINE_MAX_CONFLICT_FILES,
-  MAX_STEP_REWORKS, MAX_TASKPACK_ROLES, MAX_TASKPACK_STEPS,
+  MAX_PULL_REQUEST_CHANGED_FILES, MAX_REPAIR_CHAIN_ITERATIONS_CEILING, MAX_REPAIR_CHAIN_PRS_PER_24H_CEILING,
+  MAX_SLICE_KEYS_PER_ENTRY, MAX_SLICE_PATH_MAP_RULES, MAX_STEP_REWORKS,
+  MAX_TASKPACK_ROLES, MAX_TASKPACK_STEPS, MAX_TASKPACK_TRIGGER_EVENTS, MAX_TRIGGER_FILTER_ITEMS,
   MIN_BASELINE_MAX_CONFLICT_BYTES, MIN_BASELINE_MAX_CONFLICT_FILES,
-  MULTI_TENANT_HOST_POLICY, TASKPACK_COMMENT_COMMANDS, TASKPACK_MANIFEST_API_VERSION,
+  MULTI_TENANT_HOST_POLICY, REPOSITORY_FULL_NAME_PATTERN, SLICE_IDENTIFIER_PATTERN,
+  SLICE_SCRIPT_MAX_TIMEOUT_SECONDS, TASKPACK_COMMENT_COMMANDS, TASKPACK_MANIFEST_API_VERSION,
   TASKPACK_MANIFEST_BYTES, TASKPACK_OUTPUT_FORMATS, TASKPACK_TOOL_NAMES, TaskpackError,
+  WORKFLOW_RUN_TRIGGER_CONCLUSIONS,
   type BaselineAlignmentConfig, type BaselineAlignmentOverride, type BaselineAlignmentPolicy,
   type CandidateScopeSnapshot,
   type CommandMountMode,
   type ExecutionHostPolicy, type PolicyProfile,
+  type PullRequestMergedTriggerMatcher, type PullRequestMergedTriggerWhere,
   type ResolvedBaselineAlignmentConfig, type ResolvedCommandMount, type ResolvedTaskpackExecutionCapabilities,
   type SandboxBackendId, type SandboxCapability,
-  type SandboxNetworkMode, type TargetMatrixCell,
+  type SandboxNetworkMode, type TagPushedTriggerMatcher, type TargetMatrixCell,
   type TaskpackCheckParameterValue, type TaskpackCommentCommand, type TaskpackDecisionDisclosurePolicy,
   type TaskpackDecisionProviderKind, type TaskpackDecisionsDeclaration, type TaskpackDecisionTriageRule,
   type TaskpackDecisionTriageRuleKind, type TaskpackDecisionTriageSeverity,
@@ -53,13 +71,24 @@ import {
   type TaskpackLimitsDeclaration, type TaskpackManifest, type TaskpackManifestWithProposal, type TaskpackMcpDeclaration,
   type TaskpackMcpServerDeclaration, type TaskpackMemoryApplyMode, type TaskpackMemoryDeclaration,
   type TaskpackMemoryNoBudgetMode, type TaskpackModelDeclaration, type TaskpackOutputDeclaration,
-  type TaskpackOutputFormat, type TaskpackPreflightDeclaration, type TaskpackProposalDeclaration,
-  type TaskpackPublicationDeclaration, type TaskpackResourceEntry, type TaskpackRoleDeclaration, type TaskpackRolePurpose,
-  type TaskpackSandboxDeclaration, type TaskpackStdioMcpServerDeclaration, type TaskpackStepDeclaration,
+  type TaskpackOutputFormat, type TaskpackOutputsDeclaration, type TaskpackPathMapSliceOutputDeclaration,
+  type TaskpackPreflightDeclaration, type TaskpackProposalDeclaration,
+  type TaskpackPublicationDeclaration, type TaskpackRepairChainDeclaration, type TaskpackResourceEntry,
+  type TaskpackRoleDeclaration, type TaskpackRolePurpose,
+  type TaskpackSandboxDeclaration, type TaskpackScriptSliceOutputDeclaration,
+  type TaskpackSliceOutputDeclaration, type TaskpackSlicePathMapRule, type TaskpackSliceRecord,
+  type TaskpackStdioMcpServerDeclaration, type TaskpackStepDeclaration,
   type TaskpackStepKind, type TaskpackSubmissionDeclaration, type TaskpackTargetDeclaration,
-  type TaskpackToolName, type TaskpackTriggersDeclaration, type TaskpackUpstreamDescriptor,
+  type TaskpackToolName, type TaskpackTriggerEventContext, type TaskpackTriggerEventMatcher,
+  type TaskpackTriggerMatchResult, type TaskpackTriggersDeclaration, type TaskpackUpstreamDescriptor,
+  type TaskpackUpstreamExtractSpec,
   type TaskpackUpstreamGroupDeclaration, type TaskpackUpstreamGroupPolicy,
+  type TaskpackGitFileUpstreamDescriptor, type TaskpackHttpPageUpstreamDescriptor,
+  type TaskpackLegacyUpstreamDescriptor, type TaskpackLegacyUpstreamKind,
   type TaskpackV2CheckDeclaration, type TaskpackV2Manifest,
+  type TaskpackWebDeclaration, type TaskpackWebFetchDeclaration, type TaskpackWebSearchDeclaration,
+  type TableColumnSelector, type WorkflowRunCompletedTriggerMatcher, type WorkflowRunCompletedTriggerWhere,
+  type WorkflowRunTriggerConclusion,
 } from './types.js';
 import { parseYamlDocument, type Json } from './yaml.js';
 import { validateTaskpackModelsDeclaration } from './models-config.js';
@@ -68,6 +97,9 @@ export { MULTI_TENANT_HOST_POLICY };
 export type { Json };
 
 export const IDENTIFIER_PATTERN = /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/;
+export const WORKFLOW_FILE_PATH_PATTERN = /^\.github\/workflows\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:yml|yaml)$/;
+export const SAFE_WORKFLOW_BASENAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:yml|yaml)$/;
+const GITHUB_TRIGGER_EVENT_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
 const TARGET_BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
 const COMMENT_PREFIX_PATTERN = /^\/[A-Za-z0-9_-]{0,31}$/;
 const FIELD_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -93,6 +125,17 @@ const RESERVED_COMMAND_ENV_NAMES = new Set([
 const RESERVED_COMMAND_ENV_PREFIXES = [
   'LOOPWRIGHT_', 'INPUT_', 'GITHUB_APP_', 'ACTIONS_', 'RUNNER_', 'LD_', 'DYLD_', 'GIT_',
 ] as const;
+const FORBIDDEN_WEB_SEARCH_API_KEY_ENV_PREFIXES = [
+  'LOOPWRIGHT_', 'INPUT_', 'GITHUB_APP_', 'ACTIONS_', 'RUNNER_', 'AWS_', 'LD_', 'DYLD_', 'GIT_',
+] as const;
+const FORBIDDEN_WEB_SEARCH_AUTH_HEADERS: ReadonlySet<string> = new Set([
+  'host', 'content-length', 'transfer-encoding', 'connection', 'keep-alive', 'te', 'trailer', 'upgrade',
+]);
+const SAFE_GIT_REF_PATTERN = /^[A-Za-z0-9_./@^~{}-]{1,256}$/;
+const WEB_QUERY_PARAM_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
+const LEGACY_UPSTREAM_KINDS: ReadonlySet<string> = new Set<TaskpackLegacyUpstreamKind>([
+  'github-release', 'git-tag', 'git-commit', 'http-json', 'custom-table',
+]);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u;
 const DOTTED_VERSION_RE = /^\d+(?:\.\d+)*$/;
@@ -394,6 +437,7 @@ export function resolveExecutionCapabilities(
     allowCheckNetwork: overrides.allowCheckNetwork ?? privilegedDefault,
     allowWorkflowWrites: overrides.allowWorkflowWrites ?? false,
     allowAgentNetwork: overrides.allowAgentNetwork ?? false,
+    ...(overrides.allowUnisolatedWeb !== undefined ? { allowUnisolatedWeb: overrides.allowUnisolatedWeb } : {}),
   });
 }
 
@@ -522,6 +566,7 @@ export function validateExecutionAuthority(
     || caps?.mountReadOnlyGit === true
     || caps?.allowCheckNetwork === true
     || caps?.allowAgentNetwork === true
+    || caps?.allowUnisolatedWeb === true
   );
   const requiresPrivileged = (
     execution?.mode === 'privileged'
@@ -560,6 +605,13 @@ export function validateExecutionAuthority(
       'TASKPACK_SCOPE_VIOLATION',
       'manifest declares allowWorkflowWrites: true without operator host authorization (allowWorkflowWrites)',
       '/spec/execution/capabilities/allowWorkflowWrites',
+    );
+  }
+  if (caps?.allowUnisolatedWeb === true && hostPolicy.allowUnisolatedWeb !== true) {
+    throw new TaskpackError(
+      'TASKPACK_HOST_BINDING_INVALID',
+      'manifest declares allowUnisolatedWeb: true without operator host authorization (allowUnisolatedWeb)',
+      '/spec/execution/capabilities/allowUnisolatedWeb',
     );
   }
 }
@@ -602,32 +654,343 @@ export type GitHubTriggerEvent =
   | {
     readonly eventName: string;
     readonly commentCommand?: TaskpackCommentCommand | string | undefined;
+    readonly payload?: unknown | undefined;
+    readonly repositoryFullName?: string | undefined;
+    readonly changedFiles?: readonly string[] | undefined;
+    readonly changedFilesCount?: number | undefined;
   };
 
-/** True when at least one GitHub event or comment command trigger is declared on `spec.triggers`. */
+/** True when at least one GitHub event, comment command, or declarative event matcher is declared on `spec.triggers`. */
 export function hasAnyDeclaredGitHubTrigger(triggers: TaskpackTriggersDeclaration): boolean {
   return triggers.schedule
     || triggers.workflowDispatch
     || triggers.releasePublished
-    || triggers.commentCommands.length > 0;
+    || triggers.commentCommands.length > 0
+    || (triggers.events !== undefined && triggers.events.length > 0);
+}
+
+function isSameRepositoryRecord(
+  candidateRepo: unknown,
+  expectedRepoFullName: string | undefined,
+  baseRepo: unknown,
+): boolean {
+  if (expectedRepoFullName === undefined || !REPOSITORY_FULL_NAME_PATTERN.test(expectedRepoFullName)) {
+    return false;
+  }
+  if (!isPlainObjectRecord(candidateRepo)) return false;
+  const fullName = candidateRepo['full_name'];
+  if (typeof fullName !== 'string' || fullName.trim().length === 0) return false;
+  if (fullName.trim().toLowerCase() !== expectedRepoFullName.trim().toLowerCase()) return false;
+  if (candidateRepo['fork'] === true) {
+    const sameForkRepo = isPlainObjectRecord(baseRepo)
+      && baseRepo['fork'] === true
+      && typeof candidateRepo['id'] === 'number'
+      && candidateRepo['id'] === baseRepo['id'];
+    if (!sameForkRepo) return false;
+  }
+  return true;
+}
+
+function resolvePayloadRepositoryFullName(
+  payload: Record<string, Json>,
+  explicitRepoFullName: string | undefined,
+): { readonly ok: true; readonly repositoryFullName: string | undefined } | { readonly ok: false; readonly reason: string } {
+  const payloadRepoObj = isPlainObjectRecord(payload['repository']) ? payload['repository'] : undefined;
+  const payloadRepoFullName = typeof payloadRepoObj?.['full_name'] === 'string' && payloadRepoObj['full_name'].trim().length > 0
+    ? payloadRepoObj['full_name'].trim()
+    : undefined;
+  const trimmedExplicit = explicitRepoFullName?.trim();
+  const explicitRepo = trimmedExplicit !== undefined && trimmedExplicit.length > 0 ? trimmedExplicit : undefined;
+  if (
+    explicitRepo !== undefined
+    && payloadRepoFullName !== undefined
+    && explicitRepo.toLowerCase() !== payloadRepoFullName.toLowerCase()
+  ) {
+    return { ok: false, reason: 'repository_mismatch' };
+  }
+  return { ok: true, repositoryFullName: explicitRepo ?? payloadRepoFullName };
 }
 
 /**
- * Check whether an incoming GitHub event (and optional comment command) is explicitly declared
- * by the manifest's `spec.triggers`. Fails closed (`false`) for undeclared or unknown events.
+ * Payload-aware evaluator for `spec.triggers` (both legacy flags and declarative `spec.triggers.events`).
+ * Enforces fail-closed invariants:
+ * - `pull_request.merged`: `action === 'closed'`, `pull_request.merged === true`, same-repo head, `<= 3000` changed files.
+ * - `tag.pushed`: `deleted !== true`, `refs/tags/<tag>` prefix match.
+ * - `workflow_run.completed`: `action === 'completed'`, exact `.github/workflows/<file>.yml|yaml` path, same-repo `head_repository`, allowed triggering `event` and `conclusion`.
+ */
+export function matchTaskpackTriggerEvent(
+  triggers: TaskpackTriggersDeclaration,
+  eventContext: TaskpackTriggerEventContext,
+): TaskpackTriggerMatchResult {
+  const { eventName, payload, changedFiles, changedFilesCount, commentCommand } = eventContext;
+  switch (eventName) {
+    case 'schedule':
+      return triggers.schedule === true
+        ? Object.freeze({ matched: true, reason: 'matched' })
+        : Object.freeze({ matched: false, reason: 'trigger_not_declared' });
+    case 'workflow_dispatch':
+      return triggers.workflowDispatch === true
+        ? Object.freeze({ matched: true, reason: 'matched' })
+        : Object.freeze({ matched: false, reason: 'trigger_not_declared' });
+    case 'release': {
+      if (triggers.releasePublished !== true) {
+        return Object.freeze({ matched: false, reason: 'trigger_not_declared' });
+      }
+      if (payload !== undefined) {
+        if (!isPlainObjectRecord(payload)) {
+          return Object.freeze({ matched: false, reason: 'invalid_payload' });
+        }
+        if (payload['action'] !== 'published') {
+          return Object.freeze({ matched: false, reason: 'release_not_published' });
+        }
+      }
+      return Object.freeze({ matched: true, reason: 'matched' });
+    }
+    case 'issue_comment':
+    case 'pull_request_review':
+    case 'pull_request_review_comment': {
+      const ok = commentCommand !== undefined
+        ? (triggers.commentCommands as readonly string[]).includes(commentCommand)
+        : triggers.commentCommands.length > 0;
+      return ok
+        ? Object.freeze({ matched: true, reason: 'matched' })
+        : Object.freeze({ matched: false, reason: 'trigger_not_declared' });
+    }
+    case 'pull_request':
+    case 'pull_request.merged': {
+      const matchers = (triggers.events ?? []).filter(
+        (m): m is PullRequestMergedTriggerMatcher => m.on === 'pull_request.merged',
+      );
+      if (matchers.length === 0) {
+        return Object.freeze({ matched: false, reason: 'trigger_not_declared' });
+      }
+      if (!isPlainObjectRecord(payload)) {
+        return Object.freeze({ matched: false, reason: 'invalid_payload' });
+      }
+      if (payload['action'] !== undefined && payload['action'] !== 'closed') {
+        return Object.freeze({ matched: false, reason: 'pull_request_not_closed' });
+      }
+      const pr = payload['pull_request'];
+      if (!isPlainObjectRecord(pr)) {
+        return Object.freeze({ matched: false, reason: 'invalid_payload' });
+      }
+      if (pr['merged'] !== true) {
+        return Object.freeze({ matched: false, reason: 'pull_request_not_merged' });
+      }
+      const repoResolution = resolvePayloadRepositoryFullName(payload, eventContext.repositoryFullName);
+      if (!repoResolution.ok) {
+        return Object.freeze({ matched: false, reason: repoResolution.reason });
+      }
+      const head = isPlainObjectRecord(pr['head']) ? pr['head'] : undefined;
+      const base = isPlainObjectRecord(pr['base']) ? pr['base'] : undefined;
+      const baseRepo = base !== undefined && isPlainObjectRecord(base['repo'])
+        ? base['repo']
+        : (isPlainObjectRecord(payload['repository']) ? payload['repository'] : undefined);
+      if (head === undefined || !isSameRepositoryRecord(head['repo'], repoResolution.repositoryFullName, baseRepo)) {
+        return Object.freeze({ matched: false, reason: 'cross_fork_pull_request' });
+      }
+
+      const payloadChangedFilesCount = pr['changed_files'];
+      if (payloadChangedFilesCount !== undefined) {
+        if (
+          typeof payloadChangedFilesCount !== 'number'
+          || !Number.isSafeInteger(payloadChangedFilesCount)
+          || payloadChangedFilesCount < 0
+          || payloadChangedFilesCount > MAX_PULL_REQUEST_CHANGED_FILES
+        ) {
+          return Object.freeze({ matched: false, reason: 'pull_request_changed_files_exceeded' });
+        }
+      }
+      if (changedFilesCount !== undefined) {
+        if (
+          !Number.isSafeInteger(changedFilesCount)
+          || changedFilesCount < 0
+          || changedFilesCount > MAX_PULL_REQUEST_CHANGED_FILES
+        ) {
+          return Object.freeze({ matched: false, reason: 'pull_request_changed_files_exceeded' });
+        }
+      }
+      if (changedFiles !== undefined && changedFiles.length > MAX_PULL_REQUEST_CHANGED_FILES) {
+        return Object.freeze({ matched: false, reason: 'pull_request_changed_files_exceeded' });
+      }
+
+      const baseRef = typeof base?.['ref'] === 'string' ? base['ref'] : undefined;
+      const headRef = typeof head['ref'] === 'string' ? head['ref'] : undefined;
+      const title = typeof pr['title'] === 'string' ? pr['title'] : undefined;
+      const prLabels = Array.isArray(pr['labels'])
+        ? pr['labels']
+          .filter(isPlainObjectRecord)
+          .map(l => l['name'])
+          .filter((n): n is string => typeof n === 'string' && n.length > 0)
+        : [];
+      let normalizedChangedFiles: readonly string[] | undefined;
+      if (changedFiles !== undefined) {
+        const list: string[] = [];
+        for (const rawFile of changedFiles) {
+          const norm = tryNormalizeRelativePath(rawFile);
+          if (norm === undefined) {
+            return Object.freeze({ matched: false, reason: 'invalid_changed_file_path' });
+          }
+          list.push(norm);
+        }
+        normalizedChangedFiles = list;
+      }
+
+      for (const matcher of matchers) {
+        const where = matcher.where;
+        if (where === undefined) {
+          return Object.freeze({ matched: true, reason: 'matched', matcher });
+        }
+        if (where.baseBranches !== undefined) {
+          if (baseRef === undefined || !where.baseBranches.includes(baseRef)) continue;
+        }
+        if (where.headBranchPrefixes !== undefined) {
+          if (headRef === undefined || !where.headBranchPrefixes.some(p => headRef.startsWith(p))) continue;
+        }
+        if (where.titlePrefixes !== undefined) {
+          if (title === undefined || !where.titlePrefixes.some(p => title.startsWith(p))) continue;
+        }
+        if (where.labels !== undefined) {
+          if (!where.labels.some(label => prLabels.includes(label))) continue;
+        }
+        if (where.paths !== undefined) {
+          if (normalizedChangedFiles === undefined || normalizedChangedFiles.length === 0) continue;
+          if (changedFilesCount !== undefined && changedFilesCount > normalizedChangedFiles.length) {
+            return Object.freeze({ matched: false, reason: 'pull_request_changed_files_incomplete' });
+          }
+          if (typeof payloadChangedFilesCount === 'number' && payloadChangedFilesCount > normalizedChangedFiles.length) {
+            return Object.freeze({ matched: false, reason: 'pull_request_changed_files_incomplete' });
+          }
+          const anyPathMatch = normalizedChangedFiles.some(file => (
+            where.paths!.some(pattern => {
+              const res = matchesScopePattern(pattern, file);
+              return res.ok && res.value === true;
+            })
+          ));
+          if (!anyPathMatch) continue;
+        }
+        return Object.freeze({ matched: true, reason: 'matched', matcher });
+      }
+      return Object.freeze({ matched: false, reason: 'trigger_filter_mismatch' });
+    }
+    case 'push':
+    case 'tag.pushed': {
+      const matchers = (triggers.events ?? []).filter(
+        (m): m is TagPushedTriggerMatcher => m.on === 'tag.pushed',
+      );
+      if (matchers.length === 0) {
+        return Object.freeze({ matched: false, reason: 'trigger_not_declared' });
+      }
+      if (!isPlainObjectRecord(payload)) {
+        return Object.freeze({ matched: false, reason: 'invalid_payload' });
+      }
+      if (payload['deleted'] === true) {
+        return Object.freeze({ matched: false, reason: 'tag_deleted_ignored' });
+      }
+      const ref = payload['ref'];
+      if (typeof ref !== 'string' || !ref.startsWith('refs/tags/') || /[\0\r\n]/.test(ref)) {
+        return Object.freeze({ matched: false, reason: 'not_a_tag_ref' });
+      }
+      const tagName = ref.slice('refs/tags/'.length);
+      if (tagName.length === 0) {
+        return Object.freeze({ matched: false, reason: 'not_a_tag_ref' });
+      }
+      for (const matcher of matchers) {
+        if (matcher.where.tagPrefixes.some(prefix => tagName.startsWith(prefix))) {
+          return Object.freeze({ matched: true, reason: 'matched', matcher });
+        }
+      }
+      return Object.freeze({ matched: false, reason: 'trigger_filter_mismatch' });
+    }
+    case 'workflow_run':
+    case 'workflow_run.completed': {
+      const matchers = (triggers.events ?? []).filter(
+        (m): m is WorkflowRunCompletedTriggerMatcher => m.on === 'workflow_run.completed',
+      );
+      if (matchers.length === 0) {
+        return Object.freeze({ matched: false, reason: 'trigger_not_declared' });
+      }
+      if (!isPlainObjectRecord(payload)) {
+        return Object.freeze({ matched: false, reason: 'invalid_payload' });
+      }
+      if (payload['action'] !== 'completed') {
+        return Object.freeze({ matched: false, reason: 'workflow_run_not_completed' });
+      }
+      const wr = payload['workflow_run'];
+      if (!isPlainObjectRecord(wr)) {
+        return Object.freeze({ matched: false, reason: 'invalid_payload' });
+      }
+      const workflowObj = isPlainObjectRecord(payload['workflow']) ? payload['workflow'] : undefined;
+      const wfObjPath = typeof workflowObj?.['path'] === 'string' ? workflowObj['path'].trim() : undefined;
+      const wrPath = typeof wr['path'] === 'string' ? wr['path'].trim() : undefined;
+      if (wfObjPath !== undefined && wrPath !== undefined && wfObjPath !== wrPath) {
+        return Object.freeze({ matched: false, reason: 'workflow_path_mismatch' });
+      }
+      const workflowPath = wfObjPath ?? wrPath;
+      if (workflowPath === undefined || !WORKFLOW_FILE_PATH_PATTERN.test(workflowPath)) {
+        return Object.freeze({ matched: false, reason: 'workflow_path_invalid' });
+      }
+      const repoResolution = resolvePayloadRepositoryFullName(payload, eventContext.repositoryFullName);
+      if (!repoResolution.ok) {
+        return Object.freeze({ matched: false, reason: repoResolution.reason });
+      }
+      const baseRepo = isPlainObjectRecord(payload['repository']) ? payload['repository'] : undefined;
+      if (!isSameRepositoryRecord(wr['head_repository'], repoResolution.repositoryFullName, baseRepo)) {
+        return Object.freeze({ matched: false, reason: 'cross_fork_workflow_run' });
+      }
+      const wrEvent = typeof wr['event'] === 'string' ? wr['event'] : undefined;
+      const wrConclusion = typeof wr['conclusion'] === 'string' ? wr['conclusion'] : undefined;
+      const wrHeadBranch = typeof wr['head_branch'] === 'string' ? wr['head_branch'] : undefined;
+      if (wrEvent === undefined || wrConclusion === undefined) {
+        return Object.freeze({ matched: false, reason: 'invalid_payload' });
+      }
+      for (const matcher of matchers) {
+        if (!matcher.where.workflowPaths.includes(workflowPath)) continue;
+        const allowedEvents = matcher.where.events ?? DEFAULT_WORKFLOW_RUN_TRIGGER_EVENTS;
+        if (!allowedEvents.includes(wrEvent)) continue;
+        const allowedConclusions = matcher.where.conclusions ?? DEFAULT_WORKFLOW_RUN_TRIGGER_CONCLUSIONS;
+        if (!(allowedConclusions as readonly string[]).includes(wrConclusion)) continue;
+        if (matcher.where.branches !== undefined) {
+          if (wrHeadBranch === undefined || !matcher.where.branches.includes(wrHeadBranch)) continue;
+        }
+        if (matcher.where.headBranchPrefixes !== undefined) {
+          if (wrHeadBranch === undefined || !matcher.where.headBranchPrefixes.some(p => wrHeadBranch.startsWith(p))) continue;
+        }
+        return Object.freeze({ matched: true, reason: 'matched', matcher });
+      }
+      return Object.freeze({ matched: false, reason: 'trigger_filter_mismatch' });
+    }
+    default:
+      return Object.freeze({ matched: false, reason: 'unsupported_event' });
+  }
+}
+
+/**
+ * Check whether an incoming GitHub event (and optional comment command or full payload) is explicitly declared
+ * by the manifest's `spec.triggers`. Fails closed (`false`) for undeclared, mismatched, or unknown events.
  */
 export function isGitHubTriggerDeclared(
   triggers: TaskpackTriggersDeclaration,
   event: GitHubTriggerEvent,
+  payload?: unknown,
+  changedFiles?: readonly string[],
 ): boolean {
   const eventName = typeof event === 'string' ? event : event.eventName;
   const commentCommand = typeof event === 'string' ? undefined : event.commentCommand;
+  const effectivePayload = payload !== undefined ? payload : (typeof event === 'string' ? undefined : event.payload);
+  const effectiveChangedFiles = changedFiles !== undefined ? changedFiles : (typeof event === 'string' ? undefined : event.changedFiles);
+  const effectiveChangedFilesCount = typeof event === 'string' ? undefined : event.changedFilesCount;
+  const effectiveRepo = typeof event === 'string' ? undefined : event.repositoryFullName;
+
   switch (eventName) {
     case 'schedule':
       return triggers.schedule === true;
     case 'workflow_dispatch':
       return triggers.workflowDispatch === true;
     case 'release':
+      if (effectivePayload !== undefined) {
+        return matchTaskpackTriggerEvent(triggers, { eventName, payload: effectivePayload }).matched;
+      }
       return triggers.releasePublished === true;
     case 'issue_comment':
     case 'pull_request_review':
@@ -636,6 +999,38 @@ export function isGitHubTriggerDeclared(
         return (triggers.commentCommands as readonly string[]).includes(commentCommand);
       }
       return triggers.commentCommands.length > 0;
+    case 'pull_request':
+    case 'pull_request.merged':
+      if (effectivePayload === undefined) {
+        return (triggers.events ?? []).some(m => m.on === 'pull_request.merged');
+      }
+      return matchTaskpackTriggerEvent(triggers, {
+        eventName,
+        payload: effectivePayload,
+        repositoryFullName: effectiveRepo,
+        changedFiles: effectiveChangedFiles,
+        changedFilesCount: effectiveChangedFilesCount,
+      }).matched;
+    case 'push':
+    case 'tag.pushed':
+      if (effectivePayload === undefined) {
+        return (triggers.events ?? []).some(m => m.on === 'tag.pushed');
+      }
+      return matchTaskpackTriggerEvent(triggers, {
+        eventName,
+        payload: effectivePayload,
+        repositoryFullName: effectiveRepo,
+      }).matched;
+    case 'workflow_run':
+    case 'workflow_run.completed':
+      if (effectivePayload === undefined) {
+        return (triggers.events ?? []).some(m => m.on === 'workflow_run.completed');
+      }
+      return matchTaskpackTriggerEvent(triggers, {
+        eventName,
+        payload: effectivePayload,
+        repositoryFullName: effectiveRepo,
+      }).matched;
     default:
       return false;
   }
@@ -1152,6 +1547,7 @@ export interface EffectiveProtectedPathsOptions {
   readonly instructions?: readonly TaskpackResourceEntry[] | undefined;
   readonly skills?: readonly TaskpackResourceEntry[] | undefined;
   readonly preflightScript?: string | undefined;
+  readonly sliceScript?: string | undefined;
   readonly commandScripts?: readonly string[] | undefined;
   readonly toolchainPaths?: readonly string[] | undefined;
   readonly proposalPath?: string | undefined;
@@ -1210,6 +1606,7 @@ function explicitProtectedPathsWithoutControlRoot(
     for (const skill of options.skills) baseSet.add(resolveTaskpackResourcePath(skill));
   }
   if (options.preflightScript !== undefined) baseSet.add(options.preflightScript);
+  if (options.sliceScript !== undefined) baseSet.add(options.sliceScript);
   if (options.commandScripts !== undefined) {
     for (const script of options.commandScripts) {
       baseSet.add(script);
@@ -1256,7 +1653,7 @@ export function canCarveOutControlRootProposal(
   if (tryNormalizeRelativePath(controlRoot) !== controlRoot) return false;
   if (!/\.(?:yaml|yml|json)$/i.test(proposalPath)) return false;
   if (proposalPath === controlRoot || !pathCoveredBy(proposalPath, controlRoot)) return false;
-  for (const protectedPath of explicitProtectedPaths) {
+  for (const protectedPath of [...explicitProtectedPaths, `${controlRoot}/observed`]) {
     const protectedSubtree = asProtectedSubtreePattern(protectedPath);
     if (
       scopePatternsMayIntersect(proposalPath, protectedSubtree, false)
@@ -1301,7 +1698,7 @@ export function effectiveProtectedPaths(
   const allowWorkflowWrites = policyProfile === 'github' && options.allowWorkflowWrites === true;
   const explicit = explicitProtectedPathsWithoutControlRoot(manifestProtected, options);
   if (canCarveOutControlRootProposal(options.proposalPath, controlRoot, explicit)) {
-    return explicit;
+    return Object.freeze([...new Set([...explicit, `${controlRoot}/observed`])]);
   }
   const items: string[] = [
     ...automationPathsFor(policyProfile, allowWorkflowWrites),
@@ -1344,6 +1741,7 @@ export function resolveEffectiveProtectedPaths(
     instructions: instructions.length > 0 ? instructions : undefined,
     skills: skills.length > 0 ? skills : undefined,
     preflightScript: options.preflightScript ?? manifest.spec.preflight?.script,
+    sliceScript: options.sliceScript ?? (manifest.spec.outputs?.slices?.kind === 'script' ? manifest.spec.outputs.slices.script : undefined),
     commandScripts: commandScripts.length > 0 ? commandScripts : undefined,
     toolchainPaths: toolchainPaths.length > 0 ? toolchainPaths : undefined,
     proposalPath: options.proposalPath ?? manifest.spec.proposal?.path,
@@ -1487,6 +1885,9 @@ export function assertManifestScopeInvariants(
   const preflightScript = manifest.spec.preflight !== undefined
     ? normalizeRelativePath(manifest.spec.preflight.script, '/spec/preflight/script')
     : undefined;
+  const sliceScript = manifest.spec.outputs?.slices?.kind === 'script'
+    ? normalizeRelativePath(manifest.spec.outputs.slices.script, '/spec/outputs/slices/script')
+    : undefined;
   const digestsLockfile = manifest.spec.execution?.digests.lockfile !== undefined
     ? normalizeRelativePath(manifest.spec.execution.digests.lockfile, '/spec/execution/digests/lockfile')
     : undefined;
@@ -1534,6 +1935,15 @@ export function assertManifestScopeInvariants(
       );
     }
   }
+  if (sliceScript !== undefined) {
+    if (!scriptPlacementProtected.some(protectedPath => scopePatternsMayIntersect(sliceScript, asProtectedSubtreePattern(protectedPath), false))) {
+      throw new TaskpackError(
+        'TASKPACK_SCOPE_VIOLATION',
+        `outputs.slices script "${sliceScript}" must reside inside a protected path`,
+        '/spec/outputs/slices/script',
+      );
+    }
+  }
   for (const [index, script] of commandScripts.entries()) {
     if (!scriptPlacementProtected.some(protectedPath => scopePatternsMayIntersect(script, asProtectedSubtreePattern(protectedPath), false))) {
       throw new TaskpackError(
@@ -1564,6 +1974,7 @@ export function assertManifestScopeInvariants(
     instructions,
     skills,
     preflightScript,
+    sliceScript,
     commandScripts,
     toolchainPaths: relativeToolchainPaths.length > 0 ? relativeToolchainPaths : undefined,
     proposalPath,
@@ -2063,8 +2474,11 @@ export function validateMcpServerDeclarations(
       manifestInvalid('mcp server transport must be "stdio" or "http"', `${serverPath}/transport`);
     }
     const serverId = requireString(rawAny['id'], `${serverPath}/id`, 1, 24);
-    if (!MCP_SERVER_ID_PATTERN.test(serverId) || serverId === 'workspace') {
-      manifestInvalid('mcp server id must match ^[a-z][a-z0-9_]*(?:-[a-z0-9_]+)*$ and must not be "workspace"', `${serverPath}/id`);
+    if (!MCP_SERVER_ID_PATTERN.test(serverId) || serverId === 'workspace' || serverId === 'web') {
+      manifestInvalid(
+        'mcp server id must match ^[a-z][a-z0-9_]*(?:-[a-z0-9_]+)*$ and must not be "workspace" or "web"',
+        `${serverPath}/id`,
+      );
     }
     if (seenIds.has(serverId)) {
       manifestInvalid(`duplicate mcp server id "${serverId}"`, `${serverPath}/id`);
@@ -2246,6 +2660,431 @@ export function collectMcpReferencedEnvNames(servers: readonly TaskpackMcpServer
   return names;
 }
 
+export function collectWebReferencedEnvNames(web: TaskpackWebDeclaration | undefined): ReadonlySet<string> {
+  const names = new Set<string>();
+  if (web?.search?.apiKeyEnv !== undefined) {
+    names.add(web.search.apiKeyEnv);
+  }
+  return names;
+}
+
+function validateWebDomainList(value: unknown, path: string, minLength: number): readonly string[] {
+  if (!Array.isArray(value) || value.length < minLength || value.length > 64) {
+    manifestInvalid(`allowedDomains must contain ${minLength}..64 domain patterns`, path);
+  }
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const [idx, entry] of value.entries()) {
+    const entryPath = `${path}/${idx}`;
+    const raw = requireString(entry, entryPath, 1, 255);
+    if (!/^[a-zA-Z0-9.*-]+$/.test(raw)) {
+      manifestInvalid(`web domain pattern "${raw}" must use ASCII hostname characters (use explicit xn-- punycode for IDNs)`, entryPath);
+    }
+    const parsed = validateWebDomainPattern(raw);
+    if (parsed === null) {
+      manifestInvalid(`invalid web domain pattern "${raw}"`, entryPath);
+    }
+    const canon = parsed.wildcard ? `*.${parsed.baseDomain}` : parsed.baseDomain;
+    if (!seen.has(canon)) {
+      seen.add(canon);
+      normalized.push(canon);
+    }
+  }
+  return Object.freeze(normalized);
+}
+
+function validateHttpsEndpointUrl(value: unknown, path: string, label: string, requireDnsHostname: boolean): string {
+  const urlStr = requireString(value, path, 1, 2048);
+  if (/[\0\r\n\s]/.test(urlStr)) {
+    manifestInvalid(`${label} must not contain whitespace or control characters`, path);
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(urlStr);
+  } catch {
+    manifestInvalid(`${label} is not a valid URL`, path);
+  }
+  if (parsedUrl.protocol !== 'https:') {
+    manifestInvalid(`${label} must use https://`, path);
+  }
+  if (parsedUrl.username !== '' || parsedUrl.password !== '' || parsedUrl.hash !== '') {
+    manifestInvalid(`${label} must not contain credentials or fragments`, path);
+  }
+  if (requireDnsHostname && normalizeDnsHostname(parsedUrl.hostname) === null) {
+    manifestInvalid(`${label} hostname must be a valid non-IP DNS domain`, path);
+  }
+  return urlStr;
+}
+
+function validateBoundedJsonTemplateValue(value: unknown, path: string, depth: number, counter: { nodes: number }): Json {
+  if (depth > 8) {
+    manifestInvalid('bodyTemplate exceeds maximum nesting depth of 8', path);
+  }
+  counter.nodes += 1;
+  if (counter.nodes > 256) {
+    manifestInvalid('bodyTemplate exceeds maximum node count of 256', path);
+  }
+  if (value === null || typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || Object.is(value, -0)) {
+      manifestInvalid('bodyTemplate numbers must be finite', path);
+    }
+    return value;
+  }
+  if (typeof value === 'string') {
+    if (value.length > 1024 || LONE_SURROGATE_RE.test(value)) {
+      manifestInvalid('bodyTemplate strings must be valid UTF-8 of at most 1024 characters', path);
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (value.length > 64) {
+      manifestInvalid('bodyTemplate arrays must contain at most 64 items', path);
+    }
+    return Object.freeze(
+      value.map((item, idx) => validateBoundedJsonTemplateValue(item, `${path}/${idx}`, depth + 1, counter)),
+    ) as unknown as Json;
+  }
+  if (isPlainObjectRecord(value)) {
+    const entries = Object.entries(value);
+    if (entries.length > 32) {
+      manifestInvalid('bodyTemplate objects must contain at most 32 properties', path);
+    }
+    const out: Record<string, Json> = Object.create(null) as Record<string, Json>;
+    for (const [k, v] of entries) {
+      if (FORBIDDEN_KEYS.has(k) || k.length === 0 || k.length > 64) {
+        manifestInvalid(`invalid bodyTemplate key "${k}"`, `${path}/${k}`);
+      }
+      out[k] = validateBoundedJsonTemplateValue(v, `${path}/${k}`, depth + 1, counter);
+    }
+    return Object.freeze(out);
+  }
+  manifestInvalid('bodyTemplate contains an unsupported value', path);
+}
+
+function validateWebSearchApiKeyEnv(
+  value: unknown,
+  path: string,
+  forbiddenExtraEnvs: ReadonlySet<string>,
+): string {
+  const envName = requireString(value, path, 1, 64);
+  if (!COMMAND_ENV_NAME_PATTERN.test(envName)) {
+    manifestInvalid(`invalid spec.web.search.apiKeyEnv "${envName}"`, path);
+  }
+  if (
+    RESERVED_COMMAND_ENV_NAMES.has(envName)
+    || FORBIDDEN_WEB_SEARCH_API_KEY_ENV_PREFIXES.some(prefix => envName.startsWith(prefix))
+    || forbiddenExtraEnvs.has(envName)
+  ) {
+    manifestInvalid(
+      `spec.web.search.apiKeyEnv "${envName}" must not reference a reserved, provider, decision, model, or host credential environment variable`,
+      path,
+    );
+  }
+  return envName;
+}
+
+export function validateWebDeclaration(
+  value: unknown,
+  path: string,
+  forbiddenSearchApiKeyEnvs: ReadonlySet<string> = new Set(),
+): TaskpackWebDeclaration {
+  const rawWeb = requireObject(value, path, ['fetch', 'search']);
+
+  let fetchDecl: TaskpackWebFetchDeclaration | undefined;
+  if (rawWeb['fetch'] !== undefined) {
+    const fPath = `${path}/fetch`;
+    const rawFetch = requireObject(rawWeb['fetch'], fPath, [
+      'enabled', 'allowedDomains', 'maxBytes', 'maxCallsPerRun', 'timeoutSeconds',
+    ]);
+    const enabled = requireBoolean(rawFetch['enabled'], `${fPath}/enabled`);
+    const allowedDomains = rawFetch['allowedDomains'] === undefined
+      ? (enabled ? manifestInvalid('spec.web.fetch.allowedDomains is required when enabled is true', `${fPath}/allowedDomains`) : Object.freeze([]))
+      : validateWebDomainList(rawFetch['allowedDomains'], `${fPath}/allowedDomains`, enabled ? 1 : 0);
+    const maxBytes = rawFetch['maxBytes'] === undefined
+      ? undefined
+      : requireSafeIntInRange(rawFetch['maxBytes'], `${fPath}/maxBytes`, 1_024, MAX_SSRF_RESPONSE_BYTES);
+    const maxCallsPerRun = rawFetch['maxCallsPerRun'] === undefined
+      ? undefined
+      : requireSafeIntInRange(rawFetch['maxCallsPerRun'], `${fPath}/maxCallsPerRun`, 1, 128);
+    const timeoutSeconds = rawFetch['timeoutSeconds'] === undefined
+      ? undefined
+      : requireSafeIntInRange(rawFetch['timeoutSeconds'], `${fPath}/timeoutSeconds`, 1, 60);
+    fetchDecl = Object.freeze({
+      enabled,
+      allowedDomains,
+      ...(maxBytes === undefined ? {} : { maxBytes }),
+      ...(maxCallsPerRun === undefined ? {} : { maxCallsPerRun }),
+      ...(timeoutSeconds === undefined ? {} : { timeoutSeconds }),
+    });
+  }
+
+  let searchDecl: TaskpackWebSearchDeclaration | undefined;
+  if (rawWeb['search'] !== undefined) {
+    const sPath = `${path}/search`;
+    const rawSearch = requireObject(rawWeb['search'], sPath, [
+      'enabled', 'provider', 'endpointUrl', 'method', 'queryParam', 'bodyTemplate',
+      'resultPointer', 'apiKeyEnv', 'authHeader', 'allowedDomains',
+      'maxResults', 'maxCallsPerRun', 'timeoutSeconds',
+    ]);
+    const enabled = requireBoolean(rawSearch['enabled'], `${sPath}/enabled`);
+    const provider = rawSearch['provider'] === undefined
+      ? (enabled ? manifestInvalid('spec.web.search.provider is required when enabled is true', `${sPath}/provider`) : 'custom-http')
+      : requireString(rawSearch['provider'], `${sPath}/provider`, 1, 32);
+    if (provider !== 'custom-http') {
+      manifestInvalid('spec.web.search.provider must be "custom-http"', `${sPath}/provider`);
+    }
+    const endpointUrl = rawSearch['endpointUrl'] === undefined
+      ? (enabled ? manifestInvalid('spec.web.search.endpointUrl is required when enabled is true', `${sPath}/endpointUrl`) : '')
+      : validateHttpsEndpointUrl(
+          rawSearch['endpointUrl'],
+          `${sPath}/endpointUrl`,
+          'spec.web.search.endpointUrl',
+          true,
+        );
+    let method: 'GET' | 'POST' | undefined;
+    if (rawSearch['method'] !== undefined) {
+      const m = requireString(rawSearch['method'], `${sPath}/method`, 1, 8);
+      if (m !== 'GET' && m !== 'POST') {
+        manifestInvalid('spec.web.search.method must be "GET" or "POST"', `${sPath}/method`);
+      }
+      method = m;
+    }
+    let queryParam: string | undefined;
+    if (rawSearch['queryParam'] !== undefined) {
+      const qp = requireString(rawSearch['queryParam'], `${sPath}/queryParam`, 1, 64);
+      if (!WEB_QUERY_PARAM_PATTERN.test(qp)) {
+        manifestInvalid(`invalid spec.web.search.queryParam "${qp}"`, `${sPath}/queryParam`);
+      }
+      queryParam = qp;
+    }
+    let bodyTemplate: Readonly<Record<string, Json>> | undefined;
+    if (rawSearch['bodyTemplate'] !== undefined) {
+      if (!isPlainObjectRecord(rawSearch['bodyTemplate'])) {
+        manifestInvalid('spec.web.search.bodyTemplate must be a plain object', `${sPath}/bodyTemplate`);
+      }
+      bodyTemplate = validateBoundedJsonTemplateValue(
+        rawSearch['bodyTemplate'],
+        `${sPath}/bodyTemplate`,
+        0,
+        { nodes: 0 },
+      ) as Readonly<Record<string, Json>>;
+    }
+    let resultPointer = '';
+    if (rawSearch['resultPointer'] === undefined) {
+      if (enabled) {
+        manifestInvalid('spec.web.search.resultPointer is required when enabled is true', `${sPath}/resultPointer`);
+      }
+    } else {
+      validateRfc6901JsonPointer(rawSearch['resultPointer'], `${sPath}/resultPointer`);
+      resultPointer = rawSearch['resultPointer'] as string;
+    }
+    const apiKeyEnv = rawSearch['apiKeyEnv'] === undefined
+      ? undefined
+      : validateWebSearchApiKeyEnv(rawSearch['apiKeyEnv'], `${sPath}/apiKeyEnv`, forbiddenSearchApiKeyEnvs);
+    let authHeader: string | undefined;
+    if (rawSearch['authHeader'] !== undefined) {
+      const hdr = requireString(rawSearch['authHeader'], `${sPath}/authHeader`, 1, 64);
+      if (!HTTP_HEADER_NAME_PATTERN.test(hdr) || FORBIDDEN_WEB_SEARCH_AUTH_HEADERS.has(hdr.toLowerCase())) {
+        manifestInvalid(`invalid spec.web.search.authHeader "${hdr}"`, `${sPath}/authHeader`);
+      }
+      authHeader = hdr;
+    }
+    const allowedDomains = rawSearch['allowedDomains'] === undefined
+      ? undefined
+      : validateWebDomainList(rawSearch['allowedDomains'], `${sPath}/allowedDomains`, 0);
+    const maxResults = rawSearch['maxResults'] === undefined
+      ? undefined
+      : requireSafeIntInRange(rawSearch['maxResults'], `${sPath}/maxResults`, 1, 20);
+    const maxCallsPerRun = rawSearch['maxCallsPerRun'] === undefined
+      ? undefined
+      : requireSafeIntInRange(rawSearch['maxCallsPerRun'], `${sPath}/maxCallsPerRun`, 1, 64);
+    const timeoutSeconds = rawSearch['timeoutSeconds'] === undefined
+      ? undefined
+      : requireSafeIntInRange(rawSearch['timeoutSeconds'], `${sPath}/timeoutSeconds`, 1, 60);
+    searchDecl = Object.freeze({
+      enabled,
+      provider: 'custom-http' as const,
+      endpointUrl,
+      ...(method === undefined ? {} : { method }),
+      ...(queryParam === undefined ? {} : { queryParam }),
+      ...(bodyTemplate === undefined ? {} : { bodyTemplate }),
+      resultPointer,
+      ...(apiKeyEnv === undefined ? {} : { apiKeyEnv }),
+      ...(authHeader === undefined ? {} : { authHeader }),
+      ...(allowedDomains === undefined ? {} : { allowedDomains }),
+      ...(maxResults === undefined ? {} : { maxResults }),
+      ...(maxCallsPerRun === undefined ? {} : { maxCallsPerRun }),
+      ...(timeoutSeconds === undefined ? {} : { timeoutSeconds }),
+    });
+  }
+
+  return Object.freeze({
+    ...(fetchDecl === undefined ? {} : { fetch: fetchDecl }),
+    ...(searchDecl === undefined ? {} : { search: searchDecl }),
+  });
+}
+
+function validateExtractTableColumns(value: unknown, path: string): readonly TableColumnSelector[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 32) {
+    manifestInvalid('extract.columns must contain 1..32 entries', path);
+  }
+  const out: TableColumnSelector[] = [];
+  for (const [idx, entry] of value.entries()) {
+    const ePath = `${path}/${idx}`;
+    if (typeof entry === 'number') {
+      if (!Number.isSafeInteger(entry) || entry < 0 || entry > 127) {
+        manifestInvalid('numeric extract.columns selector must be an integer in 0..127', ePath);
+      }
+      out.push(entry);
+    } else if (typeof entry === 'string') {
+      const col = requireString(entry, ePath, 1, 128);
+      if (col.trim().length === 0) {
+        manifestInvalid('string extract.columns selector must not be blank', ePath);
+      }
+      out.push(col);
+    } else {
+      manifestInvalid('extract.columns entries must be non-empty strings or non-negative integers', ePath);
+    }
+  }
+  return Object.freeze(out);
+}
+
+/** Validate a reusable upstream `extract` block matching `@loopwright/agent-pi/web`. */
+export function validateExtractSpec(value: unknown, path: string): TaskpackUpstreamExtractSpec {
+  if (!isPlainObjectRecord(value)) {
+    manifestInvalid('extract must be an object', path);
+  }
+  if (Object.hasOwn(value, 'selector') && value['selector'] !== undefined) {
+    manifestInvalid(
+      'extract.selector is not supported by the deterministic extractor; use afterHeading, headerContains, or columns',
+      `${path}/selector`,
+    );
+  }
+  const modeText = requireString(value['mode'], `${path}/mode`, 1, 32);
+  const parseBounds = (raw: Record<string, unknown>): {
+    readonly maxTokens?: number;
+    readonly maxTokenBytes?: number;
+  } => {
+    const maxTokens = raw['maxTokens'] === undefined
+      ? undefined
+      : requireSafeIntInRange(raw['maxTokens'], `${path}/maxTokens`, 1, MAX_CANONICAL_TOKENS);
+    const maxTokenBytes = raw['maxTokenBytes'] === undefined
+      ? undefined
+      : requireSafeIntInRange(raw['maxTokenBytes'], `${path}/maxTokenBytes`, 16, MAX_CANONICAL_TOKEN_BYTES);
+    return {
+      ...(maxTokens === undefined ? {} : { maxTokens }),
+      ...(maxTokenBytes === undefined ? {} : { maxTokenBytes }),
+    };
+  };
+
+  switch (modeText) {
+    case 'raw':
+    case 'html-text':
+    case 'rss-atom': {
+      const raw = requireObject(value, path, ['mode', 'maxTokens', 'maxTokenBytes']);
+      return Object.freeze({ mode: modeText, ...parseBounds(raw) });
+    }
+    case 'section': {
+      const raw = requireObject(value, path, ['mode', 'heading', 'includeSubheadings', 'maxTokens', 'maxTokenBytes']);
+      const heading = requireString(raw['heading'], `${path}/heading`, 1, 256);
+      if (heading.trim().length === 0) {
+        manifestInvalid('extract.heading must not be blank', `${path}/heading`);
+      }
+      const includeSubheadings = raw['includeSubheadings'] === undefined
+        ? undefined
+        : requireBoolean(raw['includeSubheadings'], `${path}/includeSubheadings`);
+      return Object.freeze({
+        mode: 'section',
+        heading,
+        ...(includeSubheadings === undefined ? {} : { includeSubheadings }),
+        ...parseBounds(raw),
+      });
+    }
+    case 'markdown-table':
+    case 'html-table': {
+      const raw = requireObject(value, path, [
+        'mode', 'afterHeading', 'headerContains', 'columns', 'maxTokens', 'maxTokenBytes',
+      ]);
+      let afterHeading: string | undefined;
+      if (raw['afterHeading'] !== undefined) {
+        afterHeading = requireString(raw['afterHeading'], `${path}/afterHeading`, 1, 256);
+        if (afterHeading.trim().length === 0) {
+          manifestInvalid('extract.afterHeading must not be blank', `${path}/afterHeading`);
+        }
+      }
+      let headerContains: readonly string[] | undefined;
+      if (raw['headerContains'] !== undefined) {
+        const list = requireStringList(raw['headerContains'], `${path}/headerContains`, 1, 16);
+        for (const [idx, item] of list.entries()) {
+          if (item.trim().length === 0 || item.length > 128) {
+            manifestInvalid('extract.headerContains entries must be non-blank strings of 1..128 chars', `${path}/headerContains/${idx}`);
+          }
+        }
+        headerContains = list;
+      }
+      const columns = raw['columns'] === undefined
+        ? undefined
+        : validateExtractTableColumns(raw['columns'], `${path}/columns`);
+      return Object.freeze({
+        mode: modeText,
+        ...(afterHeading === undefined ? {} : { afterHeading }),
+        ...(headerContains === undefined ? {} : { headerContains }),
+        ...(columns === undefined ? {} : { columns }),
+        ...parseBounds(raw),
+      });
+    }
+    case 'regex-all': {
+      const raw = requireObject(value, path, [
+        'mode', 'pattern', 'flags', 'group', 'timeoutMs', 'maxTokens', 'maxTokenBytes',
+      ]);
+      const pattern = requireString(raw['pattern'], `${path}/pattern`, 1, 512);
+      const flags = raw['flags'] === undefined
+        ? undefined
+        : requireString(raw['flags'], `${path}/flags`, 1, 4);
+      const group = raw['group'] === undefined
+        ? undefined
+        : requireSafeIntInRange(raw['group'], `${path}/group`, 0, 16);
+      const timeoutMs = raw['timeoutMs'] === undefined
+        ? undefined
+        : requireSafeIntInRange(raw['timeoutMs'], `${path}/timeoutMs`, 10, MAX_REGEX_WORKER_TIMEOUT_MS);
+      try {
+        validateSafeSubsetRegex(pattern, flags);
+      } catch (err) {
+        const msg = err instanceof HtmlExtractError ? err.message : String(err);
+        manifestInvalid(`invalid extract.pattern: ${msg}`, `${path}/pattern`);
+      }
+      return Object.freeze({
+        mode: 'regex-all',
+        pattern,
+        ...(flags === undefined ? {} : { flags }),
+        ...(group === undefined ? {} : { group }),
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        ...parseBounds(raw),
+      });
+    }
+    default:
+      manifestInvalid(`unsupported extract.mode "${modeText}"`, `${path}/mode`);
+  }
+}
+
+function validateUpstreamGitRef(value: unknown, path: string): string {
+  const ref = requireString(value, path, 1, 256);
+  if (
+    !SAFE_GIT_REF_PATTERN.test(ref)
+    || ref.startsWith('-')
+    || ref.startsWith('/')
+    || ref.endsWith('/')
+    || ref.includes('..')
+    || ref.includes('@{')
+    || ref.includes('//')
+    || ref.endsWith('.lock')
+  ) {
+    manifestInvalid(`invalid git ref "${ref}"`, path);
+  }
+  return ref;
+}
+
 export interface ValidateTaskpackManifestOptions {
   readonly policyProfile?: PolicyProfile | undefined;
   readonly requireDeclaredTrigger?: boolean | undefined;
@@ -2335,6 +3174,7 @@ export function collectManifestControlPlanePaths(
     ...(manifest.spec.roles ?? []).flatMap(role => role.skills ?? []),
   ]);
   const preflightScript = options.preflightScript ?? manifest.spec.preflight?.script;
+  const sliceScript = options.sliceScript ?? (manifest.spec.outputs?.slices?.kind === 'script' ? manifest.spec.outputs.slices.script : undefined);
   const digestsLockfile = options.digestsLockfile ?? manifest.spec.execution?.digests.lockfile;
   const commandScripts = options.commandScripts ?? manifest.spec.verification.localChecks
     .filter(c => c.implementation === 'command.v1')
@@ -2356,6 +3196,7 @@ export function collectManifestControlPlanePaths(
     instructions: instructions.length > 0 ? instructions : undefined,
     skills: skills.length > 0 ? skills : undefined,
     preflightScript,
+    sliceScript,
     commandScripts: commandScripts.length > 0 ? commandScripts : undefined,
     toolchainPaths: toolchainPaths.length > 0 ? toolchainPaths : undefined,
     proposalPath,
@@ -2378,6 +3219,9 @@ export function collectManifestControlPlanePaths(
   for (const skill of skills) compact.add(skill);
   if (preflightScript !== undefined && !pathCoveredBy(preflightScript, controlRoot)) {
     compact.add(preflightScript);
+  }
+  if (sliceScript !== undefined && !pathCoveredBy(sliceScript, controlRoot)) {
+    compact.add(sliceScript);
   }
   for (const script of commandScripts) {
     if (!pathCoveredBy(script, controlRoot)) compact.add(script);
@@ -2955,11 +3799,12 @@ function validateExecutionSection(
     allowCheckNetwork?: boolean;
     allowWorkflowWrites?: boolean;
     allowAgentNetwork?: boolean;
+    allowUnisolatedWeb?: boolean;
   } = {};
   if (exec['capabilities'] !== undefined) {
     const rawCaps = requireObject(exec['capabilities'], '/spec/execution/capabilities', [
       'allowHostEnv', 'allowHostPath', 'mountReadOnlyGit',
-      'allowCheckNetwork', 'allowWorkflowWrites', 'allowAgentNetwork',
+      'allowCheckNetwork', 'allowWorkflowWrites', 'allowAgentNetwork', 'allowUnisolatedWeb',
     ]);
     if (rawCaps['allowHostEnv'] !== undefined) overrides.allowHostEnv = requireBoolean(rawCaps['allowHostEnv'], '/spec/execution/capabilities/allowHostEnv');
     if (rawCaps['allowHostPath'] !== undefined) overrides.allowHostPath = requireBoolean(rawCaps['allowHostPath'], '/spec/execution/capabilities/allowHostPath');
@@ -2967,6 +3812,7 @@ function validateExecutionSection(
     if (rawCaps['allowCheckNetwork'] !== undefined) overrides.allowCheckNetwork = requireBoolean(rawCaps['allowCheckNetwork'], '/spec/execution/capabilities/allowCheckNetwork');
     if (rawCaps['allowWorkflowWrites'] !== undefined) overrides.allowWorkflowWrites = requireBoolean(rawCaps['allowWorkflowWrites'], '/spec/execution/capabilities/allowWorkflowWrites');
     if (rawCaps['allowAgentNetwork'] !== undefined) overrides.allowAgentNetwork = requireBoolean(rawCaps['allowAgentNetwork'], '/spec/execution/capabilities/allowAgentNetwork');
+    if (rawCaps['allowUnisolatedWeb'] !== undefined) overrides.allowUnisolatedWeb = requireBoolean(rawCaps['allowUnisolatedWeb'], '/spec/execution/capabilities/allowUnisolatedWeb');
   }
   const capabilities = resolveExecutionCapabilities(mode, overrides);
 
@@ -3247,6 +4093,331 @@ function validateStepsDag(
   return Object.freeze(steps);
 }
 
+function requireUniqueTriggerStrings(
+  value: unknown,
+  path: string,
+  min: number,
+  max: number,
+  maxLen: number,
+  allowWhitespace: boolean,
+): readonly string[] {
+  if (!Array.isArray(value) || value.length < min || value.length > max) {
+    manifestInvalid(`expected an array of ${min}..${max} entries`, path);
+  }
+  const seen = new Set<string>();
+  return Object.freeze(value.map((item, idx) => {
+    const itemPath = `${path}/${idx}`;
+    const text = requireString(item, itemPath, 1, maxLen);
+    if (!allowWhitespace && /[\s\p{C}]/u.test(text)) {
+      manifestInvalid('entry must not contain whitespace or control characters', itemPath);
+    }
+    if (seen.has(text)) {
+      manifestInvalid(`duplicate entry "${text}"`, itemPath);
+    }
+    seen.add(text);
+    return text;
+  }));
+}
+
+/** Validate `spec.triggers.events` declarative GitHub event matchers (including null-prototype records). */
+export function validateTriggerEventsDeclaration(
+  value: unknown,
+  path: string,
+): readonly TaskpackTriggerEventMatcher[] {
+  if (!Array.isArray(value) || value.length > MAX_TASKPACK_TRIGGER_EVENTS) {
+    manifestInvalid(`spec.triggers.events must contain 0..${MAX_TASKPACK_TRIGGER_EVENTS} entries`, path);
+  }
+  return Object.freeze(value.map((item, idx) => {
+    const ePath = `${path}/${idx}`;
+    const rec = requireObject(item, ePath, ['on', 'where']);
+    const onVal = requireString(rec['on'], `${ePath}/on`, 1, 32);
+    switch (onVal) {
+      case 'pull_request.merged': {
+        let where: PullRequestMergedTriggerWhere | undefined;
+        if (rec['where'] !== undefined) {
+          const wPath = `${ePath}/where`;
+          const rawWhere = requireObject(rec['where'], wPath, [
+            'baseBranches', 'headBranchPrefixes', 'titlePrefixes', 'labels', 'paths',
+          ]);
+          const baseBranches = rawWhere['baseBranches'] === undefined
+            ? undefined
+            : requireUniqueTriggerStrings(rawWhere['baseBranches'], `${wPath}/baseBranches`, 1, MAX_TRIGGER_FILTER_ITEMS, 128, false);
+          const headBranchPrefixes = rawWhere['headBranchPrefixes'] === undefined
+            ? undefined
+            : requireUniqueTriggerStrings(rawWhere['headBranchPrefixes'], `${wPath}/headBranchPrefixes`, 1, MAX_TRIGGER_FILTER_ITEMS, 128, false);
+          const titlePrefixes = rawWhere['titlePrefixes'] === undefined
+            ? undefined
+            : requireUniqueTriggerStrings(rawWhere['titlePrefixes'], `${wPath}/titlePrefixes`, 1, MAX_TRIGGER_FILTER_ITEMS, 256, true);
+          const labels = rawWhere['labels'] === undefined
+            ? undefined
+            : requireUniqueTriggerStrings(rawWhere['labels'], `${wPath}/labels`, 1, MAX_TRIGGER_FILTER_ITEMS, 128, true);
+          let paths: readonly string[] | undefined;
+          if (rawWhere['paths'] !== undefined) {
+            if (!Array.isArray(rawWhere['paths']) || rawWhere['paths'].length < 1 || rawWhere['paths'].length > MAX_TRIGGER_FILTER_ITEMS) {
+              manifestInvalid(`paths must contain 1..${MAX_TRIGGER_FILTER_ITEMS} entries`, `${wPath}/paths`);
+            }
+            const seenPaths = new Set<string>();
+            paths = Object.freeze(rawWhere['paths'].map((p, pIdx) => {
+              const norm = normalizeScopePattern(p, `${wPath}/paths/${pIdx}`);
+              if (seenPaths.has(norm)) manifestInvalid(`duplicate path pattern "${norm}"`, `${wPath}/paths/${pIdx}`);
+              seenPaths.add(norm);
+              return norm;
+            }));
+          }
+          where = Object.freeze({
+            ...(baseBranches === undefined ? {} : { baseBranches }),
+            ...(headBranchPrefixes === undefined ? {} : { headBranchPrefixes }),
+            ...(titlePrefixes === undefined ? {} : { titlePrefixes }),
+            ...(labels === undefined ? {} : { labels }),
+            ...(paths === undefined ? {} : { paths }),
+          });
+        }
+        return Object.freeze({
+          on: 'pull_request.merged' as const,
+          ...(where === undefined ? {} : { where }),
+        });
+      }
+      case 'tag.pushed': {
+        const wPath = `${ePath}/where`;
+        const rawWhere = requireObject(rec['where'], wPath, ['tagPrefixes']);
+        const tagPrefixes = requireUniqueTriggerStrings(
+          rawWhere['tagPrefixes'],
+          `${wPath}/tagPrefixes`,
+          1,
+          MAX_TRIGGER_FILTER_ITEMS,
+          128,
+          false,
+        );
+        return Object.freeze({
+          on: 'tag.pushed' as const,
+          where: Object.freeze({ tagPrefixes }),
+        });
+      }
+      case 'workflow_run.completed': {
+        const wPath = `${ePath}/where`;
+        const rawWhere = requireObject(rec['where'], wPath, [
+          'workflowPaths', 'events', 'conclusions', 'branches', 'headBranchPrefixes',
+        ]);
+        const rawWorkflowPaths = requireUniqueTriggerStrings(
+          rawWhere['workflowPaths'],
+          `${wPath}/workflowPaths`,
+          1,
+          MAX_TRIGGER_FILTER_ITEMS,
+          256,
+          false,
+        );
+        for (const [wpIdx, wfPath] of rawWorkflowPaths.entries()) {
+          if (!WORKFLOW_FILE_PATH_PATTERN.test(wfPath)) {
+            manifestInvalid(
+              `workflowPaths entry "${wfPath}" must be an exact .github/workflows/<file>.yml|yaml path`,
+              `${wPath}/workflowPaths/${wpIdx}`,
+            );
+          }
+          normalizeRelativePath(wfPath, `${wPath}/workflowPaths/${wpIdx}`);
+        }
+        let events: readonly string[] = DEFAULT_WORKFLOW_RUN_TRIGGER_EVENTS;
+        if (rawWhere['events'] !== undefined) {
+          const parsedEvents = requireUniqueTriggerStrings(rawWhere['events'], `${wPath}/events`, 1, 16, 64, false);
+          for (const [evIdx, evName] of parsedEvents.entries()) {
+            if (!GITHUB_TRIGGER_EVENT_NAME_PATTERN.test(evName)) {
+              manifestInvalid(`invalid GitHub workflow_run event "${evName}"`, `${wPath}/events/${evIdx}`);
+            }
+          }
+          events = parsedEvents;
+        }
+        let conclusions: readonly WorkflowRunTriggerConclusion[] = DEFAULT_WORKFLOW_RUN_TRIGGER_CONCLUSIONS;
+        if (rawWhere['conclusions'] !== undefined) {
+          const parsedConclusions = requireUniqueTriggerStrings(
+            rawWhere['conclusions'],
+            `${wPath}/conclusions`,
+            1,
+            WORKFLOW_RUN_TRIGGER_CONCLUSIONS.length,
+            16,
+            false,
+          );
+          for (const [cIdx, conc] of parsedConclusions.entries()) {
+            if (!(WORKFLOW_RUN_TRIGGER_CONCLUSIONS as readonly string[]).includes(conc)) {
+              manifestInvalid(`unsupported workflow_run conclusion "${conc}"`, `${wPath}/conclusions/${cIdx}`);
+            }
+          }
+          conclusions = parsedConclusions as readonly WorkflowRunTriggerConclusion[];
+        }
+        const branches = rawWhere['branches'] === undefined
+          ? undefined
+          : requireUniqueTriggerStrings(rawWhere['branches'], `${wPath}/branches`, 1, MAX_TRIGGER_FILTER_ITEMS, 128, false);
+        const headBranchPrefixes = rawWhere['headBranchPrefixes'] === undefined
+          ? undefined
+          : requireUniqueTriggerStrings(rawWhere['headBranchPrefixes'], `${wPath}/headBranchPrefixes`, 1, MAX_TRIGGER_FILTER_ITEMS, 128, false);
+        const where: WorkflowRunCompletedTriggerWhere = Object.freeze({
+          workflowPaths: rawWorkflowPaths,
+          events,
+          conclusions,
+          ...(branches === undefined ? {} : { branches }),
+          ...(headBranchPrefixes === undefined ? {} : { headBranchPrefixes }),
+        });
+        return Object.freeze({
+          on: 'workflow_run.completed' as const,
+          where,
+        });
+      }
+      default:
+        manifestInvalid(
+          `unsupported trigger event "${onVal}"; expected pull_request.merged, tag.pushed, or workflow_run.completed`,
+          `${ePath}/on`,
+        );
+    }
+  }));
+}
+
+function validateSliceRecordObject(value: unknown, path: string): TaskpackSliceRecord {
+  if (!isPlainObjectRecord(value)) {
+    manifestInvalid('slice record must be a plain object', path);
+  }
+  const keys = Object.keys(value);
+  if (keys.length < 1 || keys.length > MAX_SLICE_KEYS_PER_ENTRY) {
+    manifestInvalid(`slice record must contain 1..${MAX_SLICE_KEYS_PER_ENTRY} entries`, path);
+  }
+  const sortedKeys = [...keys].sort();
+  const out: Record<string, string> = {};
+  for (const key of sortedKeys) {
+    const kPath = `${path}/${key}`;
+    if (FORBIDDEN_KEYS.has(key) || !SLICE_IDENTIFIER_PATTERN.test(key)) {
+      manifestInvalid(`slice key "${key}" must match ${SLICE_IDENTIFIER_PATTERN.source}`, kPath);
+    }
+    const rawVal = value[key];
+    if (typeof rawVal !== 'string' || !SLICE_IDENTIFIER_PATTERN.test(rawVal)) {
+      manifestInvalid(`slice value for "${key}" must match ${SLICE_IDENTIFIER_PATTERN.source}`, kPath);
+    }
+    out[key] = rawVal;
+  }
+  return Object.freeze(out);
+}
+
+/** Validate `spec.outputs` (deterministic `slices` via `path-map` or protected `script`). */
+export function validateOutputsDeclaration(
+  value: unknown,
+  path: string,
+  scriptPlacementProtected?: readonly string[],
+): TaskpackOutputsDeclaration {
+  const rawOutputs = requireObject(value, path, ['slices']);
+  let slices: TaskpackSliceOutputDeclaration | undefined;
+  if (rawOutputs['slices'] !== undefined) {
+    const sPath = `${path}/slices`;
+    if (!isPlainObjectRecord(rawOutputs['slices'])) {
+      manifestInvalid('expected an object', sPath);
+    }
+    const kind = requireString(rawOutputs['slices']['kind'], `${sPath}/kind`, 1, 16);
+    if (kind === 'path-map') {
+      const rawMap = requireObject(rawOutputs['slices'], sPath, ['kind', 'rules']);
+      const rawRules = rawMap['rules'];
+      if (!Array.isArray(rawRules) || rawRules.length < 1 || rawRules.length > MAX_SLICE_PATH_MAP_RULES) {
+        manifestInvalid(`path-map rules must contain 1..${MAX_SLICE_PATH_MAP_RULES} entries`, `${sPath}/rules`);
+      }
+      const rules: TaskpackSlicePathMapRule[] = rawRules.map((ruleItem, rIdx) => {
+        const rPath = `${sPath}/rules/${rIdx}`;
+        const ruleRec = requireObject(ruleItem, rPath, ['match', 'slice']);
+        const rawMatch = ruleRec['match'];
+        if (!Array.isArray(rawMatch) || rawMatch.length < 1 || rawMatch.length > MAX_TRIGGER_FILTER_ITEMS) {
+          manifestInvalid(`rule match must contain 1..${MAX_TRIGGER_FILTER_ITEMS} patterns`, `${rPath}/match`);
+        }
+        const seenPatterns = new Set<string>();
+        const match = Object.freeze(rawMatch.map((pat, pIdx) => {
+          const norm = normalizeScopePattern(pat, `${rPath}/match/${pIdx}`);
+          if (seenPatterns.has(norm)) manifestInvalid(`duplicate match pattern "${norm}"`, `${rPath}/match/${pIdx}`);
+          seenPatterns.add(norm);
+          return norm;
+        }));
+        const slice = validateSliceRecordObject(ruleRec['slice'], `${rPath}/slice`);
+        return Object.freeze({ match, slice });
+      });
+      const decl: TaskpackPathMapSliceOutputDeclaration = Object.freeze({
+        kind: 'path-map' as const,
+        rules: Object.freeze(rules),
+      });
+      slices = decl;
+    } else if (kind === 'script') {
+      const rawScript = requireObject(rawOutputs['slices'], sPath, ['kind', 'script', 'timeoutSeconds']);
+      const script = normalizeRelativePath(rawScript['script'], `${sPath}/script`);
+      if (
+        scriptPlacementProtected !== undefined
+        && !scriptPlacementProtected.some(protectedPath => scopePatternsMayIntersect(script, asProtectedSubtreePattern(protectedPath), false))
+      ) {
+        throw new TaskpackError(
+          'TASKPACK_SCOPE_VIOLATION',
+          `outputs.slices script "${script}" must reside inside a protected path`,
+          `${sPath}/script`,
+        );
+      }
+      const timeoutSeconds = rawScript['timeoutSeconds'] === undefined
+        ? undefined
+        : requireSafeIntInRange(rawScript['timeoutSeconds'], `${sPath}/timeoutSeconds`, 1, SLICE_SCRIPT_MAX_TIMEOUT_SECONDS);
+      const decl: TaskpackScriptSliceOutputDeclaration = Object.freeze({
+        kind: 'script' as const,
+        script,
+        ...(timeoutSeconds === undefined ? {} : { timeoutSeconds }),
+      });
+      slices = decl;
+    } else {
+      manifestInvalid(`unsupported outputs.slices kind "${kind}"; expected "path-map" or "script"`, `${sPath}/kind`);
+    }
+  }
+  return Object.freeze({
+    ...(slices === undefined ? {} : { slices }),
+  });
+}
+
+/** Validate `spec.repairChain` with strict ceilings (`maxRepairIterations` 1..5, `maxRepairPrsPer24h` 1..20). */
+export function validateRepairChainDeclaration(
+  value: unknown,
+  path: string,
+): TaskpackRepairChainDeclaration {
+  const raw = requireObject(value, path, [
+    'enabled',
+    'maxRepairIterations',
+    'maxRepairPrsPer24h',
+    'branchPrefix',
+    'requireDisplayTitleChain',
+    'emitBreakoutArtifact',
+  ]);
+  const enabled = requireBoolean(raw['enabled'], `${path}/enabled`);
+  const maxRepairIterations = raw['maxRepairIterations'] === undefined
+    ? DEFAULT_REPAIR_CHAIN_MAX_ITERATIONS
+    : requireSafeIntInRange(raw['maxRepairIterations'], `${path}/maxRepairIterations`, 1, MAX_REPAIR_CHAIN_ITERATIONS_CEILING);
+  const maxRepairPrsPer24h = raw['maxRepairPrsPer24h'] === undefined
+    ? DEFAULT_REPAIR_CHAIN_MAX_PRS_PER_24H
+    : requireSafeIntInRange(raw['maxRepairPrsPer24h'], `${path}/maxRepairPrsPer24h`, 1, MAX_REPAIR_CHAIN_PRS_PER_24H_CEILING);
+  let branchPrefix: string = DEFAULT_REPAIR_CHAIN_BRANCH_PREFIX;
+  if (raw['branchPrefix'] !== undefined) {
+    const bp = requireString(raw['branchPrefix'], `${path}/branchPrefix`, 2, 64);
+    const trimmed = bp.replace(/\/$/, '');
+    const segments = trimmed.split('/');
+    if (
+      !bp.endsWith('/')
+      || bp.includes('//')
+      || bp.startsWith('/')
+      || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}$/.test(trimmed)
+      || segments.some(seg => seg.length === 0 || seg === '.' || seg === '..' || seg.startsWith('.') || seg.endsWith('.lock'))
+    ) {
+      manifestInvalid('branchPrefix must be a valid slash-terminated git branch prefix', `${path}/branchPrefix`);
+    }
+    branchPrefix = bp;
+  }
+  const requireDisplayTitleChain = raw['requireDisplayTitleChain'] === undefined
+    ? true
+    : requireBoolean(raw['requireDisplayTitleChain'], `${path}/requireDisplayTitleChain`);
+  const emitBreakoutArtifact = raw['emitBreakoutArtifact'] === undefined
+    ? true
+    : requireBoolean(raw['emitBreakoutArtifact'], `${path}/emitBreakoutArtifact`);
+  return Object.freeze({
+    enabled,
+    maxRepairIterations,
+    maxRepairPrsPer24h,
+    branchPrefix,
+    requireDisplayTitleChain,
+    emitBreakoutArtifact,
+  });
+}
+
 function validateTaskpackManifestInternal(
   value: Json,
   options: ValidateTaskpackManifestOptions,
@@ -3262,7 +4433,8 @@ function validateTaskpackManifestInternal(
   const rawSpecBeforeInterp = requireObject(rawRoot['spec'], '/spec', [
     'goal', 'scope', 'instructions', 'skills', 'execution', 'preflight', 'vars', 'target',
     'upstreams', 'upstreamGroups', 'proposal', 'submission', 'verification',
-    'publication', 'memory', 'triggers', 'baselineAlignment', 'sandbox', 'decisions', 'models', 'mcp', 'limits', 'roles', 'steps', 'output',
+    'publication', 'memory', 'triggers', 'baselineAlignment', 'sandbox', 'decisions', 'models', 'mcp', 'web', 'limits', 'roles', 'steps', 'output',
+    'outputs', 'repairChain',
   ]);
   const vars: Readonly<Record<string, string>> | undefined = rawSpecBeforeInterp['vars'] === undefined
     ? undefined
@@ -3447,16 +4619,17 @@ function validateTaskpackManifestInternal(
     manifestInvalid(`spec.upstreams must contain ${minUpstreams}..32 entries`, '/spec/upstreams');
   }
   const upstreamIds = new Set<string>();
-  const upstreams = upstreamsValue.map((item, index) => {
+  const upstreams: TaskpackUpstreamDescriptor[] = upstreamsValue.map((item, index): TaskpackUpstreamDescriptor => {
     const uPath = `/spec/upstreams/${index}`;
     const upstream = requireObject(item, uPath, [
       'id', 'kind', 'source', 'watchedPaths', 'allowPrerelease', 'versionPath', 'monotonicSemver',
+      'ref', 'filePath', 'extract',
     ]);
     const upstreamId = requireIdentifier(upstream['id'], `${uPath}/id`);
     if (upstreamIds.has(upstreamId)) manifestInvalid('duplicate upstream id', `${uPath}/id`);
     upstreamIds.add(upstreamId);
     const kindText = requireString(upstream['kind'], `${uPath}/kind`, 1, 32);
-    if (!['github-release', 'git-tag', 'git-commit', 'http-json', 'custom-table'].includes(kindText)) {
+    if (!LEGACY_UPSTREAM_KINDS.has(kindText) && kindText !== 'git-file' && kindText !== 'http-page') {
       manifestInvalid('unsupported upstream kind', `${uPath}/kind`);
     }
     const source = requireString(upstream['source'], `${uPath}/source`, 1, 512);
@@ -3465,6 +4638,81 @@ function validateTaskpackManifestInternal(
     const allowPrerelease = upstream['allowPrerelease'] === undefined
       ? undefined
       : requireBoolean(upstream['allowPrerelease'], `${uPath}/allowPrerelease`);
+
+    if (kindText === 'git-file') {
+      if (!REPOSITORY_FULL_NAME_PATTERN.test(source)) {
+        manifestInvalid('git-file upstream source must be "<owner>/<repo>"', `${uPath}/source`);
+      }
+      if (upstream['versionPath'] !== undefined) {
+        manifestInvalid('versionPath is only supported on http-json upstreams', `${uPath}/versionPath`);
+      }
+      if (upstream['monotonicSemver'] !== undefined) {
+        manifestInvalid('monotonicSemver is only supported on http-json upstreams', `${uPath}/monotonicSemver`);
+      }
+      const ref = upstream['ref'] === undefined
+        ? undefined
+        : validateUpstreamGitRef(upstream['ref'], `${uPath}/ref`);
+      if (upstream['filePath'] === undefined) {
+        manifestInvalid('git-file upstream requires filePath', `${uPath}/filePath`);
+      }
+      const filePath = normalizeRelativePath(upstream['filePath'], `${uPath}/filePath`);
+      if (filePath.length > 512) {
+        manifestInvalid('git-file filePath must be at most 512 characters', `${uPath}/filePath`);
+      }
+      const extract = upstream['extract'] === undefined
+        ? undefined
+        : validateExtractSpec(upstream['extract'], `${uPath}/extract`);
+      const descriptor: TaskpackGitFileUpstreamDescriptor = Object.freeze({
+        id: upstreamId,
+        kind: 'git-file',
+        source,
+        ...(ref === undefined ? {} : { ref }),
+        filePath,
+        ...(extract === undefined ? {} : { extract }),
+        watchedPaths,
+        ...(allowPrerelease === undefined ? {} : { allowPrerelease }),
+      });
+      return descriptor;
+    }
+
+    if (kindText === 'http-page') {
+      validateHttpsEndpointUrl(source, `${uPath}/source`, 'http-page source', false);
+      if (upstream['versionPath'] !== undefined) {
+        manifestInvalid('versionPath is only supported on http-json upstreams', `${uPath}/versionPath`);
+      }
+      if (upstream['monotonicSemver'] !== undefined) {
+        manifestInvalid('monotonicSemver is not supported on http-page upstreams', `${uPath}/monotonicSemver`);
+      }
+      if (upstream['ref'] !== undefined) {
+        manifestInvalid('ref is only supported on git-file upstreams', `${uPath}/ref`);
+      }
+      if (upstream['filePath'] !== undefined) {
+        manifestInvalid('filePath is only supported on git-file upstreams', `${uPath}/filePath`);
+      }
+      if (upstream['extract'] === undefined) {
+        manifestInvalid('http-page upstream requires extract', `${uPath}/extract`);
+      }
+      const extract = validateExtractSpec(upstream['extract'], `${uPath}/extract`);
+      const descriptor: TaskpackHttpPageUpstreamDescriptor = Object.freeze({
+        id: upstreamId,
+        kind: 'http-page',
+        source,
+        extract,
+        watchedPaths,
+        ...(allowPrerelease === undefined ? {} : { allowPrerelease }),
+      });
+      return descriptor;
+    }
+
+    if (upstream['ref'] !== undefined) {
+      manifestInvalid('ref is only supported on git-file upstreams', `${uPath}/ref`);
+    }
+    if (upstream['filePath'] !== undefined) {
+      manifestInvalid('filePath is only supported on git-file upstreams', `${uPath}/filePath`);
+    }
+    if (upstream['extract'] !== undefined) {
+      manifestInvalid('extract is only supported on git-file and http-page upstreams', `${uPath}/extract`);
+    }
     let versionPath: string | undefined;
     if (upstream['versionPath'] !== undefined) {
       if (kindText !== 'http-json') {
@@ -3479,9 +4727,9 @@ function validateTaskpackManifestInternal(
       }
       monotonicSemver = requireBoolean(upstream['monotonicSemver'], `${uPath}/monotonicSemver`);
     }
-    const descriptor: TaskpackUpstreamDescriptor = Object.freeze({
+    const descriptor: TaskpackLegacyUpstreamDescriptor = Object.freeze({
       id: upstreamId,
-      kind: kindText as TaskpackUpstreamDescriptor['kind'],
+      kind: kindText as TaskpackLegacyUpstreamKind,
       source,
       watchedPaths,
       ...(allowPrerelease === undefined ? {} : { allowPrerelease }),
@@ -4230,11 +5478,22 @@ function validateTaskpackManifestInternal(
       commentPrefixes: Object.freeze([] as readonly string[]),
     });
   } else {
-    const triggers = requireObject(spec['triggers'], '/spec/triggers', ['schedule', 'workflowDispatch', 'releasePublished', 'commentCommands', 'commentPrefixes']);
-    const schedule = requireBoolean(triggers['schedule'], '/spec/triggers/schedule');
-    const workflowDispatch = requireBoolean(triggers['workflowDispatch'], '/spec/triggers/workflowDispatch');
-    const releasePublished = requireBoolean(triggers['releasePublished'], '/spec/triggers/releasePublished');
-    const commentCommandsValue = triggers['commentCommands'];
+    const triggers = requireObject(spec['triggers'], '/spec/triggers', [
+      'schedule', 'workflowDispatch', 'releasePublished', 'commentCommands', 'commentPrefixes', 'events',
+    ]);
+    const hasEvents = triggers['events'] !== undefined;
+    const schedule = hasEvents && triggers['schedule'] === undefined
+      ? false
+      : requireBoolean(triggers['schedule'], '/spec/triggers/schedule');
+    const workflowDispatch = hasEvents && triggers['workflowDispatch'] === undefined
+      ? false
+      : requireBoolean(triggers['workflowDispatch'], '/spec/triggers/workflowDispatch');
+    const releasePublished = hasEvents && triggers['releasePublished'] === undefined
+      ? false
+      : requireBoolean(triggers['releasePublished'], '/spec/triggers/releasePublished');
+    const commentCommandsValue = hasEvents && triggers['commentCommands'] === undefined
+      ? []
+      : triggers['commentCommands'];
     if (!Array.isArray(commentCommandsValue) || commentCommandsValue.length > TASKPACK_COMMENT_COMMANDS.length) {
       manifestInvalid(`commentCommands must contain 0..${TASKPACK_COMMENT_COMMANDS.length} entries`, '/spec/triggers/commentCommands');
     }
@@ -4248,17 +5507,21 @@ function validateTaskpackManifestInternal(
     });
     const commentPrefixesValue = triggers['commentPrefixes'];
     const commentPrefixes = commentPrefixesValue === undefined
-      ? DEFAULT_COMMENT_PREFIXES
+      ? (hasEvents && commentCommands.length === 0 ? Object.freeze([] as readonly string[]) : DEFAULT_COMMENT_PREFIXES)
       : requireStringList(commentPrefixesValue, '/spec/triggers/commentPrefixes', 1, 8).map((entry, index) => {
         if (!COMMENT_PREFIX_PATTERN.test(entry)) manifestInvalid(`comment prefix "${entry}" must match /<token>`, `/spec/triggers/commentPrefixes/${index}`);
         return entry;
       });
+    const events = hasEvents
+      ? validateTriggerEventsDeclaration(triggers['events'], '/spec/triggers/events')
+      : undefined;
     triggersRecord = Object.freeze({
       schedule,
       workflowDispatch,
       releasePublished,
       commentCommands: Object.freeze(commentCommands),
       commentPrefixes: Object.freeze(commentPrefixes),
+      ...(events === undefined ? {} : { events }),
     });
   }
 
@@ -4497,11 +5760,12 @@ function validateTaskpackManifestInternal(
   };
 
   let models: readonly TaskpackModelDeclaration[] | undefined;
+  const modelApiKeyEnvs = new Set<string>();
   if (spec['models'] !== undefined) {
     models = validateTaskpackModelsDeclaration(spec['models'], '/spec/models');
-    const modelApiKeyEnvs = new Set(
-      models.map(m => m.apiKeyEnv).filter((v): v is string => v !== undefined),
-    );
+    for (const m of models) {
+      if (m.apiKeyEnv !== undefined) modelApiKeyEnvs.add(m.apiKeyEnv);
+    }
     checkEnvConflict(modelApiKeyEnvs, 'spec.models apiKeyEnv');
   }
   const externalGateSecretEnvs = new Set<string>();
@@ -4528,6 +5792,27 @@ function validateTaskpackManifestInternal(
     mcp = Object.freeze({ servers });
     checkEnvConflict(collectMcpReferencedEnvNames(servers), 'spec.mcp secret env binding');
   }
+
+  let web: TaskpackWebDeclaration | undefined;
+  if (spec['web'] !== undefined) {
+    const forbiddenWebSearchEnvs = new Set<string>([
+      ...modelApiKeyEnvs,
+      ...externalGateSecretEnvs,
+    ]);
+    for (const envName of [
+      ...modelApiKeyEnvs,
+      ...externalGateSecretEnvs,
+      ...Object.values(STANDARD_PI_PROVIDER_ENV),
+      ...Object.values(DECISION_PROVIDER_API_KEY_ENV).flat(),
+    ]) {
+      for (let poolIdx = 1; poolIdx <= 16; poolIdx += 1) {
+        forbiddenWebSearchEnvs.add(`${envName}_${poolIdx}`);
+      }
+    }
+    web = validateWebDeclaration(spec['web'], '/spec/web', forbiddenWebSearchEnvs);
+    checkEnvConflict(collectWebReferencedEnvNames(web), 'spec.web.search apiKeyEnv');
+  }
+  const webEnabled = web?.fetch?.enabled === true || web?.search?.enabled === true;
 
   const mcpServerById = new Map<string, TaskpackMcpServerDeclaration>(mcp?.servers.map(s => [s.id, s]) ?? []);
   let roles: readonly TaskpackRoleDeclaration[] | undefined;
@@ -4632,6 +5917,15 @@ function validateTaskpackManifestInternal(
       if (rawRole['mcpServers'] !== undefined) {
         const rawServers = requireStringList(rawRole['mcpServers'], `${rPath}/mcpServers`, 0, 16);
         for (const [mIdx, serverId] of rawServers.entries()) {
+          if (serverId === 'web') {
+            if (!webEnabled) {
+              manifestInvalid(
+                `role "${roleId}" mcpServers references undeclared MCP server "web"`,
+                `${rPath}/mcpServers/${mIdx}`,
+              );
+            }
+            continue;
+          }
           const declaredServer = MCP_SERVER_ID_PATTERN.test(serverId) ? mcpServerById.get(serverId) : undefined;
           if (declaredServer === undefined) {
             manifestInvalid(
@@ -4748,7 +6042,15 @@ function validateTaskpackManifestInternal(
     }
   }
 
-  // Final effective protected-path check including command scripts, preflight script, lockfile, toolchainPaths, and per-role assets.
+  const outputs: TaskpackOutputsDeclaration | undefined = spec['outputs'] === undefined
+    ? undefined
+    : validateOutputsDeclaration(spec['outputs'], '/spec/outputs', scriptPlacementProtected);
+
+  const repairChain: TaskpackRepairChainDeclaration | undefined = spec['repairChain'] === undefined
+    ? undefined
+    : validateRepairChainDeclaration(spec['repairChain'], '/spec/repairChain');
+
+  // Final effective protected-path check including command scripts, preflight script, slice script, lockfile, toolchainPaths, and per-role assets.
   const combinedInstructions = [...(instructions ?? []), ...allRoleInstructions];
   const combinedSkills = [...(skills ?? []), ...allRoleSkills];
   const extraProtectedPaths = options.extraProtectedPaths?.map((entry, idx) => (
@@ -4762,6 +6064,7 @@ function validateTaskpackManifestInternal(
     instructions: combinedInstructions.length > 0 ? combinedInstructions : undefined,
     skills: combinedSkills.length > 0 ? combinedSkills : undefined,
     preflightScript: preflight?.script,
+    sliceScript: outputs?.slices?.kind === 'script' ? outputs.slices.script : undefined,
     commandScripts,
     toolchainPaths: relativeToolchainPaths.length > 0 ? relativeToolchainPaths : undefined,
     proposalPath,
@@ -4880,10 +6183,13 @@ function validateTaskpackManifestInternal(
     ...(decisions === undefined ? {} : { decisions }),
     ...(models === undefined ? {} : { models }),
     ...(mcp === undefined ? {} : { mcp }),
+    ...(web === undefined ? {} : { web }),
     ...(limits === undefined ? {} : { limits }),
     ...(roles === undefined ? {} : { roles }),
     ...(steps === undefined ? {} : { steps }),
     ...(output === undefined ? {} : { output }),
+    ...(outputs === undefined ? {} : { outputs }),
+    ...(repairChain === undefined ? {} : { repairChain }),
   });
 
   const manifest: TaskpackV2Manifest = {

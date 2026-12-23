@@ -16,7 +16,7 @@ import {
   verifyBenchmarkVerdictSignature,
   type BenchmarkOutputArtifact,
   type SignedBenchmarkVerdictReceipt,
-} from '@loopwright/hardware-runner';
+} from '@loopwright/controller';
 import {
   canonicalizeJson,
   parseBucketMetricsJson,

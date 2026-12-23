@@ -55,7 +55,7 @@ jobs:
 
 - **Mode `auto`**: Runs preflight or upstream discovery, dispatches `candidate` on changes, or settles `no-change` without model calls.
 - **Suite matrix**: Pass `suite-path` with `resolve-suite-only: 'true'` to emit `outputs.matrix`, then run each job with `domain`.
-- **Dual-key authority**: Privileged capabilities require `allow-privileged-execution: 'true'`; workflow edits require `allow-workflow-writes: 'true'`; host mounts require `allow-host-mounts`.
+- **Dual-key authority**: Privileged capabilities require `allow-privileged-execution: 'true'`; workflow edits require `allow-workflow-writes: 'true'`; unisolated `spec.web` or `workflow_run` repair requires `allow-unisolated-web: 'true'` plus `allow-privileged-execution: 'true'`; host mounts require `allow-host-mounts`.
 - **Provider**: Set the token environment variable expected by the model selected in `spec.models`.
 - **Runtime**: The Action provisions Node.js `26` and builds the workspace if its entrypoint is absent.
 
@@ -77,9 +77,14 @@ On trigger events (`schedule`, `workflow_dispatch`, `repository_dispatch`, `rele
 
 Pass `source-revision` when preflight stages writable files onto a commit separate from `base-revision` (or `GITHUB_SHA` when unset). Uncertain external outcomes stay `unknown` and are never retried silently.
 
-Memory finalization follows `spec.memory.apply` (`separate-pull-request`, `inline-with-candidate`, `local-only`, or `disabled`) without blocking primary task completion. On GitHub-hosted runners (`RUNNER_ENVIRONMENT=github-hosted`), an omitted `spec.sandbox` selects `direct-dedicated`; self-hosted runners negotiate host OS sandboxes instead (see [Sandbox Backends](../configuration/sandbox-backends.md)).
+Memory finalization follows `spec.memory.apply` (`separate-pull-request`, `inline-with-candidate`, `local-only`, or `disabled`) without blocking primary task completion. On GitHub-hosted runners (`RUNNER_ENVIRONMENT=github-hosted`), an omitted `spec.sandbox` selects `direct-dedicated`, which blocks `spec.web` and `workflow_run` `repairChain` unless `allow-unisolated-web: 'true'` is explicitly unlocked (see [Sandbox Backends](../configuration/sandbox-backends.md#web-and-repair-posture)).
 
 Protected paths override writable paths. `.github/workflows/**` stays write-protected unless both `allowWorkflowWrites: true` and `allow-workflow-writes: 'true'` are set.
+
+### Handoffs and repair chains
+
+- **Suite handoffs (`pull_request.merged`)**: Evaluates `spec.outputs.slices` against merged files. `mode: matrix-output` emits `outputs.handoff-matrix`; `mode: workflow-dispatch` dispatches the target workflow with `loopwright_chain` via `dispatch_workflow` App tokens or `github-token` (requiring downstream `run-name` or `display_title` to carry the chain marker).
+- **Bounded `repairChain` (`workflow_run.completed`)**: Streams failed job logs across 302 redirects (stripping `Authorization`), derives `<branchPrefix><chainId>/<attempt>` and `Loopwright-*` commit trailers host-side, rejects agent-written chain fields in `proposal.json`, supersedes open PRs on rerun success, and emits `breakout-request.v1.json` on `REPAIR_CHAIN_EXHAUSTED`.
 
 ## Secrets and environment
 
@@ -110,6 +115,7 @@ All Action inputs are optional. Precedence is `Action with:` inputs > `taskpack.
 | `upstream-records` | Unset | Precomputed upstream JSON array |
 | `allow-privileged-execution` | `false` | Dual-key unlock for privileged execution capabilities |
 | `allow-workflow-writes` / `allow-host-mounts` | `false` / unset | Dual-key `.github/workflows/**` write unlock and host mount allowlist |
+| `allow-unisolated-web` | `false` | Dual-key unlock for `spec.web` or `workflow_run` repair without `networkIsolation` |
 | `provider`, `model`, `thinking`, `api`, `base-url` | Taskpack model pool | Model, reasoning level, wire API, and gateway overrides |
 | `wall-time-seconds`, `total-tokens`, `max-attempts` | `3600`, `20000000`, `5` | Execution limit overrides (see [Taskpack](../configuration/taskpack.md#execution-limits)) |
 
@@ -125,14 +131,17 @@ The Action writes a scrubbed `result` JSON summary to stdout and `GITHUB_OUTPUT`
 | `total-tokens` | Exact integer token subtotal, or `0` when usage is unavailable |
 | `cost-usd` | Six-decimal USD subtotal when provenance is `reported` or `estimated` |
 | `matrix` | Deterministic JSON matrix (`{ include: [...] }`) when `suite-path` resolves |
+| `handoff-matrix` | Deterministic JSON matrix (`{ include: [...] }`) for `matrix-output` Suite handoffs |
 
 Extended formats (`json`, `github-step-summary`, `markdown`, `text`) append a sanitized `Run Health` (`RunEval`) section with `toolRepeats`, `pingPong`, `repairConvergence`, and `autoApplied: false` hints. Missing cost is unknown, not zero.
 
 ## Triggers
 
-Intake enforces `spec.triggers` strictly before `spec.preflight` or execution. Omitted or disabled triggers reject `schedule`, `workflow_dispatch`, `release`, `repository_dispatch`, and comment events fail-closed.
+Intake enforces `spec.triggers` strictly before `spec.preflight` or execution. Omitted or disabled triggers reject `schedule`, `workflow_dispatch`, `release`, `repository_dispatch`, `pull_request`, `push`, `workflow_run`, and comment events fail-closed.
 
-Install a workflow in each consumer repository. For centralized webhook intake and token brokering, see [GitHub App](github-app.md).
+Composable `spec.triggers.events[]` matchers evaluate `pull_request.merged` (using `merge_commit_sha` and `<= 3000` files), `tag.pushed` (ignoring `deleted: true`), and `workflow_run.completed` (exact `.github/workflows/*.yml|yaml` paths, non-fork events, same-repo `head_repository`, and `workflow_run.head_sha` base consistency).
+
+Using a GitHub App installation token (`github-app-id` / `github-app-private-key`) ensures candidate and repair PRs trigger `pull_request` CI checks; `workflow-dispatch` handoffs and `workflow_run` log staging require `Actions` read/write App permissions (see [GitHub App](github-app.md)).
 
 ---
 

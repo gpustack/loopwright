@@ -18,11 +18,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { DecisionTransport } from '@loopwright/decisions';
-import { runHardwareWorker, startRelayServer } from '@loopwright/hardware-runner';
-import { loadDeclarativeTaskpack } from '@loopwright/taskpack';
+import {
+  makeDefaultHardwareProvenance,
+  startFakeBenchmarkGate,
+} from '../../controller/test/fake-benchmark-gate.js';
+import { loadDeclarativeTaskpack, TaskpackError } from '@loopwright/taskpack';
 import {
   buildStageScopedTaskpack,
   collectChildBenchmarkArtifacts,
+  collectWebToolNames,
   createControllerChildRunEvaluator,
   EvolutionCampaignStore,
   EvolutionError,
@@ -39,7 +43,6 @@ import {
 } from '../src/index.js';
 
 const HMAC_SECRET = 'hardening-relay-hmac-secret-0123456789abcdef';
-const WORKER_TOKEN = 'hardening-worker-bearer-token-0123456789abcdef';
 
 function sha256Hex(data: Uint8Array | string): string {
   return createHash('sha256').update(data).digest('hex');
@@ -240,6 +243,7 @@ metadata:
 spec:
   taskpack: .loopwright/taskpack.yaml
   targetCellId: cuda-h100-whole
+  evaluationMode: benchmark-gate
   tracks: [triton, tilelang]
   stages:
     mode: single-target
@@ -391,6 +395,19 @@ test('buildStageScopedTaskpack scopes heldOutWorkloadId strictly to targetCellId
     const qualifiedMutator = scopedQualified.spec.roles?.find(r => r.id === 'mutator-fast');
     assert.equal(qualifiedMutator?.provider, 'openai');
     assert.equal(qualifiedMutator?.model, 'gpt-5.4');
+
+    // When targetCellId is undefined, benchmark-gate.v1 gates still have heldOutWorkloadId stripped
+    const scopedUndefinedTarget = buildStageScopedTaskpack({
+      taskpack,
+      heldOutWorkloadId: 'specialist-cuda-bs1',
+      targetCellId: undefined,
+    });
+    for (const gate of scopedUndefinedTarget.spec.verification.externalGates) {
+      if (gate.implementation === 'benchmark-gate.v1') {
+        assert.equal(gate.heldOutWorkloadId, undefined, 'heldOutWorkloadId must be stripped when targetCellId is undefined');
+        assert.equal(Object.hasOwn(gate, 'heldOutWorkloadId'), false);
+      }
+    }
 
     // Reloading a tampered team_configs patch from campaign.sqlite MUST fail closed with TEAM_ENVELOPE_VIOLATION!
     const repoDir = join(tempDir, 'repo');
@@ -553,78 +570,26 @@ test('refuses overlapping campaignRoot/repositoryRoot and materializes Git check
 
 test('concurrent child evaluator never mutates process.env, preserves evo-parent-* & evo-scratchpad in role.resourceIds, rejects cosmetic clone BEFORE benchmark-gate.v1 dispatch, and forwards driverConstraint', async () => {
   const tempDir = mkdtempSync(join(realpathSync(tmpdir()), 'evo-hardening-child-'));
-  const relayCasDir = join(tempDir, 'relay-cas');
-  const workerWorkDir = join(tempDir, 'worker-work');
-  const workloadsDir = join(tempDir, 'workloads');
-  mkdirSync(workerWorkDir, { recursive: true, mode: 0o700 });
-  mkdirSync(join(workloadsDir, 'cuda-default-workload'), { recursive: true, mode: 0o700 });
+  const cubinBytes = buildMinimalElf64('decode_sm90a_kernel');
 
-  const evalScript = [
-    `#!${process.execPath}`,
-    'const payload = {',
-    '  status: "approved",',
-    '  metrics: { latency_us_p50: 40, goodput_rps: 2500 },',
-    '  hardwareDiagnostics: { boundPipeline: "tensor_cube", occupancyPct: 75, rooflineHeadroom: 1.15 }',
-    '};',
-    'process.stdout.write("LOOPWRIGHT_STAGE_B_RESULT:" + JSON.stringify(payload) + "\\n");',
-  ].join('\n');
-  const evalScriptPath = join(workloadsDir, 'cuda-default-workload', 'evaluate.sh');
-  writeFileSync(evalScriptPath, evalScript, { mode: 0o755 });
-  chmodSync(evalScriptPath, 0o755);
-
-  const cubinHex = buildMinimalElf64('decode_sm90a_kernel').toString('hex');
-  const buildScript = [
-    `#!${process.execPath}`,
-    'const fs = require("node:fs");',
-    'const path = require("node:path");',
-    `fs.writeFileSync(path.join(process.env.LOOPWRIGHT_STAGE_A_OUT, "decode.cubin"), Buffer.from(${JSON.stringify(cubinHex)}, "hex"));`,
-  ].join('\n');
-
-  const relay = await startRelayServer({
-    port: 0,
-    casDir: relayCasDir,
-    controllerSigningSecret: HMAC_SECRET,
-    workerTokens: [WORKER_TOKEN],
-    leaseTtlMs: 30_000,
-    sweepIntervalMs: 200,
-  });
-
-  let workerLeases = 0;
-  let workerFatalError: unknown = null;
-  const workerAbort = new AbortController();
-  const workerPromise = runHardwareWorker({
-    config: {
-      workerId: 'worker-hardening',
-      relayUrl: relay.url,
-      workerToken: WORKER_TOKEN,
-      workDir: workerWorkDir,
-      heldOutWorkloadsDir: workloadsDir,
-      sandboxBackend: 'native_os',
-      capabilities: {
-        accelerator: 'sm_90a',
-        isolationModes: ['whole_device'],
-        deviceCount: 1,
-        driverVersion: '555.42.02',
-        workloadIds: ['cuda-default-workload'],
-      },
-      pollWaitMs: 50,
-      heartbeatIntervalMs: 250,
-      requestTimeoutMs: 10_000,
-      stageATimeoutMs: 45_000,
-      stageBTimeoutMs: 45_000,
-      toolchainPaths: [join(process.execPath, '..')],
-      probeMode: 'synthetic_fixture',
+  let gateDispatches = 0;
+  const fakeGate = await startFakeBenchmarkGate({
+    signingSecret: HMAC_SECRET,
+    defaultProbeKind: 'synthetic_fixture',
+    evaluate: ctx => {
+      gateDispatches += 1;
+      const cubinArtifact = ctx.registerOutputBlob('decode.cubin', cubinBytes, 'application/octet-stream');
+      return {
+        status: 'approved',
+        metrics: { latency_us_p50: 40, goodput_rps: 2500 },
+        hardwareDiagnostics: { boundPipeline: 'tensor_cube', occupancyPct: 75, rooflineHeadroom: 1.15 },
+        hardwareProvenance: makeDefaultHardwareProvenance(ctx.request, {
+          probeKind: 'synthetic_fixture',
+          driverVersion: '555.42.02',
+        }),
+        outputArtifacts: [cubinArtifact],
+      };
     },
-    once: false,
-    signal: workerAbort.signal,
-    registerProcessSignalHandlers: false,
-    onLeaseAcquired: () => {
-      workerLeases += 1;
-    },
-  }).catch((err: unknown) => {
-    if (!workerAbort.signal.aborted) {
-      workerFatalError = err;
-    }
   });
 
   const secretEnvVarName = 'LW_ISOLATED_TEST_SIGNING_KEY_SC2';
@@ -641,11 +606,10 @@ test('concurrent child evaluator never mutates process.env, preserves evo-parent
       '.loopwright/taskpack.yaml': { content: singleGateTaskpack },
       'docs/role-guide.md': { content: '# Role Guide\nUse vectorized loads.\n' },
       'src/kernels/decode.cu': { content: KERNEL_SRC },
-      'scripts/build.sh': { content: buildScript, executable: true },
     });
     // Also place an untracked node_modules/.bin symlink inside repoDir to prove createControllerChildRunEvaluator handles it!
     mkdirSync(join(repoDir, 'node_modules', '.bin'), { recursive: true });
-    symlinkSync('../../scripts/build.sh', join(repoDir, 'node_modules', '.bin', 'fake-bin'));
+    symlinkSync('../../docs/role-guide.md', join(repoDir, 'node_modules', '.bin', 'fake-bin'));
 
     const bundleRelDir = '.loopwright-out/bundles/hardening';
     const bundleOutDir = join(repoDir, bundleRelDir);
@@ -661,7 +625,7 @@ test('concurrent child evaluator never mutates process.env, preserves evo-parent
       gateEndpoints: [
         {
           id: 'hw-relay',
-          url: `${relay.url}/v1/benchmark/jobs`,
+          url: fakeGate.jobsUrl,
           signingCredentialRef: 'bench-sign',
           implementation: 'benchmark-gate.v1',
           timeoutMs: 10_000,
@@ -728,7 +692,7 @@ test('concurrent child evaluator never mutates process.env, preserves evo-parent
     assert.equal(sawParentContextInAgent, true, 'evo-parent-0 must be exposed in contextFiles when role.instructions is set');
     assert.equal(sawScratchpadInAgent, true, 'evo-scratchpad must be exposed in contextFiles when role.instructions is set');
 
-    // Gen 1 ran 2 worker leases (Island 0 + Island 1); Gen 2 Island 0 clone was rejected pre-gate (0 leases), Gen 2 Island 1 ran 1 lease -> total 3 leases
+    // Gen 1 ran 2 gate dispatches (Island 0 + Island 1); Gen 2 Island 0 clone was rejected pre-gate (0 dispatches), Gen 2 Island 1 ran 1 dispatch -> total 3 dispatches
     const recordedSummary = JSON.stringify(
       (await res.store.listIndividuals('camp-sc2-sh3-pm2')).map(ind => ({
         id: ind.individualId,
@@ -738,13 +702,12 @@ test('concurrent child evaluator never mutates process.env, preserves evo-parent
         reason: ind.failureReason,
       })),
     );
-    assert.equal(workerFatalError, null, `hardware worker threw unexpectedly: ${String(workerFatalError)}`);
     assert.equal(
       res.noveltyRejectionsCount,
       1,
-      `expected 1 novelty rejection (workerLeases=${workerLeases}, individuals=${recordedSummary})`,
+      `expected 1 novelty rejection (gateDispatches=${gateDispatches}, individuals=${recordedSummary})`,
     );
-    assert.equal(workerLeases, 3, `cosmetic clone must be rejected BEFORE benchmark-gate.v1 acquires any worker lease (individuals=${recordedSummary})`);
+    assert.equal(gateDispatches, 3, `cosmetic clone must be rejected BEFORE benchmark-gate.v1 dispatches (individuals=${recordedSummary})`);
     assert.equal(res.campaign.evaluationsUsed, 3, `individuals=${recordedSummary}`);
 
     // Auto-exported bundle carries hardware.driverConstraint (">=550.54") in compatibility
@@ -756,9 +719,7 @@ test('concurrent child evaluator never mutates process.env, preserves evo-parent
 
     await res.store.close();
   } finally {
-    workerAbort.abort();
-    await workerPromise;
-    await relay.close();
+    await fakeGate.close();
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
@@ -793,6 +754,7 @@ metadata:
 spec:
   taskpack: .loopwright/taskpack.yaml
   targetCellId: cuda-h100-whole
+  evaluationMode: benchmark-gate
   stages:
     mode: specialist-then-portfolio
     specialistBuckets:
@@ -1403,6 +1365,147 @@ test('heldOutWorkloadId enforces strict identifier schema, forwards single-targe
         && /expected "full-sm90a-holdout"/.test(err.message),
     );
     await res.store.close();
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('collectWebToolNames gates baseline lock hashing and evaluator compilation via assertWebSandboxPosture and dual-key allowUnisolatedWeb', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'evo-web-posture-'));
+  try {
+    const repoDir = join(tempDir, 'repo');
+    const unisolatedWebTaskpackYaml = [
+      'apiVersion: loopwright.dev/v1alpha1',
+      'kind: Taskpack',
+      'metadata:',
+      '  name: evo-web-unisolated',
+      'spec:',
+      '  goal:',
+      '    candidate: Inspect docs.',
+      '    noChange: No change.',
+      '  scope:',
+      '    writable: [src/**]',
+      '    protected: [scripts/**]',
+      '  models:',
+      '    - provider: openai',
+      '      id: gpt-5.4',
+      '  web:',
+      '    fetch:',
+      '      enabled: true',
+      '      allowedDomains: [docs.example.com]',
+      '  verification:',
+      '    localChecks:',
+      '      - id: scope-ok',
+      '        implementation: scope.v1',
+      '    externalGates: []',
+      '  publication:',
+      '    mode: disabled',
+    ].join('\n');
+
+    const dualKeyWebTaskpackYaml = unisolatedWebTaskpackYaml.replace(
+      '  scope:\n',
+      '  execution:\n    mode: privileged\n    capabilities:\n      allowUnisolatedWeb: true\n  scope:\n',
+    );
+
+    const campaignYaml = [
+      'apiVersion: loopwright.dev/v1alpha1',
+      'kind: EvolutionCampaign',
+      'metadata:',
+      '  name: evo-web-posture-camp',
+      'spec:',
+      '  taskpack: .loopwright/taskpack.yaml',
+      '  evaluationMode: host-execution',
+      '  stages:',
+      '    mode: single-target',
+      '  population:',
+      '    islands: 1',
+      '    migrationIntervalGenerations: 2',
+      '    maxMigrationElites: 1',
+      '    nicheAxes:',
+      '      - id: bound_pipeline',
+      '        kind: enum',
+      '        values: [hbm, tensor_cube]',
+      '  sampling:',
+      '    noveltyDecayLambda: 1.0',
+      '    mutationWeights:',
+      '      diff_tune: 1.0',
+      '      full_rewrite: 0.0',
+      '      crossover: 0.0',
+      '    maxCrossoversPerPrompt: 1',
+      '  objectives:',
+      '    - metric: latency_us_p50',
+      '      direction: minimize',
+      '  budgets:',
+      '    maxGenerations: 1',
+      '    maxEvaluations: 1',
+      '    maxConcurrentEvaluations: 1',
+      '    scratchpadIntervalGenerations: 5',
+    ].join('\n');
+
+    const baseRevision = initGitRepo(repoDir, {
+      '.loopwright/taskpack.yaml': { content: unisolatedWebTaskpackYaml },
+      'src/app.ts': { content: 'export const v = 1;\n' },
+    });
+
+    const unisolatedTaskpack = await loadDeclarativeTaskpack({
+      bytes: Buffer.from(unisolatedWebTaskpackYaml, 'utf8'),
+      format: 'yaml',
+      allowLoopbackHttp: true,
+    });
+    const dualKeyTaskpack = await loadDeclarativeTaskpack({
+      bytes: Buffer.from(dualKeyWebTaskpackYaml, 'utf8'),
+      format: 'yaml',
+      allowLoopbackHttp: true,
+      hostPolicy: { policyProfile: 'local', allowPrivileged: true, allowUnisolatedWeb: true },
+    });
+
+    const directDedicatedEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      GITHUB_ACTIONS: 'true',
+      RUNNER_ENVIRONMENT: 'github-hosted',
+    };
+
+    // 1. collectWebToolNames fails closed on direct-dedicated without dual-key allowUnisolatedWeb
+    assert.throws(
+      () => collectWebToolNames(unisolatedTaskpack, { policyProfile: 'local', allowWorkflowWrites: false }, {
+        repositoryRoot: repoDir,
+        env: directDedicatedEnv,
+      }),
+      (err: unknown) => err instanceof TaskpackError && err.code === 'SANDBOX_CAPABILITY_INSUFFICIENT',
+    );
+
+    // 2. collectWebToolNames succeeds when dual-key allowUnisolatedWeb is enabled on both manifest and hostPolicy
+    assert.deepEqual(
+      collectWebToolNames(
+        dualKeyTaskpack,
+        { policyProfile: 'local', allowPrivileged: true, allowWorkflowWrites: false, allowUnisolatedWeb: true },
+        { repositoryRoot: repoDir, env: directDedicatedEnv },
+      ),
+      ['mcp__web__fetch'],
+    );
+
+    // 3. runEvolutionCampaign baseline lock hashing enforces assertWebSandboxPosture under direct-dedicated
+    const prevGha = process.env['GITHUB_ACTIONS'];
+    const prevRunner = process.env['RUNNER_ENVIRONMENT'];
+    process.env['GITHUB_ACTIONS'] = 'true';
+    process.env['RUNNER_ENVIRONMENT'] = 'github-hosted';
+    try {
+      await assert.rejects(
+        () => runEvolutionCampaign({
+          campaignRoot: join(tempDir, 'camp-web-blocked'),
+          manifest: campaignYaml,
+          repositoryRoot: repoDir,
+          baseRevision,
+          evaluator: async () => ({ status: 'passed', codeSlice: 'export const v = 2;\n', metrics: { latency_us_p50: 1 } }),
+        }),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'SANDBOX_CAPABILITY_INSUFFICIENT',
+      );
+    } finally {
+      if (prevGha === undefined) delete process.env['GITHUB_ACTIONS'];
+      else process.env['GITHUB_ACTIONS'] = prevGha;
+      if (prevRunner === undefined) delete process.env['RUNNER_ENVIRONMENT'];
+      else process.env['RUNNER_ENVIRONMENT'] = prevRunner;
+    }
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }

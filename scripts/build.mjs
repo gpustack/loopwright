@@ -21,7 +21,6 @@ const PACKAGES = [
   'decisions',
   'taskpack',
   'github-app',
-  'hardware-runner',
   'evolution',
   'cli',
 ];

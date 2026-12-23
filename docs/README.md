@@ -41,7 +41,7 @@
 - Use for: run admitted Pi roles under isolation
 - Aliases: pi-adapter
 - Guides: [configuration/sandbox-backends.md](configuration/sandbox-backends.md), [contribute/pi-adapter.md](contribute/pi-adapter.md)
-- Specs: [Specification](../specs/2026-11-05-isolated-pi-adapter.md), [Multi-Domain Suites, Handoffs, and RunEval](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md)
+- Specs: [Specification](../specs/2026-11-05-isolated-pi-adapter.md), [Multi-Domain Suites, Handoffs, and RunEval](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md), [General-Purpose Pipeline Factory and Web Upstreams](../specs/2026-12-23-general-purpose-pipeline-factory-and-evolution.md)
 - Code: [agent-pi](../packages/agent-pi/)
 - Related: [state](#persistent-state-store), [controller](#bounded-controller-and-cli)
 - Skills: [overview](../.agents/skills/loopwright-overview/SKILL.md)
@@ -52,8 +52,8 @@
 - Use for: compile trusted configuration, coordinate bounded or isolated-host runs, export campaign snapshots, and audit hardware gate closure
 - Aliases: controller
 - Guides: [getting-started/installation.md](getting-started/installation.md), [walkthroughs/managed-controller.md](walkthroughs/managed-controller.md), [walkthroughs/managed-controller-in-isolated-host.md](walkthroughs/managed-controller-in-isolated-host.md), [walkthroughs/evolutionary-campaign.md](walkthroughs/evolutionary-campaign.md), [configuration/controller-and-registry.md](configuration/controller-and-registry.md), [configuration/evolution-campaign.md](configuration/evolution-campaign.md), [configuration/campaign-snapshots.md](configuration/campaign-snapshots.md), [operations/cli.md](operations/cli.md), [operations/coding-agents.md](operations/coding-agents.md), [contribute/closure-matrix.md](contribute/closure-matrix.md)
-- Specs: [Specification](../specs/2026-11-06-bounded-controller-and-trusted-config.md), [Delegated Stepping](../specs/2026-11-14-delegated-role-stepping-and-multi-model-routing.md), [Multi-Domain Suites, Handoffs, and RunEval](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md), [Hardware Execution and Remote Runner](../specs/2026-11-21-hardware-execution-benchmark-gate-and-remote-runner.md), [Evolutionary Campaigns, Pareto Archive, and Bundle Export](../specs/2026-11-23-evolutionary-campaigns-pareto-archive-and-bundle-export.md), [Managed Controller In-Process Execution](../specs/2026-11-30-managed-controller-in-process-execution.md)
-- Code: [controller](../packages/controller/), [hardware-runner](../packages/hardware-runner/), [evolution](../packages/evolution/), [cli](../packages/cli/)
+- Specs: [Specification](../specs/2026-11-06-bounded-controller-and-trusted-config.md), [Delegated Stepping](../specs/2026-11-14-delegated-role-stepping-and-multi-model-routing.md), [Multi-Domain Suites, Handoffs, and RunEval](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md), [Hardware Execution and Remote Runner](../specs/2026-11-21-hardware-execution-benchmark-gate-and-remote-runner.md), [Evolutionary Campaigns, Pareto Archive, and Bundle Export](../specs/2026-11-23-evolutionary-campaigns-pareto-archive-and-bundle-export.md), [Managed Controller In-Process Execution](../specs/2026-11-30-managed-controller-in-process-execution.md), [General-Purpose Pipeline Factory and Web Upstreams](../specs/2026-12-23-general-purpose-pipeline-factory-and-evolution.md)
+- Code: [controller](../packages/controller/), [evolution](../packages/evolution/), [cli](../packages/cli/)
 - Related: [contracts](#contracts-and-evidence), [state](#persistent-state-store)
 - Skills: [overview](../.agents/skills/loopwright-overview/SKILL.md), [step](../.agents/skills/loopwright-step/SKILL.md)
 
@@ -63,7 +63,7 @@
 - Use for: author taskpacks, run local taskpacks, and assess offline runner parity
 - Aliases: taskpacks
 - Guides: [walkthroughs/declarative-taskpack.md](walkthroughs/declarative-taskpack.md), [configuration/taskpack.md](configuration/taskpack.md), [operations/coding-agents.md](operations/coding-agents.md), [contribute/runner-taskpack.md](contribute/runner-taskpack.md)
-- Specs: [Specification](../specs/2026-11-10-runner-taskpack-and-offline-parity.md), [Delegated Stepping](../specs/2026-11-14-delegated-role-stepping-and-multi-model-routing.md), [Self-Upgrade Dogfooding](../specs/2026-11-15-self-upgrade-dogfooding.md), [Taskpack 2.0](../specs/2026-11-19-taskpack-v2-orchestration-and-extensible-contracts.md), [Decouple Taskpack and CAS Blob Pointers](../specs/2026-11-20-decouple-taskpack-and-cas-blob-pointers.md), [Multi-Domain Suites, Handoffs, and RunEval](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md)
+- Specs: [Specification](../specs/2026-11-10-runner-taskpack-and-offline-parity.md), [Delegated Stepping](../specs/2026-11-14-delegated-role-stepping-and-multi-model-routing.md), [Self-Upgrade Dogfooding](../specs/2026-11-15-self-upgrade-dogfooding.md), [Taskpack 2.0](../specs/2026-11-19-taskpack-v2-orchestration-and-extensible-contracts.md), [Decouple Taskpack and CAS Blob Pointers](../specs/2026-11-20-decouple-taskpack-and-cas-blob-pointers.md), [Multi-Domain Suites, Handoffs, and RunEval](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md), [General-Purpose Pipeline Factory and Web Upstreams](../specs/2026-12-23-general-purpose-pipeline-factory-and-evolution.md)
 - Code: [taskpack](../packages/taskpack/), [taskpack-runner](../packages/taskpack-runner/), [github-app](../packages/github-app/)
 - Related: [github-app](#github-app-and-action-control-plane), [controller](#bounded-controller-and-cli)
 - Skills: [overview](../.agents/skills/loopwright-overview/SKILL.md), [step](../.agents/skills/loopwright-step/SKILL.md)
@@ -85,7 +85,7 @@
 - Use for: configure App intake, Action execution, and sandboxes
 - Aliases: github-app
 - Guides: [operations/github-action.md](operations/github-action.md), [operations/github-app.md](operations/github-app.md), [contribute/github-app-internals.md](contribute/github-app-internals.md)
-- Specs: [Specification](../specs/2026-11-11-github-app-control-plane-and-declarative-taskpack.md), [OS Sandbox Backends](../specs/2026-11-11-native-os-sandbox-execution-backends.md), [Turnkey Execution](../specs/2026-11-13-turnkey-taskpack-execution-scope-and-output-modes.md), [Self-Upgrade Dogfooding](../specs/2026-11-15-self-upgrade-dogfooding.md), [Taskpack 2.0](../specs/2026-11-19-taskpack-v2-orchestration-and-extensible-contracts.md), [Multi-Domain Suites, Handoffs, and RunEval](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md)
+- Specs: [Specification](../specs/2026-11-11-github-app-control-plane-and-declarative-taskpack.md), [OS Sandbox Backends](../specs/2026-11-11-native-os-sandbox-execution-backends.md), [Turnkey Execution](../specs/2026-11-13-turnkey-taskpack-execution-scope-and-output-modes.md), [Self-Upgrade Dogfooding](../specs/2026-11-15-self-upgrade-dogfooding.md), [Taskpack 2.0](../specs/2026-11-19-taskpack-v2-orchestration-and-extensible-contracts.md), [Multi-Domain Suites, Handoffs, and RunEval](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md), [General-Purpose Pipeline Factory and Web Upstreams](../specs/2026-12-23-general-purpose-pipeline-factory-and-evolution.md)
 - Code: [github-app](../packages/github-app/)
 - Related: [taskpacks](#declarative-taskpacks-and-runner-parity), [controller](#bounded-controller-and-cli)
 - Skills: [overview](../.agents/skills/loopwright-overview/SKILL.md)
@@ -140,6 +140,7 @@
 | [2026-11-21-multi-domain-suite-handoff-and-run-eval.md](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md) | Multi-domain `TaskpackSuite`, compact handoffs, conditional rules, `RunEval`, and baseline alignment |
 | [2026-11-23-evolutionary-campaigns-pareto-archive-and-bundle-export.md](../specs/2026-11-23-evolutionary-campaigns-pareto-archive-and-bundle-export.md) | Evolutionary campaigns (`@loopwright/evolution`), `evolve-block-guard.v1`, plateau `teamEvolution`, `hardwareScope`, and `evolution-bundle.v1` |
 | [2026-11-30-managed-controller-in-process-execution.md](../specs/2026-11-30-managed-controller-in-process-execution.md) | Isolated-host `command.v1` (`direct`), `exec` adapter, portable campaign snapshots, and blocked in-process hardware gate probe |
+| [2026-12-23-general-purpose-pipeline-factory-and-evolution.md](../specs/2026-12-23-general-purpose-pipeline-factory-and-evolution.md) | Decoupled `host-execution` evolution, `git-file`/`http-page` upstreams, `spec.web` tools, composable triggers, handoffs, and bounded `repairChain` |
 
 ## All pages
 

@@ -6,7 +6,7 @@ import { bindSubject } from '@loopwright/core';
 import { reopenLocalRun } from '@loopwright/state';
 import { retainedFixture } from './progress-fixtures.js';
 import { packetFixture, retainInventoryInputs } from './verification-fixtures.js';
-import { cycleFixture } from './scheduling-fixtures.js';
+import { commandCheckFixture, cycleFixture } from './scheduling-fixtures.js';
 import { ControllerEvents } from '../src/events.js';
 import { evaluateControllerAcceptance } from '../src/acceptance.js';
 import { ControllerFailure } from '../src/errors.js';
@@ -92,4 +92,26 @@ test('scheduling: a secondary finalization failure preserves the original S02-bo
     const view = stateValue(store.inspect()); assert.equal(view.counts.requests, 0); assert.equal(view.counts.operations, 3); assert.equal(view.owner.mode, null);
     await writeFile(join(directory, 'secondary-finalization-proof.json'), JSON.stringify({ version: 1, execution: execution.value, last, progress: last.additionalArtifacts[0], state: view, immutablePrimary: progress.terminalIntent.result, opens, nativeExecution: false }), { mode: 0o600 });
   } finally { stateValue(store.close()); }
+});
+
+test('scheduling: #runRole binds run store before adapter open and unbinds null in cleanup even on failure', async () => {
+  const f = await commandCheckFixture({ author: true });
+  const boundStores: Array<unknown> = [];
+  const execution = await runCycleWithPorts(
+    { configuration: f.loaded, repository: f.repository, runRoot: f.runRoot, runId: 'run-mcp-unbind' },
+    {
+      mcpRegistry: {
+        bindRunStore(store) {
+          boundStores.push(store);
+        },
+      },
+      openAdapter: async () => {
+        throw new Error('simulated adapter open failure');
+      },
+    },
+  );
+  assert.equal(execution.ok, true);
+  assert.equal(boundStores.length, 2);
+  assert.notEqual(boundStores[0], null);
+  assert.equal(boundStores[1], null);
 });

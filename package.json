@@ -19,7 +19,6 @@
     "packages/github-app",
     "packages/memory",
     "packages/decisions",
-    "packages/hardware-runner",
     "packages/evolution"
   ],
   "scripts": {

@@ -263,7 +263,6 @@ function buildMinimalRepoFixture(): string {
     'taskpack',
     'github-app',
     'decisions',
-    'hardware-runner',
     'evolution',
     'cli',
   ];

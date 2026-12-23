@@ -13,7 +13,7 @@ import {
   type HostSessionCircuitBreakerOptions,
   type HostSessionProgressEvent,
 } from '@loopwright/agent-pi/host-session';
-import type { HostMcpRegistry } from '@loopwright/agent-pi/mcp';
+import { createWebMcpServer, HostMcpRegistry, type InProcessMcpServer } from '@loopwright/agent-pi/mcp';
 import {
   formatDurationMs,
   formatTokenCount,
@@ -85,6 +85,7 @@ import {
   type RunTaskpackPreflightResult,
 } from './preflight.js';
 import {
+  collectWebReferencedEnvNames,
   IDENTIFIER_PATTERN,
   isForbiddenHostMountPath,
   isHostMountAuthorized,
@@ -99,6 +100,8 @@ import {
   DEFAULT_DENIED_HOME_SUBPATHS,
   LANDLOCK_BOOTSTRAP_SCRIPT,
   LANDLOCK_HOST_PROBE_SCRIPT,
+  negotiateSandboxBackend,
+  resolveEffectiveTaskpackSandboxPolicy,
   TRUSTED_BWRAP_PATHS,
   TRUSTED_PYTHON_PATHS,
 } from './sandbox.js';
@@ -138,9 +141,11 @@ import {
   type InspectedCandidateSnapshot,
   type PolicyProfile,
   type ResolvedCommandMount,
+  type SandboxHostEnvironment,
   type SandboxNetworkMode,
   type TaskpackManifest,
   type TaskpackUpstreamRecord,
+  type TaskpackWebDeclaration,
   type TurnkeyMemorySummary,
   type WrittenCompiledTaskpack,
 } from './types.js';
@@ -6559,6 +6564,7 @@ export async function executeTurnkeyCycle(
         ? { watchedPaths: options.taskpack.watchedPaths }
         : {}),
       ...(options.mcpServers !== undefined ? { mcpServers: options.mcpServers } : {}),
+      ...(options.mcpRegistry !== undefined ? { mcpRegistry: options.mcpRegistry } : {}),
       ...(options.decisions !== undefined ? { decisions: options.decisions } : {}),
       openAdapter: async (host: OpenAdapterHost, adapterInput: OpenAdapterInput) => {
         const wrappedHost: OpenAdapterHost = {
@@ -6620,9 +6626,12 @@ export async function executeTurnkeyCycle(
             }
           };
 
+        options.mcpRegistry?.bindRunStore(host.store);
+        const roleAllowedMcpServers = options.taskpack.roleMcpServers?.[adapterInput.roleId];
         const adapterFactory = options.openHostSessionAdapter ?? openPiHostSessionAdapterV2;
         const opened = await adapterFactory(wrappedHost, adapterInput, {
           ...(options.mcpRegistry !== undefined ? { mcpRegistry: options.mcpRegistry } : {}),
+          ...(roleAllowedMcpServers !== undefined ? { allowedMcpServers: roleAllowedMcpServers } : {}),
           ...(progressHandler !== undefined ? { onProgress: progressHandler } : {}),
           ...(circuitBreakerOptions !== undefined ? { circuitBreaker: circuitBreakerOptions } : {}),
           scrub: text => scrubber.scrub(text),
@@ -7078,7 +7087,9 @@ export interface StageTaskpackForStepOptions {
   readonly policyProfile?: PolicyProfile | undefined;
   readonly allowPrivileged?: boolean | undefined;
   readonly allowWorkflowWrites?: boolean | undefined;
+  readonly allowUnisolatedWeb?: boolean | undefined;
   readonly allowedHostMounts?: readonly string[] | undefined;
+  readonly sandboxHost?: SandboxHostEnvironment | undefined;
   readonly runPreflight?: boolean | undefined;
   readonly runtimeEnv?: NodeJS.ProcessEnv | undefined;
   readonly upstreamRecordsJson?: string | undefined;
@@ -7566,6 +7577,69 @@ async function readAndValidateStagedTaskpackSecrets(
   };
 }
 
+export interface AssertWebSandboxPostureOptions {
+  readonly manifest: TaskpackManifest;
+  readonly repositoryRoot: string;
+  readonly relativeTaskpackPath?: string | undefined;
+  readonly policyProfile?: PolicyProfile | undefined;
+  readonly hostPolicy?: ExecutionHostPolicy | undefined;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly sandboxHost?: SandboxHostEnvironment | undefined;
+}
+
+export function isWebEnabled(web: TaskpackWebDeclaration | undefined): boolean {
+  return web?.fetch?.enabled === true || web?.search?.enabled === true;
+}
+
+export function resolvedWebToolNames(web: TaskpackWebDeclaration | undefined): readonly string[] {
+  const names: string[] = [];
+  if (web?.fetch?.enabled === true) names.push('mcp__web__fetch');
+  if (web?.search?.enabled === true) names.push('mcp__web__search');
+  return Object.freeze(names);
+}
+
+export function assertWebSandboxPosture(options: AssertWebSandboxPostureOptions): void {
+  if (!isWebEnabled(options.manifest.spec.web)) {
+    return;
+  }
+  const sandboxPolicy = resolveEffectiveTaskpackSandboxPolicy(options.manifest, {
+    workspaceRoot: options.repositoryRoot,
+    ...(options.relativeTaskpackPath !== undefined ? { relativeTaskpackPath: options.relativeTaskpackPath } : {}),
+    ...(options.policyProfile !== undefined ? { policyProfile: options.policyProfile } : {}),
+    ...(options.hostPolicy !== undefined ? { hostPolicy: options.hostPolicy } : {}),
+    ...(options.env !== undefined ? { env: options.env } : {}),
+  });
+  const negotiated = negotiateSandboxBackend(sandboxPolicy, options.sandboxHost);
+  const hasEffectiveNetworkIsolation =
+    negotiated.capabilities.includes('networkIsolation')
+    && negotiated.networkMode !== 'allow-outbound';
+  if (!hasEffectiveNetworkIsolation) {
+    const manifestAllowed = options.manifest.spec.execution?.capabilities.allowUnisolatedWeb === true;
+    const hostAllowed = options.hostPolicy?.allowUnisolatedWeb === true;
+    if (!(manifestAllowed && hostAllowed)) {
+      throw new TaskpackError(
+        'SANDBOX_CAPABILITY_INSUFFICIENT',
+        `spec.web requires a sandbox backend enforcing networkIsolation (networkMode != "allow-outbound"); negotiated "${negotiated.backendId}" (networkMode="${negotiated.networkMode}") lacks outbound network isolation and dual-key allowUnisolatedWeb unlock is not enabled`,
+        '/spec/web',
+      );
+    }
+  }
+}
+
+export function buildTaskpackWebMcpServer(options: {
+  readonly web: TaskpackWebDeclaration;
+  readonly runtimeEnv?: NodeJS.ProcessEnv | undefined;
+  readonly scrubber: SecretScrubber;
+  readonly usageReceiptPath?: string | undefined;
+}): InProcessMcpServer {
+  return createWebMcpServer({
+    config: options.web,
+    runtimeEnv: options.runtimeEnv,
+    scrub: text => options.scrubber.scrub(text),
+    ...(options.usageReceiptPath !== undefined ? { usageReceiptPath: options.usageReceiptPath } : {}),
+  });
+}
+
 /**
  * Stage a declarative Taskpack for non-blocking `loopwright step next` / `submit`
  * execution (`executionMode: 'delegated'`), reusing existing staged files for the
@@ -7681,10 +7755,12 @@ export async function stageTaskpackForStep(
 
   const runtimeEnv = options.runtimeEnv ?? process.env;
   const policyProfile: PolicyProfile = options.policyProfile ?? options.hostPolicy?.policyProfile ?? 'local';
+  const allowUnisolatedWeb = options.hostPolicy?.allowUnisolatedWeb ?? options.allowUnisolatedWeb;
   const hostPolicy: ExecutionHostPolicy = {
     policyProfile,
     allowPrivileged: options.hostPolicy?.allowPrivileged ?? options.allowPrivileged ?? false,
     allowWorkflowWrites: options.hostPolicy?.allowWorkflowWrites ?? options.allowWorkflowWrites ?? false,
+    ...(allowUnisolatedWeb !== undefined ? { allowUnisolatedWeb } : {}),
     ...(options.hostPolicy?.allowedHostMounts !== undefined
       ? { allowedHostMounts: options.hostPolicy.allowedHostMounts }
       : options.allowedHostMounts !== undefined
@@ -7715,6 +7791,21 @@ export async function stageTaskpackForStep(
     hostPolicy,
     executionMode: 'delegated',
   });
+  assertWebSandboxPosture({
+    manifest,
+    repositoryRoot: realRepositoryRoot,
+    relativeTaskpackPath,
+    policyProfile,
+    hostPolicy,
+    env: runtimeEnv,
+    sandboxHost: options.sandboxHost,
+  });
+  for (const webEnv of collectWebReferencedEnvNames(manifest.spec.web)) {
+    const val = runtimeEnv[webEnv];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      scrubber.register(val.trim());
+    }
+  }
 
   const hostCredentialEnvs = collectHostCredentialEnvNames({
     credentialEnvMap: options.credentialEnvMap,
@@ -7995,13 +8086,21 @@ export async function stageTaskpackForStep(
 
     const willStageCheckDir = preflightResult?.checkStagedDir !== undefined && preflightResult.checkStagedDir !== null;
     const plannedCheckStagedDir = willStageCheckDir ? join(stageDir, 'preflight-staged') : null;
-    const mcpServersMeta: readonly StepMcpServerMetadata[] = Object.freeze(
-      (manifest.spec.mcp?.servers ?? []).map(srv => Object.freeze({
+    const webToolNames = resolvedWebToolNames(manifest.spec.web);
+    const mcpServersMeta: readonly StepMcpServerMetadata[] = Object.freeze([
+      ...(manifest.spec.mcp?.servers ?? []).map(srv => Object.freeze({
         id: srv.id,
         transport: srv.transport,
         toolNames: Object.freeze([] as readonly string[]),
       })),
-    );
+      ...(isWebEnabled(manifest.spec.web)
+        ? [Object.freeze({
+          id: 'web',
+          transport: 'http' as const,
+          toolNames: webToolNames,
+        })]
+        : []),
+    ]);
     const effectivePolicyProfile = compiled.policyProfile ?? policyProfile;
     const localCommandGates = compiled.localCommandGates ?? [];
     const sortedHostCredentialEnvNames = [...hostCredentialEnvs].sort();
@@ -8361,6 +8460,8 @@ export interface RunTurnkeyTaskpackOptions {
   readonly onTurnkeyReport?: ((report: RunReportInput) => void) | undefined;
   readonly onLog?: ((line: string) => void) | undefined;
   readonly openHostSessionAdapter?: typeof openPiHostSessionAdapterV2 | undefined;
+  readonly mcpRegistry?: HostMcpRegistry | undefined;
+  readonly sandboxHost?: SandboxHostEnvironment | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -8420,6 +8521,7 @@ export async function runTurnkeyTaskpack(
     policyProfile,
     allowPrivileged: options.hostPolicy?.allowPrivileged ?? false,
     allowWorkflowWrites: options.hostPolicy?.allowWorkflowWrites ?? false,
+    ...(options.hostPolicy?.allowUnisolatedWeb !== undefined ? { allowUnisolatedWeb: options.hostPolicy.allowUnisolatedWeb } : {}),
     ...(options.hostPolicy?.allowedHostMounts !== undefined
       ? { allowedHostMounts: options.hostPolicy.allowedHostMounts }
       : {}),
@@ -8486,6 +8588,25 @@ export async function runTurnkeyTaskpack(
       'runTurnkeyTaskpack does not support spec.mcp servers',
       '/spec/mcp/servers',
     );
+  }
+  const webEnabled = isWebEnabled(manifest.spec.web);
+  if (webEnabled) {
+    assertWebSandboxPosture({
+      manifest,
+      repositoryRoot: realRepositoryRoot,
+      relativeTaskpackPath,
+      policyProfile,
+      hostPolicy,
+      env: runtimeEnv,
+      sandboxHost: options.sandboxHost,
+    });
+  }
+  const manifestSecretEnvs = collectManifestSecretEnvNames(manifest);
+  for (const envName of manifestSecretEnvs) {
+    const val = runtimeEnv[envName];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      scrubber.register(val.trim());
+    }
   }
 
   const resolvedRepo = await resolveRepositoryAndRevisions({
@@ -8631,34 +8752,94 @@ export async function runTurnkeyTaskpack(
     scrubber.register(gateSigningSecret);
   }
 
-  const baseCompileBindings = {
-    mode,
-    hostPolicy,
-    repository: repositoryFullName,
-    repositoryRoot: realRepositoryRoot,
-    taskpackPath: relativeTaskpackPath,
-    baseRevision: resolvedRepo.baseRevision,
-    sourceRevision: resolvedRepo.sourceRevision,
-    budgets: DEFAULT_HOST_BUDGETS,
-    limits: actionInputLimits,
-    envLimits,
-    modelsJsonPath: options.modelsJsonPath,
-    candidateIndex: selectedModel.selected.index,
-    credentialEnvMap: {
+  const trustedDirectory = join(realRunRoot, `lw-trusted-${normalizedRunId}`);
+  let ownedMcpRegistry: HostMcpRegistry | undefined;
+  let activeMcpRegistry: HostMcpRegistry | undefined = options.mcpRegistry;
+  if (activeMcpRegistry === undefined && webEnabled && manifest.spec.web !== undefined) {
+    await mkdir(trustedDirectory, { recursive: true, mode: 0o700 });
+    await chmod(trustedDirectory, 0o700);
+    const webServer = buildTaskpackWebMcpServer({
+      web: manifest.spec.web,
+      runtimeEnv,
+      scrubber,
+      usageReceiptPath: join(trustedDirectory, 'web-usage-receipt.json'),
+    });
+    ownedMcpRegistry = await HostMcpRegistry.connect([], {
+      inProcessServers: [webServer],
+      untrustedRoots: [realRepositoryRoot],
+      scrub: text => scrubber.scrub(text),
+      ...(options.onLog !== undefined ? { onLog: line => options.onLog!(scrubber.scrub(line)) } : {}),
+    });
+    activeMcpRegistry = ownedMcpRegistry;
+  }
+
+  let gateServer: LocalCommandGateServer | null = null;
+  try {
+    if (webEnabled && activeMcpRegistry !== undefined) {
+      const availableTools = new Set(activeMcpRegistry.toolNames);
+      const missingWebTools = resolvedWebToolNames(manifest.spec.web).filter(name => !availableTools.has(name));
+      if (missingWebTools.length > 0) {
+        throw new TaskpackError(
+          'TASKPACK_HOST_BINDING_INVALID',
+          `active mcpRegistry is missing required spec.web tool(s): ${missingWebTools.join(', ')}`,
+          '/spec/web',
+        );
+      }
+    }
+
+    const credentialEnvMap: HostCredentialEnvMap = {
       provider: selectedModel.selected.providerEnvName,
       ...(needsGateServer ? { localCommandGate: DEFAULT_LOCAL_COMMAND_GATE_ENV } : {}),
-    },
-    baselineAlignment: effectiveAlignmentPolicy,
-    baselineAlignmentResult: alignment,
-    baselineConflictResource: alignment.conflictResource ?? undefined,
-    enableBaselineConflictGate,
-    scrubber,
-  };
+    };
+    const hostGateEnvs = collectHostGateCredentialEnvNames({ credentialEnvMap });
+    for (const webEnv of collectWebReferencedEnvNames(manifest.spec.web)) {
+      if (hostGateEnvs.has(webEnv) || webEnv === selectedModel.selected.providerEnvName || webEnv === selectedModel.selected.sourceTokenEnvName) {
+        throw new TaskpackError(
+          'TASKPACK_HOST_BINDING_INVALID',
+          `spec.web.search.apiKeyEnv "${webEnv}" conflicts with host credential binding`,
+          '/spec/web/search/apiKeyEnv',
+        );
+      }
+    }
 
-  let compiled = await compileDeclarativeTaskpack(manifest, baseCompileBindings);
-  let gateServer: LocalCommandGateServer | null = null;
+    const externalMcpTools = activeMcpRegistry !== undefined && activeMcpRegistry.toolNames.length > 0
+      ? activeMcpRegistry.toolNames
+      : undefined;
+    const externalMcpToolSchemas = activeMcpRegistry !== undefined && externalMcpTools !== undefined
+      ? activeMcpRegistry.toolSchemasFor(externalMcpTools)
+      : undefined;
+    const baseCompileBindings = {
+      mode,
+      hostPolicy,
+      repository: repositoryFullName,
+      repositoryRoot: realRepositoryRoot,
+      taskpackPath: relativeTaskpackPath,
+      baseRevision: resolvedRepo.baseRevision,
+      sourceRevision: resolvedRepo.sourceRevision,
+      budgets: DEFAULT_HOST_BUDGETS,
+      limits: actionInputLimits,
+      envLimits,
+      modelsJsonPath: options.modelsJsonPath,
+      candidateIndex: selectedModel.selected.index,
+      ...(externalMcpTools !== undefined ? { externalMcpTools } : {}),
+      ...(externalMcpToolSchemas !== undefined ? { externalMcpToolSchemas } : {}),
+      credentialEnvMap,
+      baselineAlignment: effectiveAlignmentPolicy,
+      baselineAlignmentResult: alignment,
+      baselineConflictResource: alignment.conflictResource ?? undefined,
+      enableBaselineConflictGate,
+      scrubber,
+    };
 
-  try {
+    let compiled = await compileDeclarativeTaskpack(manifest, baseCompileBindings);
+    const forbiddenCommandEnvNames = new Set<string>([
+      ...Object.values(STANDARD_PI_PROVIDER_ENV),
+      selectedModel.selected.providerEnvName,
+      ...(selectedModel.selected.sourceTokenEnvName !== undefined ? [selectedModel.selected.sourceTokenEnvName] : []),
+      DEFAULT_LOCAL_COMMAND_GATE_ENV,
+      ...manifestSecretEnvs,
+    ]);
+
     if ((compiled.localCommandGates?.length ?? 0) > 0) {
       gateServer = await startLocalCommandGateServer({
         runRoot: realRunRoot,
@@ -8668,6 +8849,7 @@ export async function runTurnkeyTaskpack(
         signingSecret: gateSigningSecret,
         runtimeEnv,
         scrubber,
+        forbiddenEnvNames: forbiddenCommandEnvNames,
         extractedConflictPaths: compiled.extractedConflictPaths,
         onLog: options.onLog,
       });
@@ -8677,7 +8859,6 @@ export async function runTurnkeyTaskpack(
       });
     }
 
-    const trustedDirectory = join(realRunRoot, `lw-trusted-${normalizedRunId}`);
     const registryDirectory = join(trustedDirectory, 'registry');
     const configDirectory = join(trustedDirectory, 'config');
     await mkdir(registryDirectory, { recursive: true, mode: 0o700 });
@@ -8713,6 +8894,12 @@ export async function runTurnkeyTaskpack(
         : {}),
     };
 
+    const stepMcpMetadata = activeMcpRegistry?.servers.map(srv => ({
+      id: srv.id,
+      transport: srv.transport,
+      toolNames: srv.toolNames,
+    }));
+
     const cycleSummary = await executeTurnkeyCycle({
       runId: normalizedRunId,
       attemptSeq: 0,
@@ -8721,6 +8908,8 @@ export async function runTurnkeyTaskpack(
       runtimeEnv,
       ephemeralEnv,
       scrubber,
+      ...(activeMcpRegistry !== undefined ? { mcpRegistry: activeMcpRegistry } : {}),
+      ...(stepMcpMetadata !== undefined ? { mcpServers: stepMcpMetadata } : {}),
       policyProfile,
       allowWorkflowWrites: compiled.allowWorkflowWrites,
       outputFormats: options.outputFormats,
@@ -8749,6 +8938,9 @@ export async function runTurnkeyTaskpack(
   } finally {
     if (gateServer !== null) {
       await gateServer.close();
+    }
+    if (ownedMcpRegistry !== undefined) {
+      await ownedMcpRegistry.close().catch(() => undefined);
     }
   }
 }

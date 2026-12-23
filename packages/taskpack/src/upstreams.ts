@@ -1,14 +1,27 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants, existsSync, lstatSync, statSync } from 'node:fs';
-import { lstat, open, stat } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { lstat, mkdir, open, rename, stat, unlink } from 'node:fs/promises';
+import type * as https from 'node:https';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import {
+  MAX_CANONICAL_TOKENS,
+  MAX_CANONICAL_TOKEN_BYTES,
+  MAX_SSRF_RESPONSE_BYTES,
+  SsrfGuardError,
+  extractDocument,
+  fetchGuardedHttps,
+  type CanonicalExtractResult,
+  type ExtractSpec,
+  type GuardedDnsLookupFn,
+} from '@loopwright/agent-pi/web';
 import { SecretScrubber } from './scrubber.js';
 import { parseJsonSubset, tryNormalizeRelativePath, type Json } from './schema.js';
 import {
   REPOSITORY_FULL_NAME_PATTERN, TaskpackError,
   type GitCommitIdentity, type TaskpackManifest, type TaskpackUpstreamDescriptor,
+  type TaskpackUpstreamExtractSpec,
   type TaskpackUpstreamGroupDeclaration, type TaskpackUpstreamRecord,
   type TaskpackV2Manifest, type UpstreamAcquisitionStatus,
 } from './types.js';
@@ -16,11 +29,18 @@ import {
 const execFileAsync = promisify(execFile);
 
 const MAX_RESPONSE_BYTES = 1_048_576;
+const MAX_GIT_FILE_BYTES = 524_288; // 512 KiB
+const MAX_OBSERVED_SNAPSHOT_BYTES = 65_536;
+const MAX_DIFF_LIST_ITEMS = 32;
+const MAX_DIFF_JSON_BYTES = 4_096;
 const MAX_PROPOSAL_BYTES = 262_144;
 const MAX_VERSION_PATH_LENGTH = 256;
 const MAX_VERSION_PATH_SEGMENTS = 32;
 const MAX_RECORD_METADATA_KEYS = 32;
 const MAX_RECORD_METADATA_BYTES = 8_192;
+const SHA256_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+const OBSERVED_UPSTREAM_ID_PATTERN = /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/;
+const STRICT_BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
 export const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 const SAFE_GIT_REF_PATTERN = /^[A-Za-z0-9_./@^~{}-]{1,256}$/;
 const SEMVER_TAG_PATTERN = /^v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/i;
@@ -79,12 +99,37 @@ export interface DiscoverTaskpackUpstreamsV2Result {
   readonly memoryVersions: Readonly<Record<string, string>>;
 }
 
+export interface ObservedUpstreamSnapshot {
+  readonly version: 1;
+  readonly upstreamId: string;
+  readonly kind: 'git-file' | 'http-page';
+  readonly canonicalSha256: `sha256:${string}`;
+  readonly tokens: readonly string[];
+  readonly truncatedTokenCount?: number | undefined;
+  readonly commitSha?: string | undefined;
+  readonly blobSha?: string | undefined;
+  readonly sourceUrl?: string | undefined;
+}
+
+export interface ObservedTokenDiff {
+  readonly added: readonly string[];
+  readonly removed: readonly string[];
+  readonly addedCount: number;
+  readonly removedCount: number;
+  readonly truncated: boolean;
+}
+
 export interface DiscoverTaskpackUpstreamsOptions {
   readonly repositoryRoot?: string | undefined;
+  readonly controlRoot?: string | undefined;
+  readonly writeObservedSnapshots?: boolean | undefined;
   readonly apiBaseUrl?: string | undefined;
   readonly githubToken?: UpstreamTokenResolver | undefined;
   readonly authHeaders?: UpstreamHeadersResolver | undefined;
   readonly fetchImpl?: typeof globalThis.fetch | undefined;
+  readonly lookupImpl?: GuardedDnsLookupFn | undefined;
+  readonly requestImpl?: typeof https.request | undefined;
+  readonly ignoreEnvProxy?: boolean | undefined;
   readonly scrubber?: SecretScrubber | undefined;
   readonly upstreamRecordsJson?: string | undefined;
   readonly env?: NodeJS.ProcessEnv | undefined;
@@ -1078,7 +1123,7 @@ function selectLatestVersionTag(tags: readonly string[], upstream: TaskpackUpstr
   return candidates[candidates.length - 1]!;
 }
 
-function validateHttpUpstreamUrl(source: string, kind: 'http-json' | 'custom-table'): URL {
+function validateHttpUpstreamUrl(source: string, kind: 'http-json' | 'custom-table' | 'http-page'): URL {
   if (typeof source !== 'string' || source.length === 0 || /[\0\r\n\s]/.test(source)) {
     throw new TaskpackError('ACTION_INPUT_INVALID', `${kind} source "${source}" is not a valid URL`);
   }
@@ -1097,7 +1142,7 @@ function validateHttpUpstreamUrl(source: string, kind: 'http-json' | 'custom-tab
   if (parsedUrl.protocol === 'https:') {
     return parsedUrl;
   }
-  if (parsedUrl.protocol === 'http:') {
+  if (kind !== 'http-page' && parsedUrl.protocol === 'http:') {
     const host = parsedUrl.hostname.toLowerCase();
     const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
     if (isLoopback) {
@@ -1106,8 +1151,328 @@ function validateHttpUpstreamUrl(source: string, kind: 'http-json' | 'custom-tab
   }
   throw new TaskpackError(
     'ACTION_INPUT_INVALID',
-    `${kind} source "${source}" must use https:// (plain http:// is allowed only for loopback hosts)`,
+    kind === 'http-page'
+      ? `http-page source "${source}" must use https://`
+      : `${kind} source "${source}" must use https:// (plain http:// is allowed only for loopback hosts)`,
   );
+}
+
+function truncateUtf8Codepoints(input: string, maxBytes: number): string {
+  let bytes = 0;
+  let end = 0;
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (bytes + chBytes > maxBytes) break;
+    bytes += chBytes;
+    end += ch.length;
+  }
+  return input.slice(0, end);
+}
+
+function toCoreExtractSpec(spec: TaskpackUpstreamExtractSpec): ExtractSpec {
+  switch (spec.mode) {
+    case 'raw':
+    case 'html-text':
+    case 'rss-atom':
+      return { mode: spec.mode };
+    case 'section':
+      return {
+        mode: 'section',
+        heading: spec.heading,
+        ...(spec.includeSubheadings !== undefined ? { includeSubheadings: spec.includeSubheadings } : {}),
+      };
+    case 'markdown-table':
+    case 'html-table':
+      return {
+        mode: spec.mode,
+        ...(spec.afterHeading !== undefined ? { afterHeading: spec.afterHeading } : {}),
+        ...(spec.headerContains !== undefined ? { headerContains: spec.headerContains } : {}),
+        ...(spec.columns !== undefined ? { columns: spec.columns } : {}),
+      };
+    case 'regex-all':
+      return {
+        mode: 'regex-all',
+        pattern: spec.pattern,
+        ...(spec.flags !== undefined ? { flags: spec.flags } : {}),
+        ...(spec.group !== undefined ? { group: spec.group } : {}),
+        ...(spec.timeoutMs !== undefined ? { timeoutMs: spec.timeoutMs } : {}),
+      };
+  }
+}
+
+function applyExtractTokenLimits(
+  extracted: CanonicalExtractResult,
+  spec: TaskpackUpstreamExtractSpec,
+): {
+  readonly tokens: readonly string[];
+  readonly truncatedTokenCount: number;
+  readonly canonicalSha256: `sha256:${string}`;
+} {
+  const maxTokens = spec.maxTokens ?? MAX_CANONICAL_TOKENS;
+  const maxTokenBytes = spec.maxTokenBytes ?? MAX_CANONICAL_TOKEN_BYTES;
+  if (maxTokens >= MAX_CANONICAL_TOKENS && maxTokenBytes >= MAX_CANONICAL_TOKEN_BYTES) {
+    return {
+      tokens: extracted.tokens,
+      truncatedTokenCount: extracted.truncatedTokenCount,
+      canonicalSha256: extracted.canonicalSha256,
+    };
+  }
+  if (maxTokenBytes >= MAX_CANONICAL_TOKEN_BYTES) {
+    const tokens = Object.freeze(extracted.tokens.slice(0, maxTokens));
+    const truncatedTokenCount = extracted.truncatedTokenCount + Math.max(0, extracted.tokens.length - tokens.length);
+    return {
+      tokens,
+      truncatedTokenCount,
+      canonicalSha256: extracted.canonicalSha256,
+    };
+  }
+  const unique = new Set<string>();
+  for (const item of extracted.tokens) {
+    if (Buffer.byteLength(item, 'utf8') <= maxTokenBytes) {
+      unique.add(item);
+    } else {
+      const hashLen = maxTokenBytes >= 24 ? 16 : 8;
+      const tailHash = createHash('sha256').update(item, 'utf8').digest('hex').slice(0, hashLen);
+      // '…' (3 bytes) + '#' (1 byte) + hashLen bytes.
+      const prefixBytes = Math.max(0, maxTokenBytes - 4 - hashLen);
+      const prefix = truncateUtf8Codepoints(item, prefixBytes);
+      unique.add(`${prefix}\u2026#${tailHash}`);
+    }
+  }
+  const sorted = [...unique].sort((a, b) =>
+    Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8')),
+  );
+  const tokens = Object.freeze(sorted.slice(0, maxTokens));
+  const truncatedTokenCount = extracted.truncatedTokenCount + Math.max(0, sorted.length - tokens.length);
+  const fingerprintInput = extracted.truncatedTokenCount > 0
+    ? `${JSON.stringify(sorted)}:${extracted.canonicalSha256}`
+    : JSON.stringify(sorted);
+  const canonicalSha256 = `sha256:${createHash('sha256').update(fingerprintInput, 'utf8').digest('hex')}` as const;
+  return { tokens, truncatedTokenCount, canonicalSha256 };
+}
+
+/** Resolve and validate the host-owned observed snapshot path (`<controlRoot>/observed/<upstreamId>.json`). */
+export function resolveObservedSnapshotPath(
+  repositoryRoot: string,
+  controlRoot: string,
+  upstreamId: string,
+): string {
+  const normalizedRoot = tryNormalizeRelativePath(controlRoot);
+  if (normalizedRoot === undefined) {
+    throw new TaskpackError('ACTION_INPUT_INVALID', `invalid controlRoot "${controlRoot}" for observed snapshot`);
+  }
+  if (!OBSERVED_UPSTREAM_ID_PATTERN.test(upstreamId)) {
+    throw new TaskpackError('ACTION_INPUT_INVALID', `invalid upstreamId "${upstreamId}" for observed snapshot`);
+  }
+  const resolvedBase = resolve(repositoryRoot);
+  const fullPath = resolve(resolvedBase, normalizedRoot, 'observed', `${upstreamId}.json`);
+  assertNoSymlinkSegments(resolvedBase, fullPath);
+  return fullPath;
+}
+
+/** Read and validate a host-owned observed token snapshot, returning `null` if absent. */
+export async function readObservedUpstreamSnapshot(
+  repositoryRoot: string,
+  controlRoot: string,
+  upstreamId: string,
+): Promise<ObservedUpstreamSnapshot | null> {
+  const fullPath = resolveObservedSnapshotPath(repositoryRoot, controlRoot, upstreamId);
+  const resolvedBase = resolve(repositoryRoot);
+  const relPath = relative(resolvedBase, fullPath).split(sep).join('/');
+  try {
+    const info = await lstat(fullPath);
+    if (info.isSymbolicLink()) {
+      throw new TaskpackError('TASKPACK_SCOPE_VIOLATION', `observed snapshot "${relPath}" must not be a symbolic link`);
+    }
+  } catch (error) {
+    if (error instanceof TaskpackError) throw error;
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT') return null;
+    if (code === 'ELOOP') {
+      throw new TaskpackError('TASKPACK_SCOPE_VIOLATION', `observed snapshot "${relPath}" traverses a symbolic link`);
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new TaskpackError('ACTION_INPUT_INVALID', `failed to inspect observed snapshot "${relPath}": ${detail}`);
+  }
+  let bytes: Buffer;
+  try {
+    bytes = await readBoundedLocalFile(repositoryRoot, relPath, MAX_OBSERVED_SNAPSHOT_BYTES);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT') return null;
+    throw error;
+  }
+  const parsed = parseJsonSubset(bytes.toString('utf8'), {
+    maxNodes: 256,
+    maxDepth: 4,
+    maxCollection: MAX_CANONICAL_TOKENS,
+    maxString: 2048,
+    diagPath: relPath,
+  });
+  if (!isPlainRecord(parsed)) {
+    throw new TaskpackError('ACTION_INPUT_INVALID', `observed snapshot "${relPath}" must be a JSON object`);
+  }
+  const kind = parsed['kind'];
+  const canonicalSha256 = parsed['canonicalSha256'];
+  const tokens = parsed['tokens'];
+  if (
+    parsed['version'] !== 1
+    || parsed['upstreamId'] !== upstreamId
+    || (kind !== 'git-file' && kind !== 'http-page')
+    || typeof canonicalSha256 !== 'string'
+    || !SHA256_DIGEST_PATTERN.test(canonicalSha256)
+    || !Array.isArray(tokens)
+    || tokens.length > MAX_CANONICAL_TOKENS
+    || tokens.some(t => typeof t !== 'string' || Buffer.byteLength(t, 'utf8') > MAX_CANONICAL_TOKEN_BYTES)
+  ) {
+    throw new TaskpackError('ACTION_INPUT_INVALID', `observed snapshot "${relPath}" has invalid schema`);
+  }
+  const truncatedTokenCount = typeof parsed['truncatedTokenCount'] === 'number'
+    && Number.isSafeInteger(parsed['truncatedTokenCount'])
+    && parsed['truncatedTokenCount'] >= 0
+    ? parsed['truncatedTokenCount']
+    : undefined;
+  const commitSha = typeof parsed['commitSha'] === 'string' && COMMIT_SHA_PATTERN.test(parsed['commitSha'])
+    ? parsed['commitSha']
+    : undefined;
+  const blobSha = typeof parsed['blobSha'] === 'string' && COMMIT_SHA_PATTERN.test(parsed['blobSha'])
+    ? parsed['blobSha']
+    : undefined;
+  const sourceUrl = typeof parsed['sourceUrl'] === 'string' && parsed['sourceUrl'].length <= 2048
+    ? parsed['sourceUrl']
+    : undefined;
+  return Object.freeze({
+    version: 1,
+    upstreamId,
+    kind,
+    canonicalSha256: canonicalSha256 as `sha256:${string}`,
+    tokens: Object.freeze([...(tokens as string[])]),
+    ...(truncatedTokenCount !== undefined ? { truncatedTokenCount } : {}),
+    ...(commitSha !== undefined ? { commitSha } : {}),
+    ...(blobSha !== undefined ? { blobSha } : {}),
+    ...(sourceUrl !== undefined ? { sourceUrl } : {}),
+  });
+}
+
+/** Atomically write a host-owned observed token snapshot under `<controlRoot>/observed/<upstreamId>.json`. */
+export async function writeObservedUpstreamSnapshot(
+  repositoryRoot: string,
+  controlRoot: string,
+  snapshot: ObservedUpstreamSnapshot,
+): Promise<string> {
+  if (snapshot.sourceUrl !== undefined) {
+    validateHttpUpstreamUrl(snapshot.sourceUrl, 'http-page');
+  }
+  const resolvedBase = resolve(repositoryRoot);
+  const finalPath = resolveObservedSnapshotPath(repositoryRoot, controlRoot, snapshot.upstreamId);
+  assertNoSymlinkSegments(resolvedBase, finalPath);
+  const obsDir = dirname(finalPath);
+  await mkdir(obsDir, { recursive: true });
+  assertNoSymlinkSegments(resolvedBase, finalPath);
+  const serialized = `${JSON.stringify(snapshot, null, 2)}\n`;
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_OBSERVED_SNAPSHOT_BYTES) {
+    throw new TaskpackError(
+      'ACTION_INPUT_INVALID',
+      `observed snapshot for "${snapshot.upstreamId}" exceeds ${MAX_OBSERVED_SNAPSHOT_BYTES} bytes`,
+    );
+  }
+  const tmpPath = join(obsDir, `.${snapshot.upstreamId}.${randomBytes(8).toString('hex')}.tmp`);
+  assertNoSymlinkSegments(resolve(repositoryRoot), tmpPath);
+  const handle = await open(
+    tmpPath,
+    fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    await handle.writeFile(serialized, 'utf8');
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await unlink(tmpPath).catch(() => undefined);
+    throw error;
+  }
+  await handle.close();
+  try {
+    await rename(tmpPath, finalPath);
+  } catch (error) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw error;
+  }
+  return finalPath;
+}
+
+/** Compute a deterministic, byte-bounded diff between two canonical token sets. */
+export function computeObservedTokenDiff(
+  previousTokens: readonly string[],
+  currentTokens: readonly string[],
+): ObservedTokenDiff {
+  const prevSet = new Set(previousTokens);
+  const currSet = new Set(currentTokens);
+  const sortUtf8 = (a: string, b: string): number =>
+    Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  const allAdded = [...currSet].filter(token => !prevSet.has(token)).sort(sortUtf8);
+  const allRemoved = [...prevSet].filter(token => !currSet.has(token)).sort(sortUtf8);
+
+  const added: string[] = [];
+  const removed: string[] = [];
+  let truncated = allAdded.length > MAX_DIFF_LIST_ITEMS || allRemoved.length > MAX_DIFF_LIST_ITEMS;
+  const maxRem = Math.min(allRemoved.length, MAX_DIFF_LIST_ITEMS);
+  const maxAdd = Math.min(allAdded.length, MAX_DIFF_LIST_ITEMS);
+  let ri = 0;
+  let ai = 0;
+  let budget = MAX_DIFF_JSON_BYTES;
+  while (ri < maxRem || ai < maxAdd) {
+    let progressed = false;
+    if (ri < maxRem) {
+      const candidate = allRemoved[ri]!;
+      const cost = Buffer.byteLength(JSON.stringify(candidate), 'utf8') + 1;
+      if (cost <= budget) {
+        removed.push(candidate);
+        budget -= cost;
+        ri += 1;
+        progressed = true;
+      } else {
+        truncated = true;
+      }
+    }
+    if (ai < maxAdd) {
+      const candidate = allAdded[ai]!;
+      const cost = Buffer.byteLength(JSON.stringify(candidate), 'utf8') + 1;
+      if (cost <= budget) {
+        added.push(candidate);
+        budget -= cost;
+        ai += 1;
+        progressed = true;
+      } else {
+        truncated = true;
+      }
+    }
+    if (!progressed) break;
+  }
+  if (ri < allRemoved.length || ai < allAdded.length) {
+    truncated = true;
+  }
+  return Object.freeze({
+    added: Object.freeze(added),
+    removed: Object.freeze(removed),
+    addedCount: allAdded.length,
+    removedCount: allRemoved.length,
+    truncated,
+  });
+}
+
+function decodeStrictBase64(encoded: string, label: string): Buffer {
+  const cleaned = encoded.replace(/[\r\n\t ]+/g, '');
+  if (cleaned.length % 4 !== 0 || !STRICT_BASE64_PATTERN.test(cleaned)) {
+    throw new TaskpackError('ACTION_INPUT_INVALID', `${label} contains invalid base64 content`);
+  }
+  return Buffer.from(cleaned, 'base64');
+}
+
+interface ResolvedUpstreamDetails {
+  readonly version: string;
+  readonly recentVersions?: readonly string[] | undefined;
+  readonly metadata?: Readonly<Record<string, Json>> | undefined;
+  readonly snapshot?: ObservedUpstreamSnapshot | undefined;
 }
 
 async function resolveSingleUpstreamDetails(
@@ -1117,10 +1482,14 @@ async function resolveSingleUpstreamDetails(
     readonly apiBaseUrl: string;
     readonly githubHeaders: Readonly<Record<string, string>>;
     readonly fetchImpl: typeof globalThis.fetch;
+    readonly lookupImpl?: GuardedDnsLookupFn | undefined;
+    readonly requestImpl?: typeof https.request | undefined;
+    readonly ignoreEnvProxy?: boolean | undefined;
+    readonly env?: NodeJS.ProcessEnv | undefined;
     readonly timeoutMs: number;
     readonly scrubber: SecretScrubber;
   },
-): Promise<{ readonly version: string; readonly recentVersions?: readonly string[] | undefined }> {
+): Promise<ResolvedUpstreamDetails> {
   const { apiBaseUrl, githubHeaders, fetchImpl, timeoutMs, scrubber } = context;
 
   switch (upstream.kind) {
@@ -1347,6 +1716,140 @@ async function resolveSingleUpstreamDetails(
         // Non-JSON custom table: hash content below.
       }
       return { version: createHash('sha256').update(rawBytes).digest('hex').slice(0, 16) };
+    }
+
+    case 'git-file': {
+      if (!REPOSITORY_FULL_NAME_PATTERN.test(upstream.source)) {
+        throw new TaskpackError('ACTION_INPUT_INVALID', `git-file upstream "${upstream.id}" source "${upstream.source}" must be owner/repo`);
+      }
+      const normalizedFilePath = tryNormalizeRelativePath(upstream.filePath);
+      if (normalizedFilePath === undefined || normalizedFilePath.length > 512) {
+        throw new TaskpackError('ACTION_INPUT_INVALID', `git-file upstream "${upstream.id}" filePath "${upstream.filePath}" is invalid`);
+      }
+      const commitsQuery = `path=${encodeURIComponent(normalizedFilePath)}&per_page=1${upstream.ref !== undefined ? `&sha=${encodeURIComponent(upstream.ref)}` : ''}`;
+      const commitsUrl = `${apiBaseUrl}/repos/${upstream.source}/commits?${commitsQuery}`;
+      const commitsRes = await fetchJson(commitsUrl, fetchImpl, githubHeaders, timeoutMs, scrubber);
+      if (!commitsRes.ok || !Array.isArray(commitsRes.data) || commitsRes.data.length === 0 || !isPlainRecord(commitsRes.data[0])) {
+        throw new TaskpackError('ACTION_INPUT_INVALID', `GitHub file commits lookup failed (${commitsRes.status}) for ${upstream.source}:${normalizedFilePath}`);
+      }
+      const commitSha = commitsRes.data[0]['sha'];
+      if (typeof commitSha !== 'string' || !COMMIT_SHA_PATTERN.test(commitSha)) {
+        throw new TaskpackError('ACTION_INPUT_INVALID', `GitHub file commits payload lacked valid sha for ${upstream.source}:${normalizedFilePath}`);
+      }
+      const encodedPath = normalizedFilePath.split('/').map(seg => encodeURIComponent(seg)).join('/');
+      const contentsUrl = `${apiBaseUrl}/repos/${upstream.source}/contents/${encodedPath}?ref=${encodeURIComponent(commitSha)}`;
+      const res = await fetchJson(contentsUrl, fetchImpl, githubHeaders, timeoutMs, scrubber);
+      if (!res.ok) {
+        throw new TaskpackError('ACTION_INPUT_INVALID', `GitHub contents lookup failed (${res.status}) for ${upstream.source}:${normalizedFilePath}`);
+      }
+      if (!isPlainRecord(res.data)) {
+        throw new TaskpackError('ACTION_INPUT_INVALID', `git-file upstream "${upstream.id}" expected a file object, not a directory listing`);
+      }
+      const entryType = res.data['type'];
+      if (entryType !== 'file') {
+        throw new TaskpackError(
+          'ACTION_INPUT_INVALID',
+          `git-file upstream "${upstream.id}" refused non-file entry type "${String(entryType)}" at ${normalizedFilePath}`,
+        );
+      }
+      const rawSize = res.data['size'];
+      if (typeof rawSize !== 'number' || !Number.isSafeInteger(rawSize) || rawSize < 0 || rawSize > MAX_GIT_FILE_BYTES) {
+        throw new TaskpackError(
+          'ACTION_INPUT_INVALID',
+          `git-file upstream "${upstream.id}" size exceeds ${MAX_GIT_FILE_BYTES} bytes or is invalid`,
+        );
+      }
+      const blobSha = res.data['sha'];
+      if (typeof blobSha !== 'string' || !COMMIT_SHA_PATTERN.test(blobSha)) {
+        throw new TaskpackError('ACTION_INPUT_INVALID', `git-file upstream "${upstream.id}" lacked valid blob sha`);
+      }
+      const encoding = res.data['encoding'];
+      const content = res.data['content'];
+      if (encoding !== 'base64' || typeof content !== 'string') {
+        throw new TaskpackError('ACTION_INPUT_INVALID', `git-file upstream "${upstream.id}" expected base64-encoded content`);
+      }
+      const decodedBytes = decodeStrictBase64(content, `git-file "${upstream.id}"`);
+      if (decodedBytes.byteLength > MAX_GIT_FILE_BYTES || decodedBytes.byteLength !== rawSize) {
+        throw new TaskpackError(
+          'ACTION_INPUT_INVALID',
+          `git-file upstream "${upstream.id}" decoded size (${decodedBytes.byteLength}) is invalid or exceeds ${MAX_GIT_FILE_BYTES} bytes`,
+        );
+      }
+
+      const extractSpec: TaskpackUpstreamExtractSpec = upstream.extract ?? { mode: 'raw' };
+      const extracted = await extractDocument(decodedBytes, toCoreExtractSpec(extractSpec));
+      const limited = applyExtractTokenLimits(extracted, extractSpec);
+      const snapshot: ObservedUpstreamSnapshot = Object.freeze({
+        version: 1,
+        upstreamId: upstream.id,
+        kind: 'git-file',
+        canonicalSha256: limited.canonicalSha256,
+        tokens: limited.tokens,
+        ...(limited.truncatedTokenCount > 0 ? { truncatedTokenCount: limited.truncatedTokenCount } : {}),
+        commitSha,
+        blobSha,
+      });
+      const metadata: Record<string, Json> = Object.create(null) as Record<string, Json>;
+      metadata['commitSha'] = commitSha;
+      metadata['blobSha'] = blobSha;
+      metadata['canonicalHash'] = limited.canonicalSha256;
+      metadata['filePath'] = normalizedFilePath;
+      if (upstream.ref !== undefined) metadata['ref'] = upstream.ref;
+      if (limited.truncatedTokenCount > 0) metadata['truncatedTokenCount'] = limited.truncatedTokenCount;
+      return { version: limited.canonicalSha256, metadata: Object.freeze(metadata), snapshot };
+    }
+
+    case 'http-page': {
+      validateHttpUpstreamUrl(upstream.source, 'http-page');
+      let response;
+      try {
+        response = await fetchGuardedHttps(upstream.source, {
+          method: 'GET',
+          headers: {
+            accept: 'text/html,application/xhtml+xml,application/xml,text/plain;q=0.9',
+            'user-agent': 'loopwright-taskpack',
+          },
+          maxBytes: MAX_SSRF_RESPONSE_BYTES,
+          maxRedirects: 3,
+          timeoutMs,
+          ignoreEnvProxy: context.ignoreEnvProxy,
+          env: context.env,
+          lookupImpl: context.lookupImpl,
+          requestImpl: context.requestImpl,
+        });
+      } catch (error) {
+        if (error instanceof SsrfGuardError) {
+          throw new TaskpackError(
+            'ACTION_INPUT_INVALID',
+            `http-page SSRF guard refused "${scrubber.scrub(upstream.source)}" (${error.code}): ${scrubber.scrub(error.message)}`,
+            undefined,
+            { cause: error },
+          );
+        }
+        throw error;
+      }
+      if (response.status < 200 || response.status >= 300) {
+        throw new TaskpackError('ACTION_INPUT_INVALID', `http-page fetch failed (${response.status}) for ${upstream.id}`);
+      }
+      const extracted = await extractDocument(response.body, toCoreExtractSpec(upstream.extract), {
+        contentType: response.contentType,
+      });
+      const limited = applyExtractTokenLimits(extracted, upstream.extract);
+      const scrubbedSourceUrl = scrubber.scrub(upstream.source);
+      const snapshot: ObservedUpstreamSnapshot = Object.freeze({
+        version: 1,
+        upstreamId: upstream.id,
+        kind: 'http-page',
+        canonicalSha256: limited.canonicalSha256,
+        tokens: limited.tokens,
+        ...(limited.truncatedTokenCount > 0 ? { truncatedTokenCount: limited.truncatedTokenCount } : {}),
+        sourceUrl: scrubbedSourceUrl,
+      });
+      const metadata: Record<string, Json> = Object.create(null) as Record<string, Json>;
+      metadata['canonicalHash'] = limited.canonicalSha256;
+      metadata['sourceUrl'] = scrubbedSourceUrl;
+      if (limited.truncatedTokenCount > 0) metadata['truncatedTokenCount'] = limited.truncatedTokenCount;
+      return { version: limited.canonicalSha256, metadata: Object.freeze(metadata), snapshot };
     }
   }
 }
@@ -1628,8 +2131,32 @@ export function formatUpstreamSummary(
     if (record.watchedPaths !== undefined && record.watchedPaths.length > 0) {
       parts.push(`watchedPaths=[${record.watchedPaths.join(', ')}]`);
     }
+    let diffLines: string[] = [];
+    if (record.metadata !== undefined) {
+      if (typeof record.metadata['commitSha'] === 'string') {
+        parts.push(`commit=${record.metadata['commitSha'].slice(0, 12)}`);
+      }
+      if (typeof record.metadata['blobSha'] === 'string') {
+        parts.push(`blob=${record.metadata['blobSha'].slice(0, 12)}`);
+      }
+      const rawDiff = record.metadata['diff'];
+      if (isPlainRecord(rawDiff)) {
+        const addedCount = typeof rawDiff['addedCount'] === 'number' ? rawDiff['addedCount'] : 0;
+        const removedCount = typeof rawDiff['removedCount'] === 'number' ? rawDiff['removedCount'] : 0;
+        parts.push(`diff=+${addedCount}/-${removedCount}`);
+        const removed = Array.isArray(rawDiff['removed']) ? rawDiff['removed'].filter((v): v is string => typeof v === 'string') : [];
+        const added = Array.isArray(rawDiff['added']) ? rawDiff['added'].filter((v): v is string => typeof v === 'string') : [];
+        diffLines = [
+          ...removed.map(line => `    - ${sanitizeSingleLine(line)}`),
+          ...added.map(line => `    + ${sanitizeSingleLine(line)}`),
+        ];
+      }
+    }
     if (record.reason !== undefined && record.reason.length > 0) {
       parts.push(`reason=${sanitizeSingleLine(record.reason)}`);
+    }
+    if (diffLines.length > 0) {
+      return `${parts.join(' ')}\n${diffLines.join('\n')}`;
     }
     return parts.join(' ');
   });
@@ -1788,16 +2315,30 @@ export async function discoverTaskpackUpstreams(
     options.baselineVersions,
   );
 
+  const effectiveBaselines = new Map(baselines);
+  const controlRoot = options.controlRoot ?? manifest.controlRoot ?? '.loopwright';
   const includeMetadata = options.includeMetadata === true;
   const records: UpstreamAcquisitionRecord[] = [];
   for (const upstream of manifest.spec.upstreams) {
-    const baseline = baselines.get(upstream.id);
+    const isObservedKind = upstream.kind === 'git-file' || upstream.kind === 'http-page';
+    let baseline = baselines.get(upstream.id);
     try {
+      const previousSnapshot = isObservedKind && options.repositoryRoot !== undefined && options.skipWorkingTreeBaselines !== true
+        ? await readObservedUpstreamSnapshot(options.repositoryRoot, controlRoot, upstream.id)
+        : null;
+      if (baseline === undefined && previousSnapshot !== null) {
+        baseline = previousSnapshot.canonicalSha256;
+        effectiveBaselines.set(upstream.id, baseline);
+      }
       const resolved = await resolveSingleUpstreamDetails(upstream, {
         repositoryRoot: options.repositoryRoot,
         apiBaseUrl,
         githubHeaders,
         fetchImpl,
+        lookupImpl: options.lookupImpl,
+        requestImpl: options.requestImpl,
+        ignoreEnvProxy: options.ignoreEnvProxy,
+        env: options.env,
         timeoutMs,
         scrubber,
       });
@@ -1842,6 +2383,22 @@ export async function discoverTaskpackUpstreams(
           : 'available';
       }
 
+      let metadata = resolved.metadata;
+      if (isObservedKind && resolved.snapshot !== undefined) {
+        if (previousSnapshot !== null && status === 'available' && previousSnapshot.canonicalSha256 !== resolved.version) {
+          const diff = computeObservedTokenDiff(previousSnapshot.tokens, resolved.snapshot.tokens);
+          const mergedMeta: Record<string, Json> = Object.create(null) as Record<string, Json>;
+          if (metadata !== undefined) {
+            for (const [k, v] of Object.entries(metadata)) mergedMeta[k] = v;
+          }
+          mergedMeta['diff'] = diff as unknown as Json;
+          metadata = Object.freeze(mergedMeta);
+        }
+        if (options.writeObservedSnapshots === true && options.repositoryRoot !== undefined) {
+          await writeObservedUpstreamSnapshot(options.repositoryRoot, controlRoot, resolved.snapshot);
+        }
+      }
+
       const emitMetadata = includeMetadata || status === 'held_back';
       records.push({
         upstreamId: upstream.id,
@@ -1851,6 +2408,9 @@ export async function discoverTaskpackUpstreams(
         ...(targetVersion !== undefined ? { targetVersion } : {}),
         ...(resolved.recentVersions !== undefined ? { recentVersions: resolved.recentVersions } : {}),
         ...(includeMetadata ? { watchedPaths: Object.freeze([...upstream.watchedPaths]) } : {}),
+        // Retain metadata (commit/blob SHAs and observed diffs) for observed-kind upstreams
+        // even when includeMetadata is false so formatUpstreamSummary can always render diffs.
+        ...(metadata !== undefined ? { metadata } : {}),
         ...(reason !== undefined ? { reason } : {}),
       });
     } catch (error) {
@@ -1864,7 +2424,7 @@ export async function discoverTaskpackUpstreams(
       });
     }
   }
-  return applyUpstreamGroups(Object.freeze(records), manifest.spec.upstreamGroups, baselines);
+  return applyUpstreamGroups(Object.freeze(records), manifest.spec.upstreamGroups, effectiveBaselines);
 }
 
 /**

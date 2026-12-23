@@ -11,6 +11,7 @@ export const GUIDANCE_MAX_BYTES = 2048;
 export const GUIDANCE_SENTINEL = /=== .*? ===/;
 export const GUIDANCE_CONTRACT_PREFIXES = ['REQUIRED:', 'NEVER:'] as const;
 export const JOB_LOG_LIMIT = 4000;
+export const WORKFLOW_RUN_JOB_LOG_LIMIT = 16_384;
 export const PACK_RUN_URL_PATTERN = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/actions\/runs\/([0-9]+)(?:\/job\/([0-9]+))?\/?$/;
 export const AUTHORIZED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'] as const;
 
@@ -100,10 +101,11 @@ export type RunnerIntakeOutcome =
   | { readonly kind: 'discovery'; readonly disposition: 'ready'; readonly identity: RunnerIdentitySnapshot; readonly results: readonly RunnerDiscoveryResult[]; readonly prereleases: { readonly engine: readonly string[]; readonly packages: readonly string[] } }
   | { readonly kind: 'discovery'; readonly disposition: 'no_change'; readonly reason: string }
   | { readonly kind: 'discovery'; readonly disposition: 'blocked'; readonly reason: 'upstream_unavailable'; readonly subscriptionErrors: readonly { readonly upstream: string; readonly error: string }[] }
+  | { readonly kind: 'discovery'; readonly disposition: 'blocked'; readonly reason: 'config_invalid'; readonly detail: string; readonly subscriptionErrors: readonly { readonly upstream: string; readonly error: string }[] }
   | { readonly kind: 'revise'; readonly disposition: 'ready'; readonly binding: RunnerReviseBinding }
-  | { readonly kind: 'revise'; readonly disposition: 'blocked'; readonly reason: 'unauthorized_commenter' | 'invalid_guidance'; readonly detail: string }
+  | { readonly kind: 'revise'; readonly disposition: 'blocked'; readonly reason: 'unauthorized_commenter' | 'invalid_guidance' | 'config_invalid'; readonly detail: string }
   | { readonly kind: 'pack-run-url'; readonly disposition: 'ready'; readonly diagnostic: RunnerPackRunDiagnostic }
-  | { readonly kind: 'pack-run-url'; readonly disposition: 'blocked'; readonly reason: 'invalid_pack_run_url' | 'unknown_repository_url'; readonly detail: string };
+  | { readonly kind: 'pack-run-url'; readonly disposition: 'blocked'; readonly reason: 'invalid_pack_run_url' | 'unknown_repository_url' | 'config_invalid'; readonly detail: string };
 
 /** Runner's exact guidance bounds: line count, UTF-8 byte budget, prompt sentinels, and contract overrides. */
 export function validateGuidance(body: string): { readonly ok: true } | { readonly ok: false; readonly detail: string } {
@@ -131,13 +133,39 @@ export function parsePackRunUrl(url: string, identityRepository: string): { read
   return { ok: true, repository, runId, jobId };
 }
 
-/** Keep the diagnostic tail (the frozen orchestrator keeps `log[-4000:]`), strip every sentinel, and re-bound. */
-export function boundJobLog(text: string): { readonly jobLogText: string; readonly truncated: boolean } {
-  const tail = text.length > JOB_LOG_LIMIT ? text.slice(-JOB_LOG_LIMIT) : text;
+function sliceTailWellFormed(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  let sliced = text.slice(-limit);
+  // Avoid stranding a leading UTF-16 low surrogate (0xDC00..0xDFFF).
+  if (sliced.length > 0) {
+    const firstCode = sliced.charCodeAt(0);
+    if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+      sliced = sliced.slice(1);
+    }
+  }
+  return sliced;
+}
+
+function resolveJobLogLimit(maxChars: number | undefined): number {
+  if (maxChars === undefined) return JOB_LOG_LIMIT;
+  if (typeof maxChars !== 'number' || !Number.isSafeInteger(maxChars) || maxChars < 1) {
+    throw new RunnerTaskpackError('CONFIG_INVALID', `jobLogLimit must be a positive integer, got "${String(maxChars)}"`);
+  }
+  return Math.min(maxChars, WORKFLOW_RUN_JOB_LOG_LIMIT);
+}
+
+/** Keep the diagnostic tail (default 4000 chars; up to 16384 for workflow_run repair), strip every sentinel, and re-bound. */
+export function boundJobLog(
+  text: string,
+  maxChars?: number,
+): { readonly jobLogText: string; readonly truncated: boolean } {
+  const limit = resolveJobLogLimit(maxChars);
+  const wasTruncated = text.length > limit;
+  const tail = sliceTailWellFormed(text, limit);
   const globalSentinel = new RegExp(GUIDANCE_SENTINEL.source, 'g');
   const sanitized = tail.replace(globalSentinel, '[sentinel removed]');
-  const bounded = sanitized.length > JOB_LOG_LIMIT ? sanitized.slice(-JOB_LOG_LIMIT) : sanitized;
-  return { jobLogText: bounded, truncated: text.length > JOB_LOG_LIMIT };
+  const bounded = sliceTailWellFormed(sanitized, limit);
+  return { jobLogText: bounded, truncated: wasTruncated || sanitized.length > limit };
 }
 
 function sha256Hex(text: string): string {
@@ -149,7 +177,21 @@ function sha256Hex(text: string): string {
  * Discovery executes the vendored frozen `discover` through the contained bridge; revise and
  * pack-run-url preparation are pure guard evaluation over the mirrored contract constants.
  */
-export async function prepareRunnerIntake(input: RunnerIntakeInput, context: { readonly bridge: PythonBridge; readonly corpusRoot?: string }): Promise<RunnerIntakeOutcome> {
+export async function prepareRunnerIntake(
+  input: RunnerIntakeInput,
+  context: { readonly bridge: PythonBridge; readonly corpusRoot?: string; readonly jobLogLimit?: number | undefined },
+): Promise<RunnerIntakeOutcome> {
+  if (context.jobLogLimit !== undefined) {
+    try {
+      resolveJobLogLimit(context.jobLogLimit);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (input.mode === 'discover') {
+        return { kind: 'discovery', disposition: 'blocked', reason: 'config_invalid', detail, subscriptionErrors: [] };
+      }
+      return { kind: input.mode, disposition: 'blocked', reason: 'config_invalid', detail };
+    }
+  }
   if (input.mode === 'revise') {
     if (!authorizeCommenter(input.authorAssociation, input.commenterLogin, input.operatorCollaboratorAllowlist)) {
       return { kind: 'revise', disposition: 'blocked', reason: 'unauthorized_commenter', detail: `commenter ${input.commenterLogin} lacks write access (${input.authorAssociation})` };
@@ -168,7 +210,7 @@ export async function prepareRunnerIntake(input: RunnerIntakeInput, context: { r
   if (input.mode === 'pack-run-url') {
     const parsed = parsePackRunUrl(input.url, input.identityRepository);
     if (!parsed.ok) return { kind: 'pack-run-url', disposition: 'blocked', reason: parsed.reason, detail: parsed.detail };
-    const bounded = boundJobLog(input.jobLogText);
+    const bounded = boundJobLog(input.jobLogText, context.jobLogLimit);
     return {
       kind: 'pack-run-url',
       disposition: 'ready',

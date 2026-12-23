@@ -9,7 +9,10 @@ import { matchesScopePattern } from '@loopwright/core';
 import {
   checkTaskpackSuite,
   compileDeclarativeTaskpack,
+  computeFileDigest,
+  computeRepairChainId,
   computeTaskpackDigests,
+  DEFAULT_HANDOFF_CHAIN_INPUT_NAME,
   DEFAULT_HOST_BUDGETS,
   DEFAULT_TASKPACK_SUITE_PATH,
   headBranchPrefixesCollide,
@@ -2969,6 +2972,575 @@ describe('suite.ts: schedule filtering, matrix binding, and pull-request comment
         () => loadTaskpackSuite({ repositoryRoot: nestedRoot, policyProfile: 'github' }),
         (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
       );
+    });
+  });
+});
+
+describe('TaskpackSuite spec.handoffs and declarative event resolution (pull_request, push, workflow_run)', () => {
+  it('validates spec.handoffs declarations and rejects invalid domain, workflow, or staticInputs overrides', () => {
+    const valid = validateTaskpackSuiteManifest({
+      apiVersion: 'loopwright.dev/v1alpha1',
+      kind: 'TaskpackSuite',
+      metadata: { name: 'runner-suite' },
+      spec: {
+        domains: [
+          { id: 'sync', taskpack: '.loopwright/sync/taskpack.yaml' },
+        ],
+        handoffs: [
+          {
+            id: 'pack-dispatch',
+            on: 'pull_request.merged',
+            domain: 'sync',
+            mode: 'workflow-dispatch',
+            workflow: '.github/workflows/pack.yml',
+            ref: 'main',
+            staticInputs: { dry_run: 'false' },
+          },
+          {
+            id: 'matrix-emit',
+            on: 'pull_request.merged',
+            domain: 'sync',
+            mode: 'matrix-output',
+            workflow: 'pack.yaml',
+            chainInputName: 'custom_chain',
+          },
+        ],
+      },
+    } as unknown as Json);
+
+    assert.equal(valid.spec.handoffs?.length, 2);
+    assert.equal(valid.spec.handoffs?.[0]?.chainInputName, DEFAULT_HANDOFF_CHAIN_INPUT_NAME);
+    assert.equal(valid.spec.handoffs?.[1]?.chainInputName, 'custom_chain');
+
+    // Unknown domain rejected
+    assert.throws(
+      () => validateTaskpackSuiteManifest({
+        apiVersion: 'loopwright.dev/v1alpha1',
+        kind: 'TaskpackSuite',
+        metadata: { name: 'runner-suite' },
+        spec: {
+          domains: [{ id: 'sync', taskpack: '.loopwright/sync/taskpack.yaml' }],
+          handoffs: [{ id: 'bad', on: 'pull_request.merged', domain: 'missing', mode: 'matrix-output' }],
+        },
+      } as unknown as Json),
+      (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+    );
+
+    // workflow-dispatch requires workflow
+    assert.throws(
+      () => validateTaskpackSuiteManifest({
+        apiVersion: 'loopwright.dev/v1alpha1',
+        kind: 'TaskpackSuite',
+        metadata: { name: 'runner-suite' },
+        spec: {
+          domains: [{ id: 'sync', taskpack: '.loopwright/sync/taskpack.yaml' }],
+          handoffs: [{ id: 'bad', on: 'pull_request.merged', domain: 'sync', mode: 'workflow-dispatch' }],
+        },
+      } as unknown as Json),
+      (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+    );
+
+    // Display-name or unsafe workflow path rejected
+    assert.throws(
+      () => validateTaskpackSuiteManifest({
+        apiVersion: 'loopwright.dev/v1alpha1',
+        kind: 'TaskpackSuite',
+        metadata: { name: 'runner-suite' },
+        spec: {
+          domains: [{ id: 'sync', taskpack: '.loopwright/sync/taskpack.yaml' }],
+          handoffs: [{
+            id: 'bad',
+            on: 'pull_request.merged',
+            domain: 'sync',
+            mode: 'workflow-dispatch',
+            workflow: 'Pack Images',
+          }],
+        },
+      } as unknown as Json),
+      (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+    );
+
+    // staticInputs overriding chainInputName rejected
+    assert.throws(
+      () => validateTaskpackSuiteManifest({
+        apiVersion: 'loopwright.dev/v1alpha1',
+        kind: 'TaskpackSuite',
+        metadata: { name: 'runner-suite' },
+        spec: {
+          domains: [{ id: 'sync', taskpack: '.loopwright/sync/taskpack.yaml' }],
+          handoffs: [{
+            id: 'bad',
+            on: 'pull_request.merged',
+            domain: 'sync',
+            mode: 'workflow-dispatch',
+            workflow: '.github/workflows/pack.yml',
+            staticInputs: { loopwright_chain: 'forged' },
+          }],
+        },
+      } as unknown as Json),
+      (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+    );
+
+    // #14-schema: chainInputName colliding with reserved handoff-matrix metadata keys rejected
+    for (const reservedKey of ['handoffId', 'domainId', 'taskpackPath', 'workflow', 'ref', 'mergeCommitSha', 'chainId']) {
+      assert.throws(
+        () => validateTaskpackSuiteManifest({
+          apiVersion: 'loopwright.dev/v1alpha1',
+          kind: 'TaskpackSuite',
+          metadata: { name: 'runner-suite' },
+          spec: {
+            domains: [{ id: 'sync', taskpack: '.loopwright/sync/taskpack.yaml' }],
+            handoffs: [{
+              id: 'bad',
+              on: 'pull_request.merged',
+              domain: 'sync',
+              mode: 'matrix-output',
+              chainInputName: reservedKey,
+            }],
+          },
+        } as unknown as Json),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_MANIFEST_INVALID',
+        `expected reserved chainInputName "${reservedKey}" to be rejected`,
+      );
+    }
+  });
+
+  it('resolves pull_request.merged with handoffs + slices without misrouting to comment/revise, plus push tags and workflow_run.completed', async () => {
+    await withTempDir(async repoRoot => {
+      initGitRepo(repoRoot);
+      await mkdir(join(repoRoot, '.loopwright', 'sync'), { recursive: true });
+      await mkdir(join(repoRoot, '.loopwright', 'release'), { recursive: true });
+      await mkdir(join(repoRoot, '.loopwright', 'repair'), { recursive: true });
+      await mkdir(join(repoRoot, '.loopwright', 'scripts'), { recursive: true });
+      await mkdir(join(repoRoot, 'docker', 'vllm'), { recursive: true });
+
+      const mergeSha = '1'.repeat(40);
+      const failedHeadSha = '2'.repeat(40);
+
+      await writeFile(join(repoRoot, 'docker', 'vllm', 'Dockerfile'), 'FROM scratch\n', 'utf8');
+      await writeFile(
+        join(repoRoot, '.loopwright', 'scripts', 'extract.mjs'),
+        'process.stdout.write(JSON.stringify([{ target: "vllm", arch: "amd64" }]));\n',
+        'utf8',
+      );
+
+      await writeFile(
+        join(repoRoot, '.loopwright', 'sync', 'taskpack.yaml'),
+        [
+          'apiVersion: loopwright.dev/v1alpha1',
+          'kind: Taskpack',
+          'metadata:',
+          '  name: sync-domain',
+          'spec:',
+          '  goal:',
+          '    candidate: Sync docker images.',
+          '    noChange: Confirm up to date.',
+          '  scope:',
+          '    writable:',
+          '      - docker/**',
+          '    protected: []',
+          '  verification:',
+          '    localChecks: []',
+          '    externalGates: []',
+          '  publication:',
+          '    mode: pull_request',
+          '    targetBranch: main',
+          '    headBranchPrefix: loopwright/sync/',
+          '    titleTemplate: "chore(sync): update"',
+          '  triggers:',
+          '    schedule: true',
+          '    workflowDispatch: true',
+          '    releasePublished: false',
+          '    commentCommands:',
+          '      - retry',
+          '      - revise',
+          '  outputs:',
+          '    slices:',
+          '      kind: path-map',
+          '      rules:',
+          '        - match:',
+          '            - docker/vllm/**',
+          '          slice:',
+          '            backend: vllm',
+          '            arch: amd64',
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      await writeFile(
+        join(repoRoot, '.loopwright', 'release', 'taskpack.yaml'),
+        [
+          'apiVersion: loopwright.dev/v1alpha1',
+          'kind: Taskpack',
+          'metadata:',
+          '  name: release-domain',
+          'spec:',
+          '  goal:',
+          '    candidate: Process release tags.',
+          '    noChange: Confirm release tags.',
+          '  scope:',
+          '    writable:',
+          '      - releases/**',
+          '    protected: []',
+          '  verification:',
+          '    localChecks: []',
+          '    externalGates: []',
+          '  triggers:',
+          '    events:',
+          '      - on: tag.pushed',
+          '        where:',
+          '          tagPrefixes:',
+          '            - v',
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      await writeFile(
+        join(repoRoot, '.loopwright', 'repair', 'taskpack.yaml'),
+        [
+          'apiVersion: loopwright.dev/v1alpha1',
+          'kind: Taskpack',
+          'metadata:',
+          '  name: repair-domain',
+          'spec:',
+          '  goal:',
+          '    candidate: Repair failed pack workflow.',
+          '    noChange: Confirm no repair needed.',
+          '  scope:',
+          '    writable:',
+          '      - repair/**',
+          '    protected: []',
+          '  verification:',
+          '    localChecks: []',
+          '    externalGates: []',
+          '  triggers:',
+          '    events:',
+          '      - on: workflow_run.completed',
+          '        where:',
+          '          workflowPaths:',
+          '            - .github/workflows/pack.yml',
+          '          branches:',
+          '            - main',
+          '  repairChain:',
+          '    enabled: true',
+          '    maxRepairIterations: 3',
+          '    maxRepairPrsPer24h: 6',
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      await writeFile(
+        join(repoRoot, '.loopwright', 'suite.yaml'),
+        [
+          'apiVersion: loopwright.dev/v1alpha1',
+          'kind: TaskpackSuite',
+          'metadata:',
+          '  name: pipeline-suite',
+          'spec:',
+          '  domains:',
+          '    - id: sync',
+          '      taskpack: .loopwright/sync/taskpack.yaml',
+          '    - id: release',
+          '      taskpack: .loopwright/release/taskpack.yaml',
+          '    - id: repair',
+          '      taskpack: .loopwright/repair/taskpack.yaml',
+          '  handoffs:',
+          '    - id: pack-after-sync',
+          '      on: pull_request.merged',
+          '      domain: sync',
+          '      mode: workflow-dispatch',
+          '      workflow: .github/workflows/pack.yml',
+          '      ref: main',
+          '      staticInputs:',
+          '        push: "true"',
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      git(repoRoot, ['add', '.']);
+      git(repoRoot, ['commit', '-m', 'init']);
+      const baseSha = git(repoRoot, ['rev-parse', 'HEAD']);
+
+      // 1. pull_request merged (even with /loopwright revise in body/commentBody) NEVER enters comment routing and emits handoff plan + slices
+      const mergedPrPayload = {
+        action: 'closed',
+        repository: { full_name: 'gpustack/runner', fork: false, id: 1 },
+        pull_request: {
+          merged: true,
+          merge_commit_sha: mergeSha,
+          title: 'chore(sync): update vllm',
+          body: '/loopwright revise do not misroute this PR body',
+          changed_files: 1,
+          base: { ref: 'main', repo: { full_name: 'gpustack/runner', fork: false, id: 1 } },
+          head: { ref: 'loopwright/sync/main', repo: { full_name: 'gpustack/runner', fork: false, id: 1 } },
+        },
+      };
+      const prResolved = await resolveTaskpackSuite({
+        repositoryRoot: repoRoot,
+        policyProfile: 'github',
+        repositoryFullName: 'gpustack/runner',
+        baseRevision: baseSha,
+        eventName: 'pull_request',
+        eventPayload: mergedPrPayload,
+        commentBody: '/loopwright revise should be ignored on pull_request',
+        changedFiles: ['docker/vllm/Dockerfile'],
+      });
+      assert.equal(prResolved.disposition, 'eligible');
+      assert.equal(prResolved.comment, undefined);
+      assert.equal(prResolved.handoffs?.length, 1);
+      const plan = prResolved.handoffs![0]!;
+      assert.equal(plan.handoffId, 'pack-after-sync');
+      assert.equal(plan.domainId, 'sync');
+      assert.equal(plan.mode, 'workflow-dispatch');
+      assert.equal(plan.workflow, '.github/workflows/pack.yml');
+      assert.equal(plan.chainInputName, 'loopwright_chain');
+      assert.equal(plan.mergeCommitSha, mergeSha);
+      assert.equal(plan.chainId, computeRepairChainId('gpustack/runner', mergeSha, '.github/workflows/pack.yml'));
+      assert.deepEqual(plan.staticInputs, { push: 'true' });
+      assert.deepEqual(plan.slices, [{ arch: 'amd64', backend: 'vllm' }]);
+
+      // Closed but unmerged PR -> ignored
+      const unmergedResolved = await resolveTaskpackSuite({
+        repositoryRoot: repoRoot,
+        policyProfile: 'github',
+        repositoryFullName: 'gpustack/runner',
+        baseRevision: baseSha,
+        eventName: 'pull_request',
+        eventPayload: {
+          ...mergedPrPayload,
+          pull_request: { ...mergedPrPayload.pull_request, merged: false },
+        },
+      });
+      assert.equal(unmergedResolved.disposition, 'ignored');
+      assert.equal(unmergedResolved.reason, 'pull_request_not_merged');
+
+      // Cross-fork PR -> blocked with TASKPACK_SCOPE_VIOLATION
+      const forkResolved = await resolveTaskpackSuite({
+        repositoryRoot: repoRoot,
+        policyProfile: 'github',
+        repositoryFullName: 'gpustack/runner',
+        baseRevision: baseSha,
+        eventName: 'pull_request',
+        eventPayload: {
+          ...mergedPrPayload,
+          pull_request: {
+            ...mergedPrPayload.pull_request,
+            head: { ref: 'loopwright/sync/main', repo: { full_name: 'attacker/runner', fork: true, id: 77 } },
+          },
+        },
+      });
+      assert.equal(forkResolved.disposition, 'blocked');
+      assert.equal(forkResolved.code, 'TASKPACK_SCOPE_VIOLATION');
+
+      // > 3000 changed files -> blocked fail-closed
+      const hugePrResolved = await resolveTaskpackSuite({
+        repositoryRoot: repoRoot,
+        policyProfile: 'github',
+        repositoryFullName: 'gpustack/runner',
+        baseRevision: baseSha,
+        eventName: 'pull_request',
+        eventPayload: {
+          ...mergedPrPayload,
+          pull_request: { ...mergedPrPayload.pull_request, changed_files: 3001 },
+        },
+      });
+      assert.equal(hugePrResolved.disposition, 'blocked');
+      assert.equal(hugePrResolved.reason, 'pull_request_changed_files_exceeded');
+
+      // 2. push tag event
+      const tagResolved = await resolveTaskpackSuite({
+        repositoryRoot: repoRoot,
+        policyProfile: 'github',
+        repositoryFullName: 'gpustack/runner',
+        baseRevision: baseSha,
+        eventName: 'push',
+        eventPayload: { ref: 'refs/tags/v2.0.0', deleted: false },
+      });
+      assert.equal(tagResolved.disposition, 'eligible');
+      assert.deepEqual(tagResolved.eligibleCells.map(c => c.domainId), ['release']);
+
+      const deletedTagResolved = await resolveTaskpackSuite({
+        repositoryRoot: repoRoot,
+        policyProfile: 'github',
+        repositoryFullName: 'gpustack/runner',
+        baseRevision: baseSha,
+        eventName: 'push',
+        eventPayload: { ref: 'refs/tags/v2.0.0', deleted: true },
+      });
+      assert.equal(deletedTagResolved.disposition, 'ignored');
+      assert.equal(deletedTagResolved.reason, 'tag_deleted_ignored');
+
+      // 3. workflow_run completed event
+      const wfResolved = await resolveTaskpackSuite({
+        repositoryRoot: repoRoot,
+        policyProfile: 'github',
+        repositoryFullName: 'gpustack/runner',
+        baseRevision: baseSha,
+        eventName: 'workflow_run',
+        eventPayload: {
+          action: 'completed',
+          repository: { full_name: 'gpustack/runner', fork: false, id: 1 },
+          workflow: { path: '.github/workflows/pack.yml', name: 'Pack' },
+          workflow_run: {
+            path: '.github/workflows/pack.yml',
+            event: 'workflow_dispatch',
+            conclusion: 'failure',
+            head_branch: 'main',
+            head_sha: failedHeadSha,
+            head_repository: { full_name: 'gpustack/runner', fork: false, id: 1 },
+          },
+        },
+      });
+      assert.equal(wfResolved.disposition, 'eligible');
+      assert.equal(wfResolved.eligibleCells.length, 1);
+      assert.equal(wfResolved.eligibleCells[0]!.domainId, 'repair');
+      assert.equal(wfResolved.eligibleCells[0]!.baseRevision, baseSha);
+      assert.equal(wfResolved.eligibleCells[0]!.headSha, failedHeadSha);
+
+      // workflow_run in_progress -> ignored
+      const wfInProgress = await resolveTaskpackSuite({
+        repositoryRoot: repoRoot,
+        policyProfile: 'github',
+        repositoryFullName: 'gpustack/runner',
+        baseRevision: baseSha,
+        eventName: 'workflow_run',
+        eventPayload: {
+          action: 'in_progress',
+          repository: { full_name: 'gpustack/runner', fork: false, id: 1 },
+          workflow: { path: '.github/workflows/pack.yml' },
+          workflow_run: {
+            path: '.github/workflows/pack.yml',
+            event: 'workflow_dispatch',
+            conclusion: null,
+            head_branch: 'main',
+            head_sha: failedHeadSha,
+            head_repository: { full_name: 'gpustack/runner', fork: false, id: 1 },
+          },
+        },
+      });
+      assert.equal(wfInProgress.disposition, 'ignored');
+      assert.equal(wfInProgress.reason, 'workflow_run_not_completed');
+
+      // workflow_run from fork -> blocked
+      const wfFork = await resolveTaskpackSuite({
+        repositoryRoot: repoRoot,
+        policyProfile: 'github',
+        repositoryFullName: 'gpustack/runner',
+        baseRevision: baseSha,
+        eventName: 'workflow_run',
+        eventPayload: {
+          action: 'completed',
+          repository: { full_name: 'gpustack/runner', fork: false, id: 1 },
+          workflow: { path: '.github/workflows/pack.yml' },
+          workflow_run: {
+            path: '.github/workflows/pack.yml',
+            event: 'workflow_dispatch',
+            conclusion: 'failure',
+            head_branch: 'main',
+            head_sha: failedHeadSha,
+            head_repository: { full_name: 'evil/runner', fork: true, id: 9 },
+          },
+        },
+      });
+      assert.equal(wfFork.disposition, 'blocked');
+      assert.equal(wfFork.code, 'TASKPACK_SCOPE_VIOLATION');
+
+      // #26: invalid workflow_run.head_sha fails closed
+      const wfInvalidSha = await resolveTaskpackSuite({
+        repositoryRoot: repoRoot,
+        policyProfile: 'github',
+        repositoryFullName: 'gpustack/runner',
+        baseRevision: baseSha,
+        eventName: 'workflow_run',
+        eventPayload: {
+          action: 'completed',
+          repository: { full_name: 'gpustack/runner', fork: false, id: 1 },
+          workflow: { path: '.github/workflows/pack.yml' },
+          workflow_run: {
+            path: '.github/workflows/pack.yml',
+            event: 'workflow_dispatch',
+            conclusion: 'failure',
+            head_branch: 'main',
+            head_sha: 'not-a-commit-sha',
+            head_repository: { full_name: 'gpustack/runner', fork: false, id: 1 },
+          },
+        },
+      });
+      assert.equal(wfInvalidSha.disposition, 'blocked');
+      assert.equal(wfInvalidSha.reason, 'invalid_workflow_run_head_sha');
+      assert.equal(wfInvalidSha.code, 'ACTION_INPUT_INVALID');
+
+      // #25: truncated changedFiles (changedFilesCount > changedFiles.length) fails closed before handoff slice evaluation
+      const truncatedHandoff = await resolveTaskpackSuite({
+        repositoryRoot: repoRoot,
+        policyProfile: 'github',
+        repositoryFullName: 'gpustack/runner',
+        baseRevision: baseSha,
+        eventName: 'pull_request',
+        eventPayload: mergedPrPayload,
+        changedFiles: ['docker/vllm/Dockerfile'],
+        changedFilesCount: 5,
+      });
+      assert.equal(truncatedHandoff.disposition, 'blocked');
+      assert.equal(truncatedHandoff.reason, 'pull_request_changed_files_incomplete');
+      assert.equal(truncatedHandoff.code, 'ACTION_INPUT_INVALID');
+
+      // Verify script slice extraction through resolveTaskpackSuite with pinned digest
+      const scriptSha = await computeFileDigest(repoRoot, '.loopwright/scripts/extract.mjs');
+      await writeFile(
+        join(repoRoot, '.loopwright', 'sync', 'taskpack.yaml'),
+        [
+          'apiVersion: loopwright.dev/v1alpha1',
+          'kind: Taskpack',
+          'metadata:',
+          '  name: sync-domain',
+          'spec:',
+          '  goal:',
+          '    candidate: Sync docker images.',
+          '    noChange: Confirm up to date.',
+          '  scope:',
+          '    writable:',
+          '      - docker/**',
+          '    protected:',
+          '      - .loopwright/scripts/**',
+          '  verification:',
+          '    localChecks: []',
+          '    externalGates: []',
+          '  publication:',
+          '    mode: pull_request',
+          '    targetBranch: main',
+          '    headBranchPrefix: loopwright/sync/',
+          '    titleTemplate: "chore(sync): update"',
+          '  triggers:',
+          '    schedule: true',
+          '    workflowDispatch: true',
+          '    releasePublished: false',
+          '    commentCommands:',
+          '      - retry',
+          '  outputs:',
+          '    slices:',
+          '      kind: script',
+          '      script: .loopwright/scripts/extract.mjs',
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await writeDigestLockfile(repoRoot, '.loopwright/sync/digests.lock.json', {
+        version: 1,
+        taskpack: 'sync-domain',
+        entries: [{ path: '.loopwright/scripts/extract.mjs', kind: 'file', sha256: scriptSha }],
+      });
+      const scriptHandoff = await resolveTaskpackSuite({
+        repositoryRoot: repoRoot,
+        policyProfile: 'github',
+        repositoryFullName: 'gpustack/runner',
+        baseRevision: baseSha,
+        eventName: 'pull_request',
+        eventPayload: mergedPrPayload,
+        changedFiles: ['docker/vllm/Dockerfile'],
+        evaluateHandoffSlices: true,
+      });
+      assert.equal(scriptHandoff.disposition, 'eligible');
+      assert.deepEqual(scriptHandoff.handoffs?.[0]?.slices, [{ arch: 'amd64', target: 'vllm' }]);
     });
   });
 });

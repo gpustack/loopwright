@@ -31,6 +31,7 @@ import {
   type TaskContract,
 } from '@loopwright/core';
 import {
+  MAX_RECEIPT_FILE_BYTES,
   inspectRun,
   loadTrustedConfiguration,
   resolveCanonicalCasBlobPath,
@@ -39,6 +40,7 @@ import {
   stepSubmit,
   type ControllerPolicyProfile,
   type RunEvalReport,
+  type StepMcpServerMetadata,
   type StepVerdict,
 } from '@loopwright/controller';
 import {
@@ -61,9 +63,10 @@ import {
   type DecisionPolicyConfig,
   type DecisionTransport,
 } from '@loopwright/decisions';
-import { MAX_RECEIPT_FILE_BYTES } from '@loopwright/hardware-runner';
 import {
+  assertWebSandboxPosture,
   compileDeclarativeTaskpack,
+  isWebEnabled,
   loadDeclarativeTaskpack,
   stageCompiledInstructionResources,
   type ExecutionHostPolicy,
@@ -221,7 +224,7 @@ export interface CheckEvolutionCampaignResult {
   readonly manifest: EvolutionCampaignManifest;
   readonly manifestDigest: Digest;
   readonly taskpack: TaskpackManifest;
-  readonly targetCellId: string;
+  readonly targetCellId?: string | undefined;
   readonly evaluationMode: EvolutionEvaluationMode;
   readonly modelIds: readonly string[];
   readonly stageMode: 'single-target' | 'specialist-then-portfolio';
@@ -304,7 +307,7 @@ export interface ScreenCandidateNoveltyOutcome {
 export interface BuildStageScopedTaskpackOptions {
   readonly taskpack: TaskpackManifest;
   readonly heldOutWorkloadId: string;
-  readonly targetCellId: string;
+  readonly targetCellId?: string | undefined;
   readonly teamPatch?: TeamPatchV1 | undefined;
 }
 
@@ -402,6 +405,7 @@ export interface ControllerChildRunEvaluatorOptions {
   readonly environment?: ((name: string) => string | undefined) | undefined;
   readonly allowLoopbackHttp?: boolean | undefined;
   readonly policyProfile?: ControllerPolicyProfile | undefined;
+  readonly hostPolicy?: ExecutionHostPolicy | undefined;
   readonly decisionPolicy?: DecisionPolicyConfig | undefined;
   readonly decisionBudget?: DecisionBudgetTracker | undefined;
   readonly decisionTransport?: DecisionTransport | undefined;
@@ -420,6 +424,7 @@ export interface RunEvolutionCampaignOptions {
   readonly repositoryRoot?: string | undefined;
   readonly baseRevision?: string | undefined;
   readonly taskpack?: TaskpackManifest | undefined;
+  readonly hostPolicy?: ExecutionHostPolicy | undefined;
   readonly evaluator?: CandidateEvaluator | undefined;
   readonly controllerEvaluatorOptions?: ControllerChildRunEvaluatorOptions | undefined;
   readonly proposeCandidateSlice?: ((context: CandidateProposalContext) => Promise<string>) | undefined;
@@ -445,6 +450,7 @@ export interface ResumeEvolutionCampaignOptions {
   readonly campaignId?: string | undefined;
   readonly repositoryRoot?: string | undefined;
   readonly taskpack?: TaskpackManifest | undefined;
+  readonly hostPolicy?: ExecutionHostPolicy | undefined;
   readonly evaluator?: CandidateEvaluator | undefined;
   readonly controllerEvaluatorOptions?: ControllerChildRunEvaluatorOptions | undefined;
   readonly proposeCandidateSlice?: ((context: CandidateProposalContext) => Promise<string>) | undefined;
@@ -1011,25 +1017,33 @@ export async function checkEvolutionCampaign(
     }
   }
 
-  const evaluationMode: EvolutionEvaluationMode = manifest.spec.evaluationMode ?? 'benchmark-gate';
+  const evaluationMode: EvolutionEvaluationMode = manifest.spec.evaluationMode ?? 'host-execution';
   const targetMatrix = taskpack.spec.target?.matrix ?? null;
-  const targetCell = targetMatrix?.find(cell => cell.id === manifest.spec.targetCellId);
   if (evaluationMode === 'benchmark-gate') {
+    const targetCellId = manifest.spec.targetCellId;
+    if (targetCellId === undefined) {
+      throw new EvolutionError(
+        'EVOLUTION_SCHEMA_INVALID',
+        `benchmark-gate campaign "${manifest.metadata.name}" requires spec.targetCellId`,
+        '/spec/targetCellId',
+      );
+    }
+    const targetCell = targetMatrix?.find(cell => cell.id === targetCellId);
     if (targetCell === undefined || targetCell.hardware === undefined) {
       throw new EvolutionError(
         'EVOLUTION_SCHEMA_INVALID',
-        `targetCellId "${manifest.spec.targetCellId}" must match a hardware target.matrix cell in taskpack "${taskpack.metadata.name}"`,
+        `targetCellId "${targetCellId}" must match a hardware target.matrix cell in taskpack "${taskpack.metadata.name}"`,
         '/spec/targetCellId',
       );
     }
 
     const matchingBenchGates = taskpack.spec.verification.externalGates.filter(
-      g => g.implementation === 'benchmark-gate.v1' && g.targetCellId === manifest.spec.targetCellId,
+      g => g.implementation === 'benchmark-gate.v1' && g.targetCellId === targetCellId,
     );
     if (matchingBenchGates.length === 0) {
       throw new EvolutionError(
         'EVOLUTION_SCHEMA_INVALID',
-        `taskpack "${taskpack.metadata.name}" must declare a benchmark-gate.v1 externalGate for targetCellId "${manifest.spec.targetCellId}"`,
+        `taskpack "${taskpack.metadata.name}" must declare a benchmark-gate.v1 externalGate for targetCellId "${targetCellId}"`,
         '/spec/targetCellId',
       );
     }
@@ -1090,7 +1104,7 @@ export async function checkEvolutionCampaign(
     manifest,
     manifestDigest,
     taskpack,
-    targetCellId: manifest.spec.targetCellId,
+    ...(manifest.spec.targetCellId !== undefined ? { targetCellId: manifest.spec.targetCellId } : {}),
     evaluationMode,
     modelIds,
     stageMode: manifest.spec.stages.mode,
@@ -1245,23 +1259,31 @@ export function buildStageScopedTaskpack(options: BuildStageScopedTaskpackOption
 export function buildStageScopedTaskpack(
   baseTaskpack: TaskpackManifest,
   heldOutWorkloadId: string,
-  teamPatch: TeamPatchV1 | undefined,
-  targetCellId: string,
+  teamPatch?: TeamPatchV1 | undefined,
+  targetCellId?: string | undefined,
 ): TaskpackManifest;
 export function buildStageScopedTaskpack(
   first: BuildStageScopedTaskpackOptions | TaskpackManifest,
   heldOutWorkloadIdArg?: string,
   teamPatchArg?: TeamPatchV1 | undefined,
-  targetCellIdArg?: string,
+  targetCellIdArg?: string | undefined,
 ): TaskpackManifest {
   const isOptions = !('apiVersion' in first);
   const baseTaskpack = isOptions ? first.taskpack : first;
   const heldOutWorkloadId = isOptions ? first.heldOutWorkloadId : heldOutWorkloadIdArg!;
-  const targetCellId = isOptions ? first.targetCellId : targetCellIdArg!;
+  const targetCellId = isOptions ? first.targetCellId : targetCellIdArg;
   const teamPatch = isOptions ? first.teamPatch : teamPatchArg;
 
   const updatedGates = baseTaskpack.spec.verification.externalGates.map(gate => {
-    if (gate.implementation !== 'benchmark-gate.v1' || gate.targetCellId !== targetCellId) {
+    if (gate.implementation !== 'benchmark-gate.v1') {
+      return gate;
+    }
+    if (targetCellId === undefined) {
+      const { heldOutWorkloadId: _omitted, ...trainingGate } = gate;
+      void _omitted;
+      return Object.freeze(trainingGate) as typeof gate;
+    }
+    if (gate.targetCellId !== targetCellId) {
       return gate;
     }
     return {
@@ -1588,7 +1610,7 @@ export async function collectChildBenchmarkArtifacts(
   artifactsDir: string,
   runSucceeded: boolean,
   scrubber: SecretScrubber = DEFAULT_CAMPAIGN_SCRUBBER,
-  evaluationMode: EvolutionEvaluationMode = 'benchmark-gate',
+  evaluationMode: EvolutionEvaluationMode = 'host-execution',
 ): Promise<CollectedChildBenchmarkArtifacts> {
   const dirStat = await lstat(artifactsDir).catch((err: NodeJS.ErrnoException) => {
     if (err.code === 'ENOENT') return null;
@@ -1793,7 +1815,7 @@ export async function collectChildBenchmarkArtifacts(
 
 /**
  * Create a real child `LocalRunStore` evaluator backed by `@loopwright/controller` (`stepNext` / `stepSubmit`),
- * `evolve-block-guard.v1`, and `benchmark-gate.v1` (`RelayServer` + `runHardwareWorker`).
+ * `evolve-block-guard.v1`, and optional `benchmark-gate.v1` external gates.
  */
 export function createControllerChildRunEvaluator(
   options: ControllerChildRunEvaluatorOptions,
@@ -1833,18 +1855,28 @@ export function createControllerChildRunEvaluator(
         url: new URL(ep.url).href,
       }));
 
+      const evaluatorHostPolicy = normalizeExecutionHostPolicy(options.hostPolicy, {
+        policyProfile: options.policyProfile ?? 'local',
+        allowWorkflowWrites: false,
+      });
+      const webToolNames = collectWebToolNames(scopedTaskpack, evaluatorHostPolicy, {
+        repositoryRoot: childRepoDir,
+        relativeTaskpackPath: proposal.manifest.spec.taskpack,
+      });
+      const stepMcpServers: readonly StepMcpServerMetadata[] = webToolNames.length > 0
+        ? Object.freeze([Object.freeze({ id: 'web', transport: 'http' as const, toolNames: Object.freeze(webToolNames) })])
+        : Object.freeze([]);
+
       const compiled = await compileDeclarativeTaskpack(scopedTaskpack, {
         mode: 'candidate',
         executionMode: 'delegated',
         repository: 'local/evolution',
-        hostPolicy: {
-          policyProfile: options.policyProfile ?? 'local',
-          allowWorkflowWrites: false,
-        },
+        hostPolicy: evaluatorHostPolicy,
         repositoryRoot: childRepoDir,
         baseRevision: proposal.baseRevision,
         sourceRevision: proposal.baseRevision,
         taskpackPath: proposal.manifest.spec.taskpack,
+        ...(webToolNames.length > 0 ? { externalMcpTools: Object.freeze(webToolNames) } : {}),
         ...(normalizedGateEndpoints !== undefined ? { gateEndpoints: normalizedGateEndpoints } : {}),
         ...(options.credentialEnvMap !== undefined ? { credentialEnvMap: options.credentialEnvMap } : {}),
         budgets: DEFAULT_CHILD_TASK_BUDGETS,
@@ -2043,6 +2075,8 @@ export function createControllerChildRunEvaluator(
         mode: 'candidate',
         policyProfile: options.policyProfile ?? 'local',
         allowWorkflowWrites: false,
+        ...(compiled.roleMcpServers !== undefined ? { roleMcpServers: compiled.roleMcpServers } : {}),
+        ...(stepMcpServers.length > 0 ? { mcpServers: stepMcpServers } : {}),
         environment: envLookup,
         ...(proposal.signal !== undefined ? { signal: proposal.signal } : {}),
       });
@@ -2184,7 +2218,7 @@ export function createControllerChildRunEvaluator(
         artifactsDir,
         runSucceeded,
         scrubber,
-        proposal.manifest.spec.evaluationMode ?? 'benchmark-gate',
+        proposal.manifest.spec.evaluationMode ?? 'host-execution',
       );
 
       let finalStatus: IndividualStatus;
@@ -2294,20 +2328,82 @@ function deriveHypervolumeReferencePoint(
   return ref;
 }
 
+/**
+ * Validate `spec.web` sandbox posture against `hostPolicy` and return the enabled `mcp__web__*`
+ * tool names for child compilation and baseline lock hashing.
+ */
+export function normalizeExecutionHostPolicy(
+  hostPolicy?: ExecutionHostPolicy | undefined,
+  defaults?: {
+    readonly policyProfile?: ExecutionHostPolicy['policyProfile'] | undefined;
+    readonly allowWorkflowWrites?: boolean | undefined;
+  } | undefined,
+): ExecutionHostPolicy {
+  return Object.freeze({
+    policyProfile: hostPolicy?.policyProfile ?? defaults?.policyProfile ?? 'local',
+    allowWorkflowWrites: defaults?.allowWorkflowWrites ?? hostPolicy?.allowWorkflowWrites ?? false,
+    ...(hostPolicy?.allowPrivileged !== undefined ? { allowPrivileged: hostPolicy.allowPrivileged } : {}),
+    ...(hostPolicy?.allowUnisolatedWeb !== undefined ? { allowUnisolatedWeb: hostPolicy.allowUnisolatedWeb } : {}),
+    ...(hostPolicy?.allowedHostMounts !== undefined ? { allowedHostMounts: hostPolicy.allowedHostMounts } : {}),
+  });
+}
+
+export function collectWebToolNames(
+  taskpack: TaskpackManifest,
+  hostPolicy?: ExecutionHostPolicy | undefined,
+  options?: {
+    readonly repositoryRoot?: string | undefined;
+    readonly relativeTaskpackPath?: string | undefined;
+    readonly env?: NodeJS.ProcessEnv | undefined;
+  },
+): readonly string[] {
+  if (!isWebEnabled(taskpack.spec.web)) {
+    return Object.freeze([]);
+  }
+  if (options?.repositoryRoot === undefined) {
+    throw new EvolutionError(
+      'EVOLUTION_SCHEMA_INVALID',
+      'repositoryRoot is required when evaluating sandbox posture for a taskpack with spec.web enabled',
+      '/spec/web',
+    );
+  }
+  const effectiveHostPolicy = normalizeExecutionHostPolicy(hostPolicy);
+  assertWebSandboxPosture({
+    manifest: taskpack,
+    repositoryRoot: options.repositoryRoot,
+    ...(options.relativeTaskpackPath !== undefined ? { relativeTaskpackPath: options.relativeTaskpackPath } : {}),
+    policyProfile: effectiveHostPolicy.policyProfile ?? 'local',
+    hostPolicy: effectiveHostPolicy,
+    env: options.env ?? process.env,
+  });
+  const names: string[] = [];
+  if (taskpack.spec.web?.fetch?.enabled === true) names.push('mcp__web__fetch');
+  if (taskpack.spec.web?.search?.enabled === true) names.push('mcp__web__search');
+  return Object.freeze(names);
+}
+
 async function computeBaselineCampaignLockHash(
   taskpack: TaskpackManifest,
   campaignId: string,
   baseRevision: string,
   repositoryRoot: string | undefined,
+  hostPolicy?: ExecutionHostPolicy | undefined,
+  relativeTaskpackPath?: string | undefined,
 ): Promise<{ readonly lockHash: Digest; readonly baseTaskContract: TaskContract }> {
+  const effectiveHostPolicy = normalizeExecutionHostPolicy(hostPolicy, { allowWorkflowWrites: false });
+  const webToolNames = collectWebToolNames(taskpack, effectiveHostPolicy, {
+    ...(repositoryRoot !== undefined ? { repositoryRoot } : {}),
+    ...(relativeTaskpackPath !== undefined ? { relativeTaskpackPath } : {}),
+  });
   const compiled = await compileDeclarativeTaskpack(taskpack, {
     mode: 'candidate',
     executionMode: 'delegated',
     repository: 'local/evolution',
-    hostPolicy: { policyProfile: 'local', allowWorkflowWrites: false },
+    hostPolicy: effectiveHostPolicy,
     ...(repositoryRoot !== undefined ? { repositoryRoot } : {}),
     baseRevision,
     sourceRevision: baseRevision,
+    ...(webToolNames.length > 0 ? { externalMcpTools: Object.freeze(webToolNames) } : {}),
     gateEndpoints: taskpack.spec.verification.externalGates.map(g => ({
       id: g.endpointId,
       url: g.url ?? 'http://127.0.0.1:9/unused',
@@ -2420,8 +2516,9 @@ function resolveDecisionApiKey(
 
 function resolveTargetDriverConstraint(
   taskpack: TaskpackManifest,
-  targetCellId: string,
+  targetCellId: string | undefined,
 ): string | null {
+  if (targetCellId === undefined) return null;
   const cell = taskpack.spec.target?.matrix?.find(item => item.id === targetCellId);
   return cell?.hardware?.driverConstraint ?? null;
 }
@@ -2545,14 +2642,16 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
   const incompleteWireRowIds = new Set<string>();
   const skippedWarmStartSeedIds: string[] = [];
   let sequenceCounter = (await store.listIndividuals(campaignId)).length;
-  const evaluationMode: EvolutionEvaluationMode = manifest.spec.evaluationMode ?? 'benchmark-gate';
+  const evaluationMode: EvolutionEvaluationMode = manifest.spec.evaluationMode ?? 'host-execution';
 
   const islandRunEvals = new Map<number, RunEvalReport[]>();
   const islandTrajectories = new Map<number, IslandTrajectoryEntry[]>();
 
-  const defaultBenchGate = taskpack.spec.verification.externalGates.find(
-    g => g.implementation === 'benchmark-gate.v1' && g.targetCellId === manifest.spec.targetCellId,
-  );
+  const defaultBenchGate = manifest.spec.targetCellId !== undefined
+    ? taskpack.spec.verification.externalGates.find(
+      g => g.implementation === 'benchmark-gate.v1' && g.targetCellId === manifest.spec.targetCellId,
+    )
+    : undefined;
   const resolvedHeldOutWorkloadId = defaultBenchGate?.heldOutWorkloadId ?? manifest.spec.heldOutWorkloadId;
   let defaultHeldOutWorkloadId: string;
   if (resolvedHeldOutWorkloadId !== undefined) {
@@ -2562,7 +2661,7 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
   } else {
     throw new EvolutionError(
       'EVOLUTION_SCHEMA_INVALID',
-      `benchmark-gate campaign "${manifest.metadata.name}" requires a resolvable heldOutWorkloadId on target cell "${manifest.spec.targetCellId}"`,
+      `benchmark-gate campaign "${manifest.metadata.name}" requires a resolvable heldOutWorkloadId on target cell "${manifest.spec.targetCellId ?? 'missing'}"`,
       '/spec/heldOutWorkloadId',
     );
   }
@@ -3854,12 +3953,14 @@ export async function runEvolutionCampaign(
   const effectiveRepoRoot = options.repositoryRoot ?? options.controllerEvaluatorOptions?.repositoryRoot;
   await assertDisjointCampaignAndRepositoryRoots(options.campaignRoot, effectiveRepoRoot);
 
+  const effectiveHostPolicy = options.hostPolicy ?? options.controllerEvaluatorOptions?.hostPolicy;
   const checked = await checkEvolutionCampaign({
     ...(options.manifestPath !== undefined ? { manifestPath: options.manifestPath } : {}),
     ...(options.manifest !== undefined ? { manifest: options.manifest } : {}),
     ...(options.format !== undefined ? { format: options.format } : {}),
     ...(effectiveRepoRoot !== undefined ? { repositoryRoot: effectiveRepoRoot } : {}),
     ...(options.taskpack !== undefined ? { taskpack: options.taskpack } : {}),
+    ...(effectiveHostPolicy !== undefined ? { hostPolicy: effectiveHostPolicy } : {}),
     scrubber,
   });
 
@@ -3867,7 +3968,10 @@ export async function runEvolutionCampaign(
     await assertDisjointCampaignAndRepositoryRoots(options.campaignRoot, dirname(resolve(options.manifestPath)));
   }
 
-  const evaluator = resolveCampaignEvaluator(options.evaluator, options.controllerEvaluatorOptions);
+  const effectiveControllerEvaluatorOptions = options.controllerEvaluatorOptions !== undefined && effectiveHostPolicy !== undefined
+    ? { ...options.controllerEvaluatorOptions, hostPolicy: effectiveHostPolicy }
+    : options.controllerEvaluatorOptions;
+  const evaluator = resolveCampaignEvaluator(options.evaluator, effectiveControllerEvaluatorOptions);
   const campaignId = options.campaignId ?? `camp-${checked.manifest.metadata.name}-${randomBytes(4).toString('hex')}`;
   const baseRevision = options.baseRevision ?? await resolveGitHeadRevision(effectiveRepoRoot);
   const { lockHash, baseTaskContract } = await computeBaselineCampaignLockHash(
@@ -3875,6 +3979,8 @@ export async function runEvolutionCampaign(
     campaignId,
     baseRevision,
     effectiveRepoRoot,
+    effectiveHostPolicy,
+    checked.manifest.spec.taskpack,
   );
   const driverConstraint = resolveTargetDriverConstraint(checked.taskpack, checked.targetCellId);
 
@@ -3967,7 +4073,11 @@ export async function resumeEvolutionCampaign(
   const effectiveRepoRoot = options.repositoryRoot ?? options.controllerEvaluatorOptions?.repositoryRoot;
   await assertDisjointCampaignAndRepositoryRoots(options.campaignRoot, effectiveRepoRoot);
 
-  const evaluator = resolveCampaignEvaluator(options.evaluator, options.controllerEvaluatorOptions);
+  const effectiveHostPolicy = options.hostPolicy ?? options.controllerEvaluatorOptions?.hostPolicy;
+  const effectiveControllerEvaluatorOptions = options.controllerEvaluatorOptions !== undefined && effectiveHostPolicy !== undefined
+    ? { ...options.controllerEvaluatorOptions, hostPolicy: effectiveHostPolicy }
+    : options.controllerEvaluatorOptions;
+  const evaluator = resolveCampaignEvaluator(options.evaluator, effectiveControllerEvaluatorOptions);
 
   const store = await EvolutionCampaignStore.open({
     campaignRoot: options.campaignRoot,
@@ -4009,15 +4119,25 @@ export async function resumeEvolutionCampaign(
       manifest: existingCampaign.manifest,
       ...(effectiveRepoRoot !== undefined ? { repositoryRoot: effectiveRepoRoot } : {}),
       ...(options.taskpack !== undefined ? { taskpack: options.taskpack } : {}),
+      ...(effectiveHostPolicy !== undefined ? { hostPolicy: effectiveHostPolicy } : {}),
       scrubber,
     });
 
-    const { baseTaskContract } = await computeBaselineCampaignLockHash(
+    const { lockHash: recomputedLockHash, baseTaskContract } = await computeBaselineCampaignLockHash(
       checked.taskpack,
       existingCampaign.campaignId,
       existingCampaign.baseRevision,
       effectiveRepoRoot,
+      effectiveHostPolicy,
+      checked.manifest.spec.taskpack,
     );
+    if (recomputedLockHash.hex !== existingCampaign.lockHash.hex) {
+      throw new EvolutionError(
+        'EVOLUTION_CONFLICT',
+        `resume baseline lockHash (${recomputedLockHash.hex}) disagrees with persisted campaign lockHash (${existingCampaign.lockHash.hex}); verify hostPolicy and taskpack match the original run`,
+        '/spec/taskpack',
+      );
+    }
     const driverConstraint = resolveTargetDriverConstraint(checked.taskpack, checked.targetCellId)
       ?? existingCampaign.driverConstraint;
 

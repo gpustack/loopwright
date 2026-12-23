@@ -504,47 +504,16 @@ test('cli: parseArguments validates suite check|resolve and --baseline-alignment
   }
 });
 
-test('cli: parseArguments validates runner relay|worker grammar and rejects invalid shapes', () => {
-  const relayBasic = parseArguments(['runner', 'relay', '--config', '/etc/loopwright/relay.yaml']);
-  assert.equal(relayBasic.command, 'runner');
-  assert.equal(relayBasic.runnerAction, 'relay');
-  assert.equal(relayBasic.values.get('config'), '/etc/loopwright/relay.yaml');
-  assert.deepEqual([...relayBasic.flags], []);
-
-  const relayJson = parseArguments(['runner', 'relay', '--config', 'relay.yaml', '--json']);
-  assert.equal(relayJson.runnerAction, 'relay');
-  assert.deepEqual([...relayJson.flags], ['json']);
-
-  const workerBasic = parseArguments(['runner', 'worker', '--config', '/etc/loopwright/worker.yaml']);
-  assert.equal(workerBasic.command, 'runner');
-  assert.equal(workerBasic.runnerAction, 'worker');
-  assert.equal(workerBasic.values.get('config'), '/etc/loopwright/worker.yaml');
-  assert.deepEqual([...workerBasic.flags], []);
-
-  const workerOnceJson = parseArguments(['runner', 'worker', '--config', 'worker.yaml', '--once', '--json']);
-  assert.equal(workerOnceJson.runnerAction, 'worker');
-  assert.deepEqual([...workerOnceJson.flags].sort(), ['json', 'once']);
-
-  for (const bad of [
+test('cli: parseArguments rejects removed runner relay|worker commands with UsageError', () => {
+  for (const removed of [
     ['runner'],
-    ['runner', 'bogus', '--config', 'r.yaml'],
-    ['runner', '--config', 'r.yaml'],
-    ['runner', 'relay'],
-    ['runner', 'worker'],
-    ['runner', 'relay', '--config'],
-    ['runner', 'worker', '--config'],
-    ['runner', 'relay', '--config', '   '],
-    ['runner', 'worker', '--config', '\t'],
-    ['runner', 'relay', '--config', '--json'],
-    ['runner', 'relay', '--config', 'a.yaml', '--config', 'b.yaml'],
-    ['runner', 'worker', '--config', 'w.yaml', '--once', '--once'],
-    ['runner', 'relay', '--config', 'r.yaml', '--once'],
-    ['runner', 'relay', '--config', 'r.yaml', '--role-model', 'author=openai/gpt-5.4'],
-    ['runner', 'worker', '--config', 'w.yaml', '--role-model', 'author=openai/gpt-5.4'],
-    ['runner', 'worker', '--config', 'w.yaml', '--bogus'],
-    ['runner', 'relay', '--config', 'r.yaml', 'extra'],
+    ['runner', '--help'],
+    ['runner', 'relay', '--config', '/etc/loopwright/relay.yaml'],
+    ['runner', 'relay', '--config', 'relay.yaml', '--json'],
+    ['runner', 'worker', '--config', '/etc/loopwright/worker.yaml'],
+    ['runner', 'worker', '--config', 'worker.yaml', '--once', '--json'],
   ]) {
-    assert.throws(() => parseArguments(bad), UsageError, `expected UsageError for ${JSON.stringify(bad)}`);
+    assert.throws(() => parseArguments(removed), UsageError, `expected UsageError for ${JSON.stringify(removed)}`);
   }
 });
 
@@ -622,7 +591,32 @@ test('cli: parseArguments validates evolve check|run|resume|status|inspect|expor
     ['evolve', 'export', '--campaign', '/s', '--out', '/bundle', '--format', 'zip'],
     ['evolve', 'export', '--campaign', '/s', '--out', '/bundle', '--repo', '/r'],
     ['evolve', 'export', '--campaign', '/s', '--out', '/bundle', 'extra'],
+    ['evolve', 'run', '--campaign', 'c.yaml', '--state', '/s', '--seed-from'],
+    ['evolve', 'run', '--campaign', 'c.yaml', '--state', '/s', '--seed-from', '   '],
+    ['evolve', 'check', '--campaign', 'c.yaml', '--seed-from', '/tmp/breakout.json'],
+    ['evolve', 'resume', '--campaign', '/s', '--seed-from', '/tmp/breakout.json'],
+    ['evolve', 'status', '--campaign', '/s', '--seed-from', '/tmp/breakout.json'],
+    ['evolve', 'inspect', '--campaign', '/s', '--seed-from', '/tmp/breakout.json'],
+    ['evolve', 'export', '--campaign', '/s', '--out', '/bundle', '--seed-from', '/tmp/breakout.json'],
+    ['evolve', 'check', '--campaign', 'c.yaml', '--allow-unisolated-web'],
+    ['evolve', 'status', '--campaign', '/s', '--allow-unisolated-web'],
   ]) {
     assert.throws(() => parseArguments(bad), UsageError, `expected UsageError for ${JSON.stringify(bad)}`);
   }
+
+  const seededRun = parseArguments([
+    'evolve', 'run', '--campaign', 'c.yaml', '--state', '/s',
+    '--seed-from', '/tmp/breakout-request.v1.json',
+    '--allow-unisolated-web', '--json',
+  ]);
+  assert.equal(seededRun.command, 'evolve');
+  assert.equal(seededRun.evolveAction, 'run');
+  assert.equal(seededRun.values.get('seed-from'), '/tmp/breakout-request.v1.json');
+  assert.equal(seededRun.flags.has('allow-unisolated-web'), true);
+
+  const webResume = parseArguments([
+    'evolve', 'resume', '--campaign', '/s', '--allow-unisolated-web', '--json',
+  ]);
+  assert.equal(webResume.evolveAction, 'resume');
+  assert.equal(webResume.flags.has('allow-unisolated-web'), true);
 });

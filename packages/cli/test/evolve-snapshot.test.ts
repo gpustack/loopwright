@@ -24,15 +24,16 @@ import {
   type CampaignClockSource,
 } from '@loopwright/evolution';
 import {
-  runHardwareWorker,
   signBenchmarkVerdict,
-  startRelayServer,
   type BenchmarkOutputArtifact,
   type BenchmarkVerdict,
   type SignedBenchmarkVerdictReceipt,
-  type WorkerConfig,
-} from '@loopwright/hardware-runner';
+} from '@loopwright/controller';
 import { SecretScrubber as TaskpackSecretScrubber } from '@loopwright/taskpack';
+import {
+  makeDefaultHardwareProvenance,
+  startFakeBenchmarkGate,
+} from '../../controller/test/fake-benchmark-gate.js';
 import { parseArguments, UsageError } from '../src/arguments.js';
 import { createCliEvolutionEvaluator } from '../src/evolve.js';
 import { main as cliMain } from '../src/main.js';
@@ -40,7 +41,6 @@ import { main as cliMain } from '../src/main.js';
 const MAIN = fileURLToPath(new URL('../src/main.js', import.meta.url));
 const TEST_RECEIPT_SECRET = 'snapshot-cli-receipt-hmac-secret-9f8e7d6c5b4a3210';
 const WRONG_RECEIPT_SECRET = 'wrong-snapshot-cli-hmac-secret-0000000000000000';
-const WORKER_BEARER_TOKEN = 'snapshot-cli-worker-token-0123456789abcdef';
 const LOCAL_OAI_KEY = 'sk-snapshot-cli-test-key-0123456789abcdef';
 
 function sha256Hex(data: Uint8Array | string): string {
@@ -238,6 +238,7 @@ metadata:
   name: snap-cli-campaign
 spec:
   taskpack: .loopwright/taskpack.yaml
+  evaluationMode: benchmark-gate
   targetCellId: cuda-h100-whole
   stages:
     mode: single-target
@@ -934,83 +935,27 @@ test('evolve-snapshot: host_attested receipts are refused without --allow-host-a
 
 test('evolve-snapshot: real evolve resume continues on a host with a lower monotonic clock without EVOLUTION_CLOCK_DRIFT', { timeout: 120000 }, async () => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'lw-evo-snap-resume-'));
-  const relayCasDir = join(root, 'relay-cas');
-  const workerWorkDir = join(root, 'worker-work');
-  const workloadsDir = join(root, 'workloads');
-  await mkdir(workerWorkDir, { recursive: true, mode: 0o700 });
-  await mkdir(join(workloadsDir, 'decode-h100-holdout'), { recursive: true, mode: 0o700 });
 
-  const evalScript = [
-    `#!${process.execPath}`,
-    'const fs = require("node:fs");',
-    'const path = require("node:path");',
-    'const stageADir = process.env.LOOPWRIGHT_STAGE_A_OUT;',
-    'const files = fs.readdirSync(stageADir);',
-    'const lat = files.some(f => f.includes("gen2")) ? 32.0 : 48.0;',
-    'const rps = files.some(f => f.includes("gen2")) ? 2900 : 2100;',
-    'const payload = {',
-    '  status: "approved",',
-    '  metrics: { latency_us_p50: lat, goodput_rps: rps, max_ulp: 1 },',
-    '  bucketMetrics: [{ bucketId: "decode-h100-holdout", dimensions: { bs: 1 }, metrics: { latency_us_p50: lat, goodput_rps: rps, max_ulp: 1 } }],',
-    '  hardwareDiagnostics: { boundPipeline: "tensor_cube", occupancyPct: 80, rooflineHeadroom: 1.15 }',
-    '};',
-    'process.stdout.write("LOOPWRIGHT_STAGE_B_RESULT:" + JSON.stringify(payload) + "\\n");',
-    '',
-  ].join('\n');
-  const evalPath = join(workloadsDir, 'decode-h100-holdout', 'evaluate.sh');
-  await writeFile(evalPath, evalScript, { mode: 0o755 });
-  await chmod(evalPath, 0o755);
-
-  const cubinHex = KERNEL_CUBIN_BYTES.toString('hex');
-  const buildScript = [
-    `#!${process.execPath}`,
-    'const fs = require("node:fs");',
-    'const path = require("node:path");',
-    'const src = fs.readFileSync(path.join(process.cwd(), "src/kernels/flash_decode.cu"), "utf8");',
-    'const tag = src.includes("GEN2_VARIANT") ? "gen2" : "gen1";',
-    `fs.writeFileSync(path.join(process.env.LOOPWRIGHT_STAGE_A_OUT, "flash_decode_" + tag + ".cubin"), Buffer.from(${JSON.stringify(cubinHex)}, "hex"));`,
-    '',
-  ].join('\n');
-
-  const relay = await startRelayServer({
-    port: 0,
-    casDir: relayCasDir,
-    controllerSigningSecret: TEST_RECEIPT_SECRET,
-    workerTokens: [WORKER_BEARER_TOKEN],
-    leaseTtlMs: 30_000,
-    sweepIntervalMs: 150,
-  });
-
-  const workerAbort = new AbortController();
-  let workerFatalError: unknown = null;
-  const workerPromise = runHardwareWorker({
-    config: {
-      workerId: 'snap-resume-worker',
-      relayUrl: relay.url,
-      workerToken: WORKER_BEARER_TOKEN,
-      workDir: workerWorkDir,
-      heldOutWorkloadsDir: workloadsDir,
-      sandboxBackend: 'native_os',
-      capabilities: {
-        accelerator: 'sm_90a',
-        isolationModes: ['whole_device'],
-        deviceCount: 1,
-        driverVersion: '550.90.07',
-        workloadIds: ['decode-h100-holdout'],
-      },
-      pollWaitMs: 40,
-      heartbeatIntervalMs: 50,
-      requestTimeoutMs: 15_000,
-      stageATimeoutMs: 45_000,
-      stageBTimeoutMs: 45_000,
-      toolchainPaths: [join(process.execPath, '..')],
-      probeMode: 'synthetic_fixture',
-    } satisfies WorkerConfig,
-    once: false,
-    signal: workerAbort.signal,
-    registerProcessSignalHandlers: false,
-  }).catch((err: unknown) => {
-    if (!workerAbort.signal.aborted) workerFatalError = err;
+  const gate = await startFakeBenchmarkGate({
+    signingSecret: TEST_RECEIPT_SECRET,
+    evaluate: ctx => {
+      const src = ctx.getCandidateFile('src/kernels/flash_decode.cu')?.toString('utf8') ?? '';
+      const isGen2 = src.includes('GEN2_VARIANT');
+      const tag = isGen2 ? 'gen2' : 'gen1';
+      const lat = isGen2 ? 32.0 : 48.0;
+      const rps = isGen2 ? 2900 : 2100;
+      const art = ctx.registerOutputBlob(`flash_decode_${tag}.cubin`, KERNEL_CUBIN_BYTES, 'application/octet-stream');
+      return {
+        status: 'approved',
+        metrics: { latency_us_p50: lat, goodput_rps: rps, max_ulp: 1 },
+        bucketMetrics: [
+          { bucketId: 'decode-h100-holdout', dimensions: { bs: 1 }, metrics: { latency_us_p50: lat, goodput_rps: rps, max_ulp: 1 } },
+        ],
+        hardwareDiagnostics: { boundPipeline: 'tensor_cube', occupancyPct: 80, rooflineHeadroom: 1.15 },
+        hardwareProvenance: makeDefaultHardwareProvenance(ctx.request, { driverVersion: '550.90.07' }),
+        outputArtifacts: [art],
+      };
+    },
   });
 
   const hostAAbort = new AbortController();
@@ -1171,6 +1116,7 @@ test('evolve-snapshot: real evolve resume continues on a host with a lower monot
           '  name: snap-resume-camp',
           'spec:',
           '  taskpack: .loopwright/taskpack.yaml',
+          '  evaluationMode: benchmark-gate',
           '  targetCellId: cuda-sm90',
           '  stages:',
           '    mode: single-target',
@@ -1204,7 +1150,6 @@ test('evolve-snapshot: real evolve resume continues on a host with a lower monot
         ].join('\n'),
       },
       'src/kernels/flash_decode.cu': { content: BASELINE_KERNEL_SOURCE },
-      'scripts/build.sh': { content: buildScript, executable: true },
     });
 
     const hostAState = join(root, 'host-a-state');
@@ -1216,7 +1161,7 @@ test('evolve-snapshot: real evolve resume continues on a host with a lower monot
       PATH: '/usr/bin:/bin',
       LOOPWRIGHT_MODELS_JSON: modelsJsonPath,
       LOOPWRIGHT_ALLOW_MANIFEST_CUSTOM_BASE_URL: 'true',
-      LOOPWRIGHT_BENCHMARK_GATE_URL: `${relay.url}/v1/benchmark/jobs`,
+      LOOPWRIGHT_BENCHMARK_GATE_URL: gate.jobsUrl,
       LOOPWRIGHT_GATE_SIGNING_SECRET: TEST_RECEIPT_SECRET,
       SNAP_RECEIPT_SECRET: TEST_RECEIPT_SECRET,
       LOCAL_OAI_KEY,
@@ -1350,9 +1295,7 @@ test('evolve-snapshot: real evolve resume continues on a host with a lower monot
     assert.equal(export2Data.parentDigest?.hex, hostAExport.manifestDigest.hex);
     assert.equal(export2Data.receiptCount, 2);
   } finally {
-    workerAbort.abort();
-    await workerPromise;
-    await relay.close();
+    await gate.close();
     await new Promise<void>(resolveClose => sseServer.close(() => resolveClose()));
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];
@@ -1360,5 +1303,4 @@ test('evolve-snapshot: real evolve resume continues on a host with a lower monot
     }
     await rm(root, { recursive: true, force: true });
   }
-  assert.equal(workerFatalError, null);
 });

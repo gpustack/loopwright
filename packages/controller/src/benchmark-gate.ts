@@ -58,6 +58,7 @@ import {
   checkedMetrics,
   signGateVerdict,
   signPayload,
+  stripVerdictSignature,
   validateGateUrlOverrides,
   verifyGateSignature,
   verifySignedPayload,
@@ -77,6 +78,7 @@ export const LWTREE01_MAGIC = 'LWTREE01' as const;
 const BASE_TREE_BUNDLE_MAGIC = Buffer.from(LWTREE01_MAGIC, 'ascii');
 export const BENCHMARK_REQUEST_BYTES = 65_536;
 export const BENCHMARK_RESPONSE_BYTES = 65_536;
+export const MAX_RECEIPT_FILE_BYTES = BENCHMARK_RESPONSE_BYTES + 256;
 export const BENCHMARK_OUTPUT_BYTES = 262_144;
 
 export interface BenchmarkOutputArtifact {
@@ -163,6 +165,21 @@ export interface BenchmarkVerdict {
   readonly outputArtifacts?: readonly BenchmarkOutputArtifact[];
 }
 
+export interface SignedBenchmarkVerdictReceipt extends BenchmarkVerdict {
+  readonly version: 1;
+  readonly kind: 'benchmark_verdict';
+  readonly storeId: string;
+  readonly runId: string;
+  readonly lockHash: Digest;
+  readonly operationId: string;
+  readonly dispatchId: string;
+  readonly dispatchGeneration: number;
+  readonly gateId: string;
+  readonly checkId: string;
+  readonly candidateDigest: string;
+  readonly signature: string;
+}
+
 export interface PreparedBenchmarkGate {
   readonly version: 1;
   readonly slotId: string;
@@ -227,8 +244,11 @@ export function authenticatedBenchmarkGate(value: VerifiedCheck): BenchmarkGateO
   return trusted;
 }
 
-export function signBenchmarkVerdict(secret: string, verdict: Readonly<Record<string, unknown>>): string {
-  return signGateVerdict(secret, verdict);
+export function signBenchmarkVerdict(
+  secret: string,
+  verdict: Readonly<Record<string, unknown>> | BenchmarkVerdict | SignedBenchmarkVerdictReceipt,
+): string {
+  return signGateVerdict(secret, verdict as Readonly<Record<string, unknown>>);
 }
 
 export function verifyBenchmarkSignature(
@@ -237,6 +257,37 @@ export function verifyBenchmarkSignature(
   expectedHex: string,
 ): boolean {
   return verifyGateSignature(secret, verdict, expectedHex);
+}
+
+export function verifyBenchmarkVerdictSignature(
+  secret: string,
+  receiptOrVerdict: Readonly<Record<string, unknown>> | BenchmarkVerdict | SignedBenchmarkVerdictReceipt,
+  signatureHex: string,
+): boolean {
+  if (
+    typeof secret !== 'string'
+    || typeof signatureHex !== 'string'
+    || receiptOrVerdict === null
+    || typeof receiptOrVerdict !== 'object'
+    || Array.isArray(receiptOrVerdict)
+    || types.isProxy(receiptOrVerdict)
+  ) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(receiptOrVerdict) as unknown;
+  if (proto !== Object.prototype && proto !== null) {
+    return false;
+  }
+  let serialized: string;
+  try {
+    serialized = canonical(stripVerdictSignature(receiptOrVerdict as Readonly<Record<string, unknown>>));
+  } catch {
+    return false;
+  }
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_RECEIPT_FILE_BYTES) {
+    return false;
+  }
+  return verifySignedPayload(secret, serialized, signatureHex);
 }
 
 export function expectedBenchmarkOutputArtifactRef(

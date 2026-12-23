@@ -5,17 +5,17 @@
     {
       "path": ".auto-sync/checks",
       "kind": "directory",
-      "sha256": "bc0085a2f3df69d371aa0b3b819d0b854be6d9e7c0d69ea0b9ef655cacbd59c0"
+      "sha256": "be88c4b3c345b1c1c8d74dd69d5f53e5ccdf7ba4d0a903004965b098c7ace6fa"
     },
     {
       "path": ".auto-sync/instructions.md",
       "kind": "file",
-      "sha256": "bc192fbdad381b0149c6662d4eb90596ed9b235a1ac86e01c3bcfedb884f5c2c"
+      "sha256": "06ac1ba66628f4a5b4483e39ad7838f39cc5c07d4821a5ec58f3156db86326b0"
     },
     {
       "path": "scripts/prepare-self-upgrade.mjs",
       "kind": "file",
-      "sha256": "879ba4c35f1b7765a999a66fd2f730e6229bdce0b24102b1151153e38c494688"
+      "sha256": "948b7615cc35bf13f7623a1bc6569d409d8ca8b123cdd16ba74504473e811789"
     }
   ]
 }

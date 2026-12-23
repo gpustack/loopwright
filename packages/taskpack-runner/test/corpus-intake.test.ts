@@ -291,6 +291,22 @@ describe('runner intake: pack-run-url diagnosis bounds', () => {
         assert.equal(outcome.diagnostic.truncated, true);
         assert.equal(outcome.diagnostic.jobLogText.length, 4000);
       }
+
+      // #22: invalid context.jobLogLimit returns structured config_invalid blocked outcome without throwing
+      for (const badLimit of [0, -5, 1.5, Number.NaN]) {
+        const blocked = await prepareRunnerIntake(
+          { mode: 'pack-run-url', identityRepository: managed, url: `https://github.com/${managed}/actions/runs/777/job/888`, jobLogText: 'ok' },
+          { bridge, jobLogLimit: badLimit },
+        );
+        assert.equal(blocked.disposition, 'blocked');
+        if (blocked.disposition === 'blocked') {
+          assert.equal(blocked.reason, 'config_invalid');
+        }
+      }
+      assert.throws(
+        () => boundJobLog('ok', 0),
+        (err: unknown) => err instanceof RunnerTaskpackError && err.code === 'CONFIG_INVALID',
+      );
     } finally { await bridge.dispose(); }
   });
 });

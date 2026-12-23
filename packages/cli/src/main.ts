@@ -7,10 +7,9 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { SecretScrubber as CoreSecretScrubber } from '@loopwright/core';
 import { STANDARD_PI_PROVIDER_ENV } from '@loopwright/agent-pi/catalog';
-import { HostMcpRegistry } from '@loopwright/agent-pi/mcp';
+import { createWebMcpServer, HostMcpRegistry, type InProcessMcpServer } from '@loopwright/agent-pi/mcp';
 import { compilePlan, formatRunReport, inspectRun, loadTrustedConfiguration, parseReportOutputFormats, readStatus, reconcileCycle, resumeCycle, resumeCycleWithPorts, runCycle, runCycleWithPorts, stepCancel, stepNext, stepSubmit, type ControllerDiagnostic, type ControllerPorts, type CycleExecution, type InspectRunValue, type LoadedConfiguration, type ReportCheckItem, type ReportModelInfo, type ReportOutputFormat, type RoleModelOverride, type RunReportInput, type StepTickResult } from '@loopwright/controller';
-import { alignBaselineRevisions, assertCleanArtifact, BASELINE_CONFLICT_REASON, buildDefaultAuthorPrompt, checkTaskpackSuite, collectManifestSecretEnvNames, collectMcpReferencedEnvNames, compileDeclarativeTaskpack, computeTaskpackDigests, createTaskpackDecisionPort, DEFAULT_HOST_BUDGETS, DEFAULT_LOCAL_COMMAND_GATE_ENV, discoverTaskpackUpstreamsV2, evaluateUpstreamIntakeDisposition, executeTurnkeyCycle, finalizeLocalTurnkeyMemory, formatWorkspaceResourcesManifest, insideRoot, loadDeclarativeTaskpack, loadPiModelsJson, LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV, normalizeRelativePath, openStagedTaskpackStepGate, parseActionInputLimits, parseAllowedHostMounts, parseBaselineAlignmentPolicy, parseLoopwrightEnvLimits, parseYamlDocument, readBoundedRegularFile, REPOSITORY_FULL_NAME_PATTERN, resolveDefaultProviderTokenEnv, resolveDigestLockfilePath, resolveExternalMcpConfigs, resolveRepositoryAndRevisions, resolveTaskpackModelCandidates, resolveTaskpackModelSelection, resolveTaskpackSuite, runTaskpackPreflight, SecretScrubber, selectHealthyModelCandidate, serializePrettyYaml, stageCompiledInstructionResources, stageTaskpackForStep, startLocalCommandGateServer, TaskpackError, validateGateToolchainPath, verifyDigestLockfile, writeDigestLockfile, type BaselineAlignmentOverride, type BaselineAlignmentResult, type CompiledTaskpack, type ExecutionHostPolicy, type HostGateEndpointPlan, type HostRoleSelection, type HostTaskpackBindings, type LoadedTaskpackSuite, type LocalCommandGateServer, type ParsedPiModelsJson, type PiThinkingLevel, type ResolvedModelCandidate, type RunTaskpackPreflightResult, type StagedTaskpackStepGateHandle, type SuiteResolutionResult, type TaskpackErrorCode, type TaskpackManifest, type TaskpackUpstreamRecord, type TurnkeyCycleAttemptSummary, type WrittenCompiledTaskpack } from '@loopwright/taskpack';
-import type { HardwareRunnerErrorCode, RunHardwareWorkerResult, WorkerJobSettlementSummary } from '@loopwright/hardware-runner';
+import { alignBaselineRevisions, assertCleanArtifact, assertWebSandboxPosture, BASELINE_CONFLICT_REASON, buildDefaultAuthorPrompt, checkTaskpackSuite, collectHostCredentialEnvNames, collectManifestSecretEnvNames, collectMcpReferencedEnvNames, collectWebReferencedEnvNames, compileDeclarativeTaskpack, computeTaskpackDigests, createTaskpackDecisionPort, DEFAULT_HOST_BUDGETS, DEFAULT_LOCAL_COMMAND_GATE_ENV, discoverTaskpackUpstreamsV2, evaluateUpstreamIntakeDisposition, executeTurnkeyCycle, finalizeLocalTurnkeyMemory, formatWorkspaceResourcesManifest, insideRoot, isWebEnabled, loadDeclarativeTaskpack, loadPiModelsJson, LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV, normalizeRelativePath, openStagedTaskpackStepGate, parseActionInputLimits, parseAllowedHostMounts, parseBaselineAlignmentPolicy, parseLoopwrightEnvLimits, readBoundedRegularFile, REPOSITORY_FULL_NAME_PATTERN, resolveDefaultProviderTokenEnv, resolveDigestLockfilePath, resolveExternalMcpConfigs, resolveRepositoryAndRevisions, resolveTaskpackModelCandidates, resolveTaskpackModelSelection, resolveTaskpackSuite, runTaskpackPreflight, SecretScrubber, selectHealthyModelCandidate, serializePrettyYaml, stageCompiledInstructionResources, stageTaskpackForStep, startLocalCommandGateServer, TaskpackError, validateGateToolchainPath, verifyDigestLockfile, writeDigestLockfile, type BaselineAlignmentOverride, type BaselineAlignmentResult, type CompiledTaskpack, type ExecutionHostPolicy, type HostGateEndpointPlan, type HostRoleSelection, type HostTaskpackBindings, type LoadedTaskpackSuite, type LocalCommandGateServer, type ParsedPiModelsJson, type PiThinkingLevel, type ResolvedModelCandidate, type RunTaskpackPreflightResult, type StagedTaskpackStepGateHandle, type SuiteResolutionResult, type TaskpackErrorCode, type TaskpackManifest, type TaskpackUpstreamRecord, type TurnkeyCycleAttemptSummary, type WrittenCompiledTaskpack } from '@loopwright/taskpack';
 import { EVOLVE_ACTIONS, parseArguments, UsageError, type Arguments } from './arguments.js';
 import { appendStepSummary, initDraft, writeOutput } from './draft.js';
 import { evaluateClosureMatrix, CLOSURE_FALSIFICATION_FORBIDDEN, type ClosureMatrixReport } from './closure.js';
@@ -22,9 +21,8 @@ function resolveCliVersion(): string {
   return '0.0.0';
 }
 const CLI_VERSION = resolveCliVersion();
-const HELP = `loopwright ${CLI_VERSION}\ninit --directory DIR [--force] [--json]\ncheck --config FILE --registry FILE --registry-sha256 HEX [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--json] [--output FILE]\nrun --dry-run --config FILE --registry FILE --registry-sha256 HEX [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--json] [--output FILE]\nrun --config FILE --registry FILE --registry-sha256 HEX --repo DIR --run-root DIR --run-id ID [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nrun --dry-run --taskpack FILE --repo DIR [--mode candidate|no-change|auto] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output FILE]\nrun --taskpack FILE --repo DIR --run-root DIR --run-id ID [--mode candidate|no-change|auto] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nresume --run-root DIR --run-id ID --config FILE --registry FILE --registry-sha256 HEX --repo DIR [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep next --run-root DIR --run-id ID (--taskpack FILE --repo DIR | --config FILE --registry FILE --registry-sha256 HEX --repo DIR | [--repo DIR]) [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--mode candidate|no-change] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--reissue-lease] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep submit --run-root DIR --run-id ID --lease TOKEN [--submission-file FILE] [--status completed|no_change|failed|blocked] [--reason TEXT] [--allow-privileged] [--allow-workflow-writes] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep cancel --run-root DIR --run-id ID [--json] [--output-format FORMATS] [--step-summary-file FILE]\ndigest sync --taskpack FILE [--repo DIR] [--check] [--json]\nsuite check --suite FILE [--repo DIR] [--verify-digests] [--json]\nsuite resolve --suite FILE [--repo DIR] [--event NAME] [--schedule KEY] [--comment-body TEXT] [--pr-head-ref REF] [--pr-base-ref REF] [--domain ID] [--json]\nreconcile --config FILE --registry FILE --registry-sha256 HEX --repo DIR --run-root DIR --run-id ID --receipt FILE [--allow-workflow-writes] [--json] [--output FILE] [--output-format FORMATS] [--step-summary-file FILE]\nstatus --run-root DIR --run-id ID [--json]\ninspect --run-root DIR --run-id ID [--json] [--output DIR]\nclosure [--repo DIR] [--output FILE] [--json] [--verify-failures]\napp-serve --config FILE [--repo DIR] [--json]\nrunner relay --config FILE [--json]\nrunner worker --config FILE [--once] [--json]\nevolve check --campaign FILE [--repo DIR] [--json]\nevolve check --bundle DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\nevolve run --campaign FILE --state DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve resume --campaign DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve status --campaign DIR [--json]\nevolve inspect --campaign DIR [--island ID] [--individual ID] [--json]\nevolve summary --campaign DIR --out FILE [--overwrite] [--json]\nevolve export --campaign DIR --out DIR [--format dir|oci-layout] [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve export --campaign DIR --snapshot --out DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve import --bundle DIR --state DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\nConfig and registry files accept YAML (.yaml, .yml) or JSON (.json); init writes controller.draft.yaml and registry.draft.yaml.\nStatic plans do not establish execution readiness. Strict proven_bound is the default.\nJSON verification requires both complete manifests and framing to fit the 16384-byte header; selected file <=1032184 bytes.\n`;
-const RUNNER_HELP = `loopwright ${CLI_VERSION} runner\nrunner relay --config FILE [--json]\nrunner worker --config FILE [--once] [--json]\n`;
-const EVOLVE_HELP = `loopwright ${CLI_VERSION} evolve\nevolve check --campaign FILE [--repo DIR] [--json]\nevolve check --bundle DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\nevolve run --campaign FILE --state DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve resume --campaign DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--json]\nevolve status --campaign DIR [--json]\nevolve inspect --campaign DIR [--island ID] [--individual ID] [--json]\nevolve summary --campaign DIR --out FILE [--overwrite] [--json]\nevolve export --campaign DIR --out DIR [--format dir|oci-layout] [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve export --campaign DIR --snapshot --out DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve import --bundle DIR --state DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\n`;
+const HELP = `loopwright ${CLI_VERSION}\ninit --directory DIR [--force] [--json]\ncheck --config FILE --registry FILE --registry-sha256 HEX [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--json] [--output FILE]\nrun --dry-run --config FILE --registry FILE --registry-sha256 HEX [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--json] [--output FILE]\nrun --config FILE --registry FILE --registry-sha256 HEX --repo DIR --run-root DIR --run-id ID [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nrun --dry-run --taskpack FILE --repo DIR [--mode candidate|no-change|auto] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--allow-unisolated-web] [--allow-host-mounts PATHS] [--json] [--output FILE]\nrun --taskpack FILE --repo DIR --run-root DIR --run-id ID [--mode candidate|no-change|auto] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--allow-unisolated-web] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nresume --run-root DIR --run-id ID --config FILE --registry FILE --registry-sha256 HEX --repo DIR [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--allow-privileged] [--allow-workflow-writes] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep next --run-root DIR --run-id ID (--taskpack FILE --repo DIR | --config FILE --registry FILE --registry-sha256 HEX --repo DIR | [--repo DIR]) [--role-model ROLE=PROVIDER/MODEL[:THINKING]] [--mode candidate|no-change] [--baseline-alignment off|fail-fast|extract-context] [--source-revision REV] [--reissue-lease] [--allow-privileged] [--allow-workflow-writes] [--allow-unisolated-web] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep submit --run-root DIR --run-id ID --lease TOKEN [--submission-file FILE] [--status completed|no_change|failed|blocked] [--reason TEXT] [--allow-privileged] [--allow-workflow-writes] [--allow-unisolated-web] [--allow-host-mounts PATHS] [--json] [--output-format FORMATS] [--step-summary-file FILE]\nstep cancel --run-root DIR --run-id ID [--json] [--output-format FORMATS] [--step-summary-file FILE]\ndigest sync --taskpack FILE [--repo DIR] [--check] [--json]\nsuite check --suite FILE [--repo DIR] [--verify-digests] [--json]\nsuite resolve --suite FILE [--repo DIR] [--event NAME] [--event-path FILE] [--changed-files PATHS] [--schedule KEY] [--comment-body TEXT] [--pr-head-ref REF] [--pr-base-ref REF] [--domain ID] [--json]\nreconcile --config FILE --registry FILE --registry-sha256 HEX --repo DIR --run-root DIR --run-id ID --receipt FILE [--allow-workflow-writes] [--json] [--output FILE] [--output-format FORMATS] [--step-summary-file FILE]\nstatus --run-root DIR --run-id ID [--json]\ninspect --run-root DIR --run-id ID [--json] [--output DIR]\nclosure [--repo DIR] [--output FILE] [--json] [--verify-failures]\napp-serve --config FILE [--repo DIR] [--json]\nevolve check --campaign FILE [--repo DIR] [--json]\nevolve check --bundle DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\nevolve run --campaign FILE --state DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--seed-from FILE] [--allow-synthetic-probe] [--allow-unisolated-web] [--json]\nevolve resume --campaign DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--allow-unisolated-web] [--json]\nevolve status --campaign DIR [--json]\nevolve inspect --campaign DIR [--island ID] [--individual ID] [--json]\nevolve summary --campaign DIR --out FILE [--overwrite] [--json]\nevolve export --campaign DIR --out DIR [--format dir|oci-layout] [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve export --campaign DIR --snapshot --out DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve import --bundle DIR --state DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\nConfig and registry files accept YAML (.yaml, .yml) or JSON (.json); init writes controller.draft.yaml and registry.draft.yaml.\nStatic plans do not establish execution readiness. Strict proven_bound is the default.\nJSON verification requires both complete manifests and framing to fit the 16384-byte header; selected file <=1032184 bytes.\n`;
+const EVOLVE_HELP = `loopwright ${CLI_VERSION} evolve\nevolve check --campaign FILE [--repo DIR] [--json]\nevolve check --bundle DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\nevolve run --campaign FILE --state DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--seed-from FILE] [--allow-synthetic-probe] [--allow-unisolated-web] [--json]\nevolve resume --campaign DIR [--repo DIR] [--out DIR] [--format dir|oci-layout] [--allow-synthetic-probe] [--allow-unisolated-web] [--json]\nevolve status --campaign DIR [--json]\nevolve inspect --campaign DIR [--island ID] [--individual ID] [--json]\nevolve summary --campaign DIR --out FILE [--overwrite] [--json]\nevolve export --campaign DIR --out DIR [--format dir|oci-layout] [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve export --campaign DIR --snapshot --out DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--overwrite] [--json]\nevolve import --bundle DIR --state DIR [--receipt-secret-env NAME] [--allow-synthetic-probe] [--allow-host-attested] [--json]\n`;
 export interface Envelope { readonly version: 1; readonly kind: 'plan' | 'event' | 'status' | 'inspection' | 'result' | 'diagnostic' | 'incident' | 'closure' | 'step' | 'digest' | 'suite'; readonly sequence: number; readonly runId: string | null; readonly data: unknown }
 export function encoded(value: unknown): string {
   return JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029<>&]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0')).replace(/::/g, '\\u003a\\u003a');
@@ -61,7 +59,7 @@ export function closureExitCode(report: ClosureMatrixReport, verifyFailures: boo
   if (report.falsificationDetected || report.diagnostics.some(diagnostic => diagnostic.code === CLOSURE_FALSIFICATION_FORBIDDEN || diagnostic.code === 'CAPABILITY_UNSUPPORTED')) return 3;
   if (!report.integrity.ok) return 8;
   if (verifyFailures && (report.failureMatrix === null || !report.failureMatrix.allPassed)) return 4;
-  return report.summary.closedLocal === 20 && report.summary.unprovisionedExternal === 6 ? 0 : 3;
+  return report.summary.closedLocal === 20 && report.summary.unprovisionedExternal === 5 ? 0 : 3;
 }
 async function queryInspection(runRoot: string, runId: string): Promise<InspectRunValue | null> {
   try {
@@ -210,34 +208,6 @@ export function taskpackExitCode(code: TaskpackErrorCode, reason?: string | null
   }
 }
 export { taskpackExitCode as gitHubAppExitCode };
-/** Map every HardwareRunnerErrorCode exhaustively to its documented CLI exit code. */
-export function hardwareRunnerExitCode(code: HardwareRunnerErrorCode): number {
-  switch (code) {
-    case 'CONFIG_INVALID':
-    case 'PAYLOAD_TOO_LARGE':
-      return 2;
-    case 'AUTH_UNAUTHORIZED':
-    case 'AUTH_FORBIDDEN':
-    case 'RUNNER_SANDBOX_FAILED':
-    case 'WORKER_DEVICE_QUARANTINED':
-      return 3;
-    case 'ARTIFACT_INVALID':
-    case 'ARTIFACT_MISSING':
-    case 'NOT_FOUND':
-      return 4;
-    case 'QUEUE_CAPACITY_EXCEEDED':
-      return 5;
-    case 'QUEUE_LEASE_FENCED':
-    case 'QUEUE_JOB_CONFLICT':
-      return 7;
-    case 'QUEUE_STATE_INVALID':
-      return 8;
-    default: {
-      const _exhaustive: never = code;
-      return _exhaustive;
-    }
-  }
-}
 type EvolutionErrorCode = import('@loopwright/evolution').EvolutionErrorCode;
 /** Map every EvolutionErrorCode exhaustively to its documented CLI exit code. */
 export function evolutionExitCode(code: EvolutionErrorCode): number {
@@ -498,12 +468,45 @@ async function runSuiteCommand(args: Arguments, emit: EmitFn): Promise<number> {
     const suiteEnv: NodeJS.ProcessEnv = (!hasExplicitLoopwrightRepo && matchesGithubWorkspace)
       ? process.env
       : { ...process.env, GITHUB_REPOSITORY: undefined };
+    let eventPayload: unknown;
+    if (args.values.has('event-path')) {
+      const eventFilePath = resolve(args.values.get('event-path')!);
+      const rawEventBytes = await readBoundedRegularFile(
+        eventFilePath,
+        1_048_576,
+        (message): never => {
+          throw new TaskpackError('ACTION_INPUT_INVALID', `--event-path: ${message}`, '/event-path');
+        },
+      );
+      try {
+        eventPayload = JSON.parse(Buffer.from(rawEventBytes).toString('utf8'));
+      } catch {
+        throw new TaskpackError('ACTION_INPUT_INVALID', '--event-path file must contain valid JSON', '/event-path');
+      }
+    }
+    let changedFiles: readonly string[] | undefined;
+    if (args.values.has('changed-files')) {
+      const rawFiles = args.values.get('changed-files')!;
+      const parts = rawFiles.split(',').map(s => s.trim());
+      if (parts.some(s => s.length === 0)) {
+        throw new TaskpackError(
+          'ACTION_INPUT_INVALID',
+          '--changed-files must not contain empty comma-separated entries',
+          '/changedFiles',
+        );
+      }
+      changedFiles = Object.freeze(parts);
+    }
+    const eventName = args.values.get('event');
     const resolution: SuiteResolutionResult = await resolveTaskpackSuite({
       repositoryRoot: repoRoot,
       suitePath,
       baseRevision: 'HEAD',
       ...(repositoryFullName !== undefined ? { repositoryFullName } : {}),
-      ...(args.values.has('event') ? { eventName: args.values.get('event') } : {}),
+      ...(eventName !== undefined ? { eventName } : {}),
+      ...(eventPayload !== undefined ? { eventPayload } : {}),
+      ...(changedFiles !== undefined ? { changedFiles, changedFilesCount: changedFiles.length } : {}),
+      ...(eventName === 'pull_request' || changedFiles !== undefined ? { evaluateHandoffSlices: true } : {}),
       ...(args.values.has('schedule') ? { schedule: args.values.get('schedule') } : {}),
       ...(args.values.has('comment-body') ? { commentBody: args.values.get('comment-body') } : {}),
       ...(args.values.has('pr-head-ref') ? { prHeadRef: args.values.get('pr-head-ref') } : {}),
@@ -629,6 +632,7 @@ async function runStepCommand(args: Arguments, json: boolean, emit: EmitFn): Pro
   const runRoot = resolve(get('run-root'));
   const allowPrivileged = args.flags.has('allow-privileged');
   const allowWorkflowWrites = args.flags.has('allow-workflow-writes');
+  const allowUnisolatedWeb = args.flags.has('allow-unisolated-web');
   let gateHandle: StagedTaskpackStepGateHandle | null = null;
   let stagedDirToCleanOnUnadmittedFailure: string | null = null;
   try {
@@ -637,6 +641,7 @@ async function runStepCommand(args: Arguments, json: boolean, emit: EmitFn): Pro
       policyProfile: 'local',
       allowPrivileged,
       allowWorkflowWrites,
+      ...(allowUnisolatedWeb ? { allowUnisolatedWeb: true } : {}),
       allowedHostMounts,
     };
     let loadedConfiguration: LoadedConfiguration | undefined;
@@ -677,6 +682,7 @@ async function runStepCommand(args: Arguments, json: boolean, emit: EmitFn): Pro
           policyProfile: 'local',
           allowPrivileged,
           allowWorkflowWrites,
+          ...(allowUnisolatedWeb ? { allowUnisolatedWeb: true } : {}),
           allowedHostMounts,
           hostPolicy: stepHostPolicy,
           runPreflight: true,
@@ -998,6 +1004,7 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
   const dryRun = args.flags.has('dry-run');
   const allowPrivileged = args.flags.has('allow-privileged');
   const allowWorkflowWrites = args.flags.has('allow-workflow-writes');
+  const allowUnisolatedWeb = args.flags.has('allow-unisolated-web');
   const output = args.values.get('output');
   const scrubber = createCliScrubber();
   let localGateServer: LocalCommandGateServer | undefined;
@@ -1023,6 +1030,7 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
       policyProfile: 'local',
       allowPrivileged,
       allowWorkflowWrites,
+      ...(allowUnisolatedWeb ? { allowUnisolatedWeb: true } : {}),
       allowedHostMounts,
     };
     const rawManifest = await loadDeclarativeTaskpack({
@@ -1225,6 +1233,7 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
     if (manifest.spec.upstreams.length > 0 && upstreamRecords.length === 0) {
       const discovered = await discoverTaskpackUpstreamsV2(manifest, {
         repositoryRoot: repoRoot,
+        writeObservedSnapshots: false,
         scrubber,
         env: process.env,
       });
@@ -1414,6 +1423,8 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
     }
 
     const effectiveMcpDecls = manifest.spec.mcp?.servers ?? [];
+    const webEnabled = isWebEnabled(manifest.spec.web);
+    const webReferencedEnvs = collectWebReferencedEnvNames(manifest.spec.web);
     const forbiddenCommandEnvNames = new Set<string>([
       ...Object.values(STANDARD_PI_PROVIDER_ENV),
       ...(activeCandidate !== undefined
@@ -1430,18 +1441,76 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
       DEFAULT_LOCAL_COMMAND_GATE_ENV,
       ...manifestSecretEnvs,
       ...collectMcpReferencedEnvNames(effectiveMcpDecls),
+      ...webReferencedEnvs,
     ]);
     trackedSourceTokenEnvNames = [...forbiddenCommandEnvNames];
 
-    if (!isAutoNoChange && effectiveMcpDecls.length > 0) {
-      const resolvedMcpConfigs = resolveExternalMcpConfigs({
-        declarations: effectiveMcpDecls,
-        runtimeEnv: process.env,
-        allowLoopbackHttp: allowManifestCustomBaseUrl,
-        scrubber,
-      });
-      if (resolvedMcpConfigs.length > 0) {
+    if (!isAutoNoChange && (effectiveMcpDecls.length > 0 || webEnabled)) {
+      if (webEnabled) {
+        assertWebSandboxPosture({
+          manifest,
+          repositoryRoot: repoRoot,
+          relativeTaskpackPath,
+          policyProfile: 'local',
+          hostPolicy,
+          env: process.env,
+        });
+        const nonWebManifestSecretEnvs = collectManifestSecretEnvNames({
+          ...manifest,
+          spec: { ...manifest.spec, web: undefined },
+        });
+        const protectedCredentialEnvs = new Set<string>([
+          ...Object.values(STANDARD_PI_PROVIDER_ENV),
+          ...(activeCandidate !== undefined
+            ? [
+                activeCandidate.providerEnvName,
+                ...(activeCandidate.sourceTokenEnvName !== undefined ? [activeCandidate.sourceTokenEnvName] : []),
+              ]
+            : []),
+          ...roleProviderEnvNames,
+          ...(manifest.spec.roles?.map(role => resolveDefaultProviderTokenEnv(role.provider, { env: process.env })) ?? []),
+          'LOOPWRIGHT_GATE_SIGNING_SECRET',
+          'LOOPWRIGHT_PUBLICATION_SIGNING_SECRET',
+          'LOOPWRIGHT_PUBLICATION_AUTH_TOKEN',
+          DEFAULT_LOCAL_COMMAND_GATE_ENV,
+          // Local CLI runs only bind the single local command gate using DEFAULT_LOCAL_COMMAND_GATE_ENV (listed above).
+          ...collectHostCredentialEnvNames({
+            credentialEnvMap: buildBindings(activeCandidate).credentialEnvMap,
+            gateEndpoints: [],
+          }),
+          ...nonWebManifestSecretEnvs,
+          ...collectMcpReferencedEnvNames(effectiveMcpDecls),
+        ]);
+        for (const webEnv of webReferencedEnvs) {
+          if (protectedCredentialEnvs.has(webEnv)) {
+            throw new TaskpackError(
+              'TASKPACK_HOST_BINDING_INVALID',
+              `spec.web.search.apiKeyEnv "${webEnv}" conflicts with host credential binding`,
+              '/spec/web/search/apiKeyEnv',
+            );
+          }
+        }
+      }
+      const resolvedMcpConfigs = effectiveMcpDecls.length > 0
+        ? resolveExternalMcpConfigs({
+            declarations: effectiveMcpDecls,
+            runtimeEnv: process.env,
+            allowLoopbackHttp: allowManifestCustomBaseUrl,
+            scrubber,
+          })
+        : [];
+      const inProcessServers: InProcessMcpServer[] = [];
+      if (webEnabled && manifest.spec.web !== undefined) {
+        inProcessServers.push(createWebMcpServer({
+          config: manifest.spec.web,
+          runtimeEnv: process.env,
+          scrub: text => scrubber.scrub(text),
+          usageReceiptPath: join(realRunRoot, `.lw-web-usage-${runId}.json`),
+        }));
+      }
+      if (resolvedMcpConfigs.length > 0 || inProcessServers.length > 0) {
         mcpRegistry = await HostMcpRegistry.connect(resolvedMcpConfigs, {
+          inProcessServers,
           untrustedRoots: [repoRoot],
           trustedPathEnv: process.env['PATH'],
           scrub: text => scrubber.scrub(text),
@@ -1521,6 +1590,60 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
       caughtSignal: getSignal(),
     }));
 
+    if (
+      caughtSignal === null
+      && manifest.spec.upstreams.some(u => u.kind === 'git-file' || u.kind === 'http-page')
+      && (cycleSummary.status === 'completed' || cycleSummary.status === 'no_change')
+    ) {
+      await withSignalAbort(async (signal) => {
+        try {
+          const snapResult = await new Promise<Awaited<ReturnType<typeof discoverTaskpackUpstreamsV2>>>((resolveSnap, rejectSnap) => {
+            if (signal.aborted) {
+              rejectSnap(new Error('Aborted by signal'));
+              return;
+            }
+            const onAbort = () => rejectSnap(new Error('Aborted by signal'));
+            signal.addEventListener('abort', onAbort, { once: true });
+            discoverTaskpackUpstreamsV2(manifest, {
+              repositoryRoot: repoRoot,
+              writeObservedSnapshots: true,
+              scrubber,
+              env: process.env,
+            }).then(
+              result => {
+                signal.removeEventListener('abort', onAbort);
+                resolveSnap(result);
+              },
+              err => {
+                signal.removeEventListener('abort', onAbort);
+                rejectSnap(err);
+              },
+            );
+          });
+          const failedObserved = snapResult.records.filter(record => record.status === 'failed');
+          if (failedObserved.length > 0) {
+            const detail = scrubber.scrub(
+              failedObserved.map(record => `${record.upstreamId}: ${record.reason ?? 'upstream discovery failed during snapshot refresh'}`).join('; '),
+            );
+            await emit(
+              'diagnostic',
+              { version: 1, code: 'UPSTREAM_SNAPSHOT_FETCH_FAILED', message: detail },
+              `UPSTREAM_SNAPSHOT_FETCH_FAILED: ${detail}`,
+            );
+          }
+        } catch (err) {
+          const isAbort = signal.aborted || (err instanceof Error && err.message === 'Aborted by signal');
+          const code = isAbort ? 'UPSTREAM_SNAPSHOT_ABORTED' : 'UPSTREAM_SNAPSHOT_WRITE_FAILED';
+          const detail = scrubber.scrub(err instanceof Error ? err.message : String(err));
+          await emit(
+            'diagnostic',
+            { version: 1, code, message: detail },
+            `${code}: ${detail}`,
+          );
+        }
+      });
+    }
+
     const firstRole = writtenTaskpack.config.spec.task.spec.roles[0];
     const primaryModel: ReportModelInfo | null = firstRole
       ? { provider: firstRole.provider, model: firstRole.model, thinking: firstRole.thinking }
@@ -1561,290 +1684,6 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
     if (preflightResult?.checkStagedDir && preflightResult.checkStagedDir !== preflightResult.stagedDir) {
       await removeStagedDirSafely(preflightResult.checkStagedDir);
     }
-  }
-}
-async function registerRunnerConfigSecrets(
-  configPath: string,
-  scrubber: SecretScrubber,
-  env: Readonly<Record<string, string | undefined>>,
-  options: {
-    readonly maxConfigBytes: number;
-    readonly assertNoSymlinkAncestors: (
-      targetPath: string,
-      opts?: { readonly checkLeaf?: boolean; readonly code?: 'CONFIG_INVALID'; readonly diagPath?: string },
-    ) => Promise<void>;
-    readonly scalarEnvFields: readonly string[];
-    readonly listEnvFields: readonly string[];
-  },
-): Promise<void> {
-  try {
-    await options.assertNoSymlinkAncestors(configPath, {
-      checkLeaf: true,
-      code: 'CONFIG_INVALID',
-      diagPath: '/',
-    });
-    const rawBytes = await readBoundedRegularFile(configPath, options.maxConfigBytes, () => {
-      throw new Error('UNBOUNDED');
-    });
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes);
-    const registerEnvName = (envName: string | undefined): void => {
-      if (envName !== undefined && Object.hasOwn(env, envName)) {
-        const val = env[envName];
-        if (typeof val === 'string' && val.length > 0) scrubber.register(val);
-      }
-    };
-    const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const scalarPattern = options.scalarEnvFields.map(escapeRegExp).join('|');
-    const listPattern = options.listEnvFields.map(escapeRegExp).join('|');
-    // Best-effort fallback extraction before YAML parsing so malformed YAML diagnostics stay scrubbed.
-    for (const match of text.matchAll(/\benv:([A-Z][A-Z0-9_]{0,127})\b/g)) {
-      registerEnvName(match[1]);
-    }
-    if (scalarPattern.length > 0) {
-      const scalarRe = new RegExp(`['"]?(?:${scalarPattern})['"]?\\s*:\\s*['"]?(?:env:)?([A-Z][A-Z0-9_]{0,127})['"]?`, 'g');
-      for (const match of text.matchAll(scalarRe)) {
-        registerEnvName(match[1]);
-      }
-    }
-    if (listPattern.length > 0) {
-      const flowListRe = new RegExp(`['"]?(?:${listPattern})['"]?\\s*:\\s*\\[([^\\]]*)\\]`, 'g');
-      for (const listMatch of text.matchAll(flowListRe)) {
-        for (const item of listMatch[1]!.matchAll(/\b(?:env:)?([A-Z][A-Z0-9_]{0,127})\b/g)) {
-          registerEnvName(item[1]);
-        }
-      }
-      const blockListRe = new RegExp(`['"]?(?:${listPattern})['"]?\\s*:\\s*\\n((?:[ \\t]+-[ \\t]+[^\\n]+\\n?)+)`, 'g');
-      for (const blockListMatch of text.matchAll(blockListRe)) {
-        for (const item of blockListMatch[1]!.matchAll(/^[ \t]+-[ \t]+['"]?(?:env:)?([A-Z][A-Z0-9_]{0,127})['"]?/gm)) {
-          registerEnvName(item[1]);
-        }
-      }
-    }
-    const parsed = parseYamlDocument(text);
-    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const rec = parsed as Record<string, unknown>;
-      for (const field of options.scalarEnvFields) {
-        const ref = Object.hasOwn(rec, field) ? rec[field] : undefined;
-        if (typeof ref === 'string') {
-          registerEnvName(ref.startsWith('env:') ? ref.slice(4) : ref);
-        }
-      }
-      for (const listField of options.listEnvFields) {
-        const list = Object.hasOwn(rec, listField) ? rec[listField] : undefined;
-        if (Array.isArray(list)) {
-          for (const item of list) {
-            if (typeof item === 'string') {
-              registerEnvName(item.startsWith('env:') ? item.slice(4) : item);
-            }
-          }
-        }
-      }
-    }
-  } catch {
-    // Best-effort pre-registration before strict config validation runs.
-  }
-}
-
-function scrubSettlement(summary: WorkerJobSettlementSummary, scrubber: SecretScrubber): WorkerJobSettlementSummary {
-  return {
-    ...summary,
-    jobId: scrubber.scrub(summary.jobId),
-    operationId: scrubber.scrub(summary.operationId),
-  };
-}
-
-async function runRunnerCommand(args: Arguments, emit: EmitFn): Promise<number> {
-  const get = (key: string) => args.values.get(key)!;
-  const configPath = resolve(get('config'));
-  const scrubber = createCliScrubber();
-
-  const {
-    assertNoSymlinkAncestors,
-    MAX_RUNNER_CONFIG_BYTES,
-    RUNNER_SECRET_ENV_FIELDS,
-    RUNNER_SECRET_ENV_LIST_FIELDS,
-    loadRelayConfig,
-    loadWorkerConfig,
-    startRelayServer,
-    runHardwareWorker,
-    HardwareRunnerError,
-    isRunnerTeardownError,
-    isRunnerTransportError,
-  } = await import('@loopwright/hardware-runner');
-  await registerRunnerConfigSecrets(configPath, scrubber, process.env, {
-    maxConfigBytes: MAX_RUNNER_CONFIG_BYTES,
-    assertNoSymlinkAncestors,
-    scalarEnvFields: RUNNER_SECRET_ENV_FIELDS,
-    listEnvFields: RUNNER_SECRET_ENV_LIST_FIELDS,
-  });
-
-  try {
-    if (args.runnerAction === 'relay') {
-      const config = await loadRelayConfig(configPath, { env: process.env });
-      scrubber.register(config.controllerSigningSecret);
-      if (config.controllerAuthToken !== undefined) scrubber.register(config.controllerAuthToken);
-      for (const token of config.workerTokens) scrubber.register(token);
-
-      const handle = await startRelayServer(config);
-      let caughtSignal: 'SIGINT' | 'SIGTERM' | null = null;
-      let resolveSignal!: (sig: 'SIGINT' | 'SIGTERM') => void;
-      const signalPromise = new Promise<'SIGINT' | 'SIGTERM'>(resolveSig => {
-        resolveSignal = resolveSig;
-      });
-      const onSigint = () => {
-        if (caughtSignal === null) {
-          caughtSignal = 'SIGINT';
-          resolveSignal('SIGINT');
-        }
-      };
-      const onSigterm = () => {
-        if (caughtSignal === null) {
-          caughtSignal = 'SIGTERM';
-          resolveSignal('SIGTERM');
-        }
-      };
-      process.on('SIGINT', onSigint);
-      process.on('SIGTERM', onSigterm);
-      try {
-        await emit(
-          'status',
-          {
-            role: 'relay',
-            host: handle.host,
-            port: handle.port,
-            url: handle.url,
-            relayBootId: handle.relayBootId,
-          },
-          `listening: ${handle.url}`,
-        );
-        caughtSignal = await signalPromise;
-      } finally {
-        try {
-          await handle.close();
-        } finally {
-          process.off('SIGINT', onSigint);
-          process.off('SIGTERM', onSigterm);
-        }
-      }
-      return caughtSignal === 'SIGTERM' ? 143 : 130;
-    }
-
-    const config = await loadWorkerConfig(configPath, { env: process.env });
-    scrubber.register(config.workerToken);
-
-    const shutdownController = new AbortController();
-    const preemptController = new AbortController();
-    let caughtSignal: 'SIGINT' | 'SIGTERM' | null = null;
-    let sawUnknownSettlement = false;
-    let sawFencedSettlement = false;
-    const onSigint = () => {
-      caughtSignal ??= 'SIGINT';
-      shutdownController.abort();
-    };
-    const onSigterm = () => {
-      caughtSignal ??= 'SIGTERM';
-      preemptController.abort();
-    };
-    process.on('SIGINT', onSigint);
-    process.on('SIGTERM', onSigterm);
-
-    const settlements: WorkerJobSettlementSummary[] = [];
-    let workerResult: RunHardwareWorkerResult;
-    try {
-      workerResult = await runHardwareWorker({
-        config,
-        once: args.flags.has('once'),
-        signal: shutdownController.signal,
-        preemptSignal: preemptController.signal,
-        registerProcessSignalHandlers: false,
-        onJobSettled: summary => {
-          if (summary.outcome === 'unknown' || summary.acknowledgment === 'unknown') {
-            sawUnknownSettlement = true;
-          }
-          if (summary.outcome === 'fenced' || summary.acknowledgment === 'fenced') {
-            sawFencedSettlement = true;
-          }
-          if (settlements.length >= 64) settlements.shift();
-          settlements.push(scrubSettlement(summary, scrubber));
-        },
-      });
-    } finally {
-      process.off('SIGINT', onSigint);
-      process.off('SIGTERM', onSigterm);
-    }
-
-    const lastSettlement = workerResult.lastSettlement !== null
-      ? scrubSettlement(workerResult.lastSettlement, scrubber)
-      : null;
-    const safeWorkerId = scrubber.scrub(config.workerId);
-    await emit(
-      'status',
-      {
-        role: 'worker',
-        workerId: safeWorkerId,
-        exitReason: workerResult.exitReason,
-        polls: workerResult.polls,
-        jobsProcessed: workerResult.jobsProcessed,
-        lastSettlement,
-        settlements,
-      },
-      `worker ${safeWorkerId}: ${workerResult.exitReason} (jobsProcessed=${workerResult.jobsProcessed})`,
-    );
-
-    if (
-      sawUnknownSettlement
-      || (
-        workerResult.lastSettlement !== null
-        && (
-          workerResult.lastSettlement.outcome === 'unknown'
-          || workerResult.lastSettlement.acknowledgment === 'unknown'
-        )
-      )
-    ) {
-      return 8;
-    }
-    if (
-      sawFencedSettlement
-      || (
-        workerResult.lastSettlement !== null
-        && (
-          workerResult.lastSettlement.outcome === 'fenced'
-          || workerResult.lastSettlement.acknowledgment === 'fenced'
-        )
-      )
-    ) {
-      return 7;
-    }
-    if (caughtSignal === 'SIGTERM' || workerResult.exitReason === 'preempted') return 143;
-    if (caughtSignal === 'SIGINT' || workerResult.exitReason === 'aborted') return 130;
-    return 0;
-  } catch (err) {
-    if (err instanceof HardwareRunnerError) {
-      const isTeardown = isRunnerTeardownError(err);
-      const isTransport = isRunnerTransportError(err);
-      let code: string = err.code;
-      if (isTeardown) {
-        code = 'RUNNER_TEARDOWN_FAILED';
-      } else if (isTransport) {
-        code = 'RUNNER_TRANSPORT_ERROR';
-      }
-      const message = scrubber.scrub(err.message);
-      const path = typeof err.path === 'string' && err.path.length > 0 ? scrubber.scrub(err.path) : null;
-      await emit(
-        'diagnostic',
-        { version: 1, code, message, ...(path !== null ? { path } : {}) },
-        `${code}: ${message}`,
-      );
-      return isTeardown || isTransport ? 8 : hardwareRunnerExitCode(err.code);
-    }
-    const rawMessage = err instanceof Error ? err.message : String(err);
-    const message = scrubber.scrub(rawMessage);
-    await emit(
-      'diagnostic',
-      { version: 1, code: 'RUNNER_UNAVAILABLE', message },
-      `RUNNER_UNAVAILABLE: ${message}`,
-    );
-    return 8;
   }
 }
 
@@ -1984,7 +1823,7 @@ async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> 
       await emit(
         'plan',
         payload,
-        scrubber.scrub(`evolve check: ok (${checked.manifest.metadata.name}, target=${checked.targetCellId}, mode=${checked.stageMode})`),
+        scrubber.scrub(`evolve check: ok (${checked.manifest.metadata.name}, target=${checked.targetCellId ?? 'host'}, mode=${checked.stageMode})`),
       );
       return 0;
     }
@@ -2203,14 +2042,30 @@ async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> 
       return 0;
     }
 
-    const { createCliEvolutionEvaluator, createCliEvolutionSupervisorRunner } = await import('./evolve.js');
+    const { createCliEvolutionEvaluator, createCliEvolutionSupervisorRunner, loadBreakoutSeedContext } = await import('./evolve.js');
     const repositoryRoot = resolve(args.values.has('repo') ? get('repo') : process.cwd());
     const allowSyntheticProbe = args.flags.has('allow-synthetic-probe');
+    const allowUnisolatedWeb = args.flags.has('allow-unisolated-web');
     const receiptSigningSecret = resolveSigningSecret();
     const outDir = args.values.has('out') ? resolve(get('out')) : undefined;
     const format = args.values.get('format') as 'dir' | 'oci-layout' | undefined;
-    const evaluator = createCliEvolutionEvaluator({ repositoryRoot, coreScrubber, taskpackScrubber: scrubber });
+    const seedContext = action === 'run' && args.values.has('seed-from')
+      ? await loadBreakoutSeedContext(resolve(get('seed-from')), {
+          coreScrubber,
+          taskpackScrubber: scrubber,
+        })
+      : undefined;
+    const evaluator = createCliEvolutionEvaluator({
+      repositoryRoot,
+      coreScrubber,
+      taskpackScrubber: scrubber,
+      allowUnisolatedWeb,
+      ...(seedContext !== undefined ? { seedContext } : {}),
+    });
 
+    const evolutionHostPolicy: ExecutionHostPolicy | undefined = allowUnisolatedWeb
+      ? { policyProfile: 'local', allowWorkflowWrites: false, allowUnisolatedWeb: true }
+      : undefined;
     const { runResult, exportedBundle, caughtSignal } = await withSignalAbort(async (signal, getSignal) => {
       const supervisorRunner = createCliEvolutionSupervisorRunner({
         coreScrubber,
@@ -2222,6 +2077,7 @@ async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> 
             campaignRoot: resolveStateDir(),
             manifestPath: resolve(get('campaign')),
             repositoryRoot,
+            ...(evolutionHostPolicy !== undefined ? { hostPolicy: evolutionHostPolicy } : {}),
             evaluator,
             supervisorRunner,
             signal,
@@ -2234,6 +2090,7 @@ async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> 
         : await evolution.resumeEvolutionCampaign({
             campaignRoot: resolveCampaignDir(),
             repositoryRoot,
+            ...(evolutionHostPolicy !== undefined ? { hostPolicy: evolutionHostPolicy } : {}),
             evaluator,
             supervisorRunner,
             signal,
@@ -2315,8 +2172,6 @@ async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> 
 
 export async function main(argv: readonly string[]): Promise<number> {
   if (argv.length === 1 && argv[0] === '--help') { await stdout(HELP); return 0; }
-  if (argv.length === 2 && argv[0] === 'runner' && argv[1] === '--help') { await stdout(RUNNER_HELP); return 0; }
-  if (argv.length === 3 && argv[0] === 'runner' && (argv[1] === 'relay' || argv[1] === 'worker') && argv[2] === '--help') { await stdout(RUNNER_HELP); return 0; }
   if (argv.length === 2 && argv[0] === 'evolve' && argv[1] === '--help') { await stdout(EVOLVE_HELP); return 0; }
   if (argv.length === 3 && argv[0] === 'evolve' && (EVOLVE_ACTIONS as readonly string[]).includes(argv[1]!) && argv[2] === '--help') { await stdout(EVOLVE_HELP); return 0; }
   if (argv.length === 1 && argv[0] === '--version') { await stdout(`${CLI_VERSION}\n`); return 0; }
@@ -2399,9 +2254,6 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
     if (args.command === 'suite') {
       return await runSuiteCommand(args, emit);
-    }
-    if (args.command === 'runner') {
-      return await runRunnerCommand(args, emit);
     }
     if (args.command === 'evolve') {
       return await runEvolveCommand(args, emit);

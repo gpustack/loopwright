@@ -47,7 +47,6 @@ export const UNMANAGED_WORKSPACES = Object.freeze([
   'packages/state',
   'packages/memory',
   'packages/taskpack-runner',
-  'packages/hardware-runner',
   'packages/evolution',
 ]);
 

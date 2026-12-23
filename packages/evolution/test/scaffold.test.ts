@@ -19,7 +19,6 @@ const ALLOWED_EVOLUTION_DEPS = new Set([
   '@loopwright/decisions',
   '@loopwright/memory',
   '@loopwright/taskpack',
-  '@loopwright/hardware-runner',
 ]);
 
 test('evolution scaffold: exports package descriptor and verifies built-in node:sqlite STRICT support', () => {

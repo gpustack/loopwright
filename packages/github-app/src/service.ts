@@ -28,7 +28,15 @@ import {
   verifySuiteCommentPullRequest,
 } from './suite-pr-lookup.js';
 import { InstallationTokenBroker, SecretScrubber } from './token-broker.js';
-import { intakeWebhookDelivery, verifyWebhookSignature, WebhookDeliveryStore } from './webhook.js';
+import {
+  fetchPullRequestChangedFiles,
+  intakeWebhookDelivery,
+  validatePullRequestMergedPayload,
+  validateTagPushPayload,
+  validateWorkflowRunCompletedPayload,
+  verifyWebhookSignature,
+  WebhookDeliveryStore,
+} from './webhook.js';
 import { TenantAdmissionQueue } from './tenant-queue.js';
 import {
   GitHubAppError,
@@ -135,6 +143,7 @@ const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const SUPPORTED_WEBHOOK_EVENTS = new Set([
   'issue_comment', 'pull_request_review', 'release', 'schedule', 'workflow_dispatch',
   'repository_dispatch', 'installation', 'installation_repositories',
+  'pull_request', 'push', 'workflow_run',
 ]);
 
 function isClockSample(value: unknown): value is ClockSample {
@@ -1129,6 +1138,9 @@ export async function startGitHubAppControlPlane(options: ControlPlaneOptions): 
     let verifiedPrHeadRef: string | undefined;
     let verifiedPrBaseRef: string | undefined;
     let verifiedScheduleKey: string | undefined;
+    let pullRequestMergeCommitSha: string | undefined;
+    let pullRequestChangedFiles: readonly string[] | undefined;
+    let pullRequestChangedFilesCount: number | undefined;
 
     if (eventName === 'issue_comment' || eventName === 'pull_request_review') {
       const prCheck = await verifySuiteCommentPullRequest({
@@ -1232,13 +1244,101 @@ export async function startGitHubAppControlPlane(options: ControlPlaneOptions): 
           deliveryStore.markDeliveryState(headerDeliveryId, 'succeeded');
           return respond(response, 200, { kind: 'ignored', reason: `release action ${releaseAction} is not published` });
         }
+      } else if (eventName === 'pull_request') {
+        const prCheck = validatePullRequestMergedPayload(payload, repository.fullName);
+        if (!prCheck.ok) {
+          deliveryStore.markDeliveryState(headerDeliveryId, 'succeeded');
+          if (prCheck.kind === 'cross_fork' || prCheck.kind === 'repository_mismatch') {
+            return respond(response, 400, {
+              error: { code: 'TASKPACK_SCOPE_VIOLATION', reason: prCheck.kind, message: prCheck.reason },
+            });
+          }
+          if (prCheck.kind === 'changed_files_exceeded' || prCheck.kind === 'invalid_payload') {
+            return respond(response, 400, {
+              error: { code: 'ACTION_INPUT_INVALID', reason: prCheck.kind, message: prCheck.reason },
+            });
+          }
+          return respond(response, 200, { kind: 'ignored', reason: prCheck.reason });
+        }
+        pullRequestMergeCommitSha = prCheck.mergeCommitSha;
+        pullRequestChangedFilesCount = prCheck.changedFilesCount ?? undefined;
+        const anyDomainNeedsPaths = suite.domains.some(dom => (
+          dom.enabled && (dom.manifest.spec.triggers.events ?? []).some(
+            m => m.on === 'pull_request.merged' && m.where?.paths !== undefined,
+          )
+        ));
+        if (
+          prCheck.prNumber !== null
+          && (anyDomainNeedsPaths || options.apiBaseUrl !== undefined || options.tokenBroker !== undefined || options.fetchImpl !== undefined)
+        ) {
+          let prToken: string | undefined;
+          try {
+            prToken = await mintReadOnlyToken();
+          } catch (error) {
+            const detail = scrubber.scrub(error instanceof Error ? error.message : String(error));
+            deliveryStore.markDeliveryState(headerDeliveryId, 'failed', 'ACTION_INPUT_INVALID');
+            return respond(response, 502, {
+              error: { code: 'ACTION_INPUT_INVALID', reason: 'pull_request_files_lookup_failed', message: detail },
+            });
+          }
+          const filesRes = await fetchPullRequestChangedFiles({
+            repositoryFullName: repository.fullName,
+            prNumber: prCheck.prNumber,
+            apiBaseUrl: effectiveApiBaseUrl,
+            githubToken: prToken,
+            expectedChangedFilesCount: prCheck.changedFilesCount,
+            fetchImpl,
+            scrubber,
+          });
+          if (!filesRes.ok) {
+            if (filesRes.kind === 'lookup_failed') {
+              deliveryStore.markDeliveryState(headerDeliveryId, 'failed', 'ACTION_INPUT_INVALID');
+              return respond(response, 502, {
+                error: { code: 'ACTION_INPUT_INVALID', reason: filesRes.reason, message: filesRes.detail },
+              });
+            }
+            deliveryStore.markDeliveryState(headerDeliveryId, 'succeeded');
+            return respond(response, 400, {
+              error: { code: 'ACTION_INPUT_INVALID', reason: filesRes.reason, message: filesRes.detail },
+            });
+          }
+          pullRequestChangedFiles = filesRes.files;
+          pullRequestChangedFilesCount = filesRes.totalCount;
+        }
+      } else if (eventName === 'push') {
+        const tagCheck = validateTagPushPayload(payload);
+        if (!tagCheck.ok) {
+          deliveryStore.markDeliveryState(headerDeliveryId, 'succeeded');
+          return respond(response, 200, { kind: 'ignored', reason: tagCheck.reason });
+        }
+      } else if (eventName === 'workflow_run') {
+        const wrCheck = validateWorkflowRunCompletedPayload(payload, repository.fullName);
+        if (!wrCheck.ok) {
+          deliveryStore.markDeliveryState(headerDeliveryId, 'succeeded');
+          if (wrCheck.kind === 'cross_fork' || wrCheck.kind === 'repository_mismatch') {
+            return respond(response, 400, {
+              error: { code: 'TASKPACK_SCOPE_VIOLATION', reason: wrCheck.kind, message: wrCheck.reason },
+            });
+          }
+          return respond(response, 200, { kind: 'ignored', reason: wrCheck.reason });
+        }
       }
       verifiedScheduleKey = eventName === 'schedule' && typeof payload['schedule'] === 'string' && payload['schedule'].length > 0
         ? payload['schedule']
         : undefined;
       matchedDomains = suite.domains.filter(dom => {
         if (!dom.enabled) return false;
-        if (!isGitHubTriggerDeclared(dom.manifest.spec.triggers, { eventName })) return false;
+        if (
+          !isGitHubTriggerDeclared(dom.manifest.spec.triggers, {
+            eventName,
+            payload,
+            repositoryFullName: repository.fullName,
+            ...(pullRequestChangedFiles !== undefined ? { changedFiles: pullRequestChangedFiles } : {}),
+            ...(pullRequestChangedFilesCount !== undefined ? { changedFilesCount: pullRequestChangedFilesCount } : {}),
+          })
+        ) {
+          return false;
+        }
         if (eventName === 'schedule') {
           return verifiedScheduleKey !== undefined
             ? (dom.schedules !== undefined && dom.schedules.includes(verifiedScheduleKey))
@@ -1259,6 +1359,10 @@ export async function startGitHubAppControlPlane(options: ControlPlaneOptions): 
 
     const baseShaByDomain = new Map<string, string>();
     for (const domain of matchedDomains) {
+      if (eventName === 'pull_request' && pullRequestMergeCommitSha !== undefined) {
+        baseShaByDomain.set(domain.id, pullRequestMergeCommitSha);
+        continue;
+      }
       const baseRes = await resolveTargetBranchBaseSha(domain);
       if (!baseRes.ok) {
         if (baseRes.status === 502) {
@@ -1313,6 +1417,8 @@ export async function startGitHubAppControlPlane(options: ControlPlaneOptions): 
             remoteBaseRevision: true,
             eventName,
             eventPayload: payload,
+            ...(pullRequestChangedFiles !== undefined ? { changedFiles: pullRequestChangedFiles } : {}),
+            ...(pullRequestChangedFilesCount !== undefined ? { changedFilesCount: pullRequestChangedFilesCount } : {}),
             schedule: verifiedScheduleKey,
             ...(shaGroup.length === 1
               ? { domain: shaGroup[0]!.id }
@@ -1635,11 +1741,105 @@ export async function startGitHubAppControlPlane(options: ControlPlaneOptions): 
           reason: 'control plane has no pinned taskpack manifest to authorize actionable triggers',
         });
       }
+      // Fail closed when tenant attribution is absent BEFORE validating pull_request or
+      // workflow_run payloads so expectedRepository is always an authenticated non-null string.
+      const tenant = outcome.tenant;
+      if (tenant === null) {
+        if (deliveryStore.getDelivery(headerDeliveryId) !== undefined) {
+          deliveryStore.markDeliveryState(headerDeliveryId, 'succeeded');
+        }
+        return respond(response, 400, {
+          error: { code: 'TENANT_IDENTITY_INVALID', message: 'accepted webhook without tenant attribution' },
+        });
+      }
       // Enforce manifest spec.triggers eligibility strictly BEFORE admitting into the tenant queue.
+      let parsedSinglePayload: Record<string, unknown> | undefined;
+      if (outcome.eventName === 'pull_request' || outcome.eventName === 'push' || outcome.eventName === 'workflow_run') {
+        try {
+          const parsedRaw: unknown = JSON.parse(raw.bytes.toString('utf8'));
+          if (isPlainRecord(parsedRaw)) parsedSinglePayload = parsedRaw;
+        } catch {
+          parsedSinglePayload = undefined;
+        }
+      }
+      let singleChangedFiles: readonly string[] | undefined;
+      let singleChangedFilesCount: number | undefined;
+      let eventBaseRevision: string | undefined;
+      if (outcome.eventName === 'pull_request' && parsedSinglePayload !== undefined) {
+        const prCheck = validatePullRequestMergedPayload(parsedSinglePayload, tenant.repositoryFullName);
+        if (!prCheck.ok) {
+          if (deliveryStore.getDelivery(headerDeliveryId) !== undefined) {
+            deliveryStore.markDeliveryState(headerDeliveryId, 'succeeded');
+          }
+          return respond(response, 200, { kind: 'ignored', reason: prCheck.reason });
+        }
+        eventBaseRevision = prCheck.mergeCommitSha;
+        singleChangedFilesCount = prCheck.changedFilesCount ?? undefined;
+        const manifestNeedsPaths = (options.manifest.spec.triggers.events ?? []).some(
+          m => m.on === 'pull_request.merged' && m.where?.paths !== undefined,
+        );
+        if (
+          prCheck.prNumber !== null
+          && (manifestNeedsPaths || options.apiBaseUrl !== undefined || options.tokenBroker !== undefined || options.fetchImpl !== undefined)
+        ) {
+          let prToken: string | undefined;
+          if (options.tokenBroker !== undefined) {
+            try {
+              const grant = await options.tokenBroker.mint(tenant, 'read_only');
+              scrubber.register(grant.token);
+              prToken = grant.token;
+            } catch (error) {
+              const detail = scrubber.scrub(error instanceof Error ? error.message : String(error));
+              deliveryStore.markDeliveryState(headerDeliveryId, 'failed', 'ACTION_INPUT_INVALID');
+              return respond(response, 502, {
+                error: { code: 'ACTION_INPUT_INVALID', reason: 'pull_request_files_lookup_failed', message: detail },
+              });
+            }
+          }
+          const filesRes = await fetchPullRequestChangedFiles({
+            repositoryFullName: tenant.repositoryFullName,
+            prNumber: prCheck.prNumber,
+            apiBaseUrl: effectiveApiBaseUrl,
+            githubToken: prToken,
+            expectedChangedFilesCount: prCheck.changedFilesCount,
+            fetchImpl,
+            scrubber,
+          });
+          if (!filesRes.ok) {
+            if (filesRes.kind === 'lookup_failed') {
+              deliveryStore.markDeliveryState(headerDeliveryId, 'failed', 'ACTION_INPUT_INVALID');
+              return respond(response, 502, {
+                error: { code: 'ACTION_INPUT_INVALID', reason: filesRes.reason, message: filesRes.detail },
+              });
+            }
+            deliveryStore.markDeliveryState(headerDeliveryId, 'succeeded');
+            return respond(response, 400, {
+              error: { code: 'ACTION_INPUT_INVALID', reason: filesRes.reason, message: filesRes.detail },
+            });
+          }
+          singleChangedFiles = filesRes.files;
+          singleChangedFilesCount = filesRes.totalCount;
+        }
+      } else if (outcome.eventName === 'push' && parsedSinglePayload !== undefined) {
+        const tagCheck = validateTagPushPayload(parsedSinglePayload);
+        if (tagCheck.ok && tagCheck.afterSha !== null) {
+          eventBaseRevision = tagCheck.afterSha;
+        }
+      } else if (outcome.eventName === 'workflow_run' && parsedSinglePayload !== undefined) {
+        const wrCheck = validateWorkflowRunCompletedPayload(parsedSinglePayload, tenant.repositoryFullName);
+        if (wrCheck.ok) {
+          eventBaseRevision = options.baseRevision ?? wrCheck.headSha;
+        }
+      }
+
       if (
         !isGitHubTriggerDeclared(options.manifest.spec.triggers, {
           eventName: outcome.eventName,
           commentCommand: outcome.command?.command,
+          ...(parsedSinglePayload !== undefined ? { payload: parsedSinglePayload } : {}),
+          repositoryFullName: tenant.repositoryFullName,
+          ...(singleChangedFiles !== undefined ? { changedFiles: singleChangedFiles } : {}),
+          ...(singleChangedFilesCount !== undefined ? { changedFilesCount: singleChangedFilesCount } : {}),
         })
       ) {
         if (deliveryStore.getDelivery(headerDeliveryId) !== undefined) {
@@ -1652,8 +1852,6 @@ export async function startGitHubAppControlPlane(options: ControlPlaneOptions): 
         });
       }
       // Accepted (including failed-redelivery retries): enqueue the actionable trigger for the tenant.
-      const tenant = outcome.tenant;
-      if (tenant === null) return respond(response, 400, { error: { code: 'TENANT_IDENTITY_INVALID', message: 'accepted webhook without tenant attribution' } });
       const kind = outcome.action === 'revise' ? 'revise' : outcome.action === 'status' ? 'status' : 'discover';
       const entry = outcome.entry;
       if (WEBHOOK_DELIVERY_ID_TEST.test(entry.deliveryId)) deliveryStore.markDeliveryState(entry.deliveryId, 'processing');
@@ -1662,7 +1860,7 @@ export async function startGitHubAppControlPlane(options: ControlPlaneOptions): 
         const reviseBinding = kind === 'revise' ? readReviseBinding(raw.bytes) : null;
         const enqueued = queue.enqueue(tenant, {
           kind,
-          baseRevision: options.baseRevision ?? entry.payloadDigest.slice(0, 12),
+          baseRevision: eventBaseRevision ?? options.baseRevision ?? entry.payloadDigest.slice(0, 12),
           deliveryId: entry.deliveryId,
           payloadDigest: entry.payloadDigest,
           ...(kind === 'revise'

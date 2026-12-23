@@ -3,16 +3,19 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createConnection } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { createWebMcpServer, HostMcpRegistry } from '@loopwright/agent-pi/mcp';
+import type { GuardedDnsLookupFn } from '@loopwright/agent-pi/web';
 import { loadTrustedConfiguration, stepNext, stepSubmit } from '@loopwright/controller';
 import { loadMemoryStore } from '@loopwright/memory';
 import {
   assertDeletedPathsAbsent,
   buildCommandScriptInvocation,
+  buildDefaultAuthorPrompt,
   BWRAP_LOOPBACK_UP_SCRIPT,
   collectPositiveRuntimeToolReadRoots,
   compileDeclarativeTaskpack,
@@ -21,6 +24,7 @@ import {
   DARWIN_COMMAND_POSITIVE_READ_ROOTS,
   DEFAULT_HOST_BUDGETS,
   DEFAULT_LOCAL_COMMAND_GATE_ENV,
+  discoverTaskpackUpstreamsV2,
   executeTurnkeyCycle,
   finalizeLocalTurnkeyMemory,
   LANDLOCK_BOOTSTRAP_SCRIPT,
@@ -29,6 +33,7 @@ import {
   MAX_HELPER_CONNECTIONS,
   openStagedTaskpackStepGate,
   parseAllowedHostMounts,
+  runTurnkeyTaskpack,
   SANITIZED_READ_ONLY_GIT_CONFIG,
   SecretScrubber,
   serializePrettyYaml,
@@ -42,6 +47,7 @@ import {
   validateTaskpackV2Manifest,
   type WrittenCompiledTaskpack,
 } from '../src/index.js';
+import { assertWebSandboxPosture } from '../src/turnkey.js';
 
 function initGitRepo(repoRoot: string): string {
   spawnSync('git', ['init', '-b', 'main'], { cwd: repoRoot, stdio: 'ignore' });
@@ -1775,6 +1781,865 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({
       }
     } finally {
       await rm(ungrantedHomeSiblingDir, { recursive: true, force: true }).catch(() => undefined);
+      await removeTreeForceTest(holder);
+    }
+  });
+
+  it('isolates reviewer roles from spec.web unless explicitly opted in and wires web server into stepNext/runTurnkeyTaskpack', async () => {
+    const base = await realpath(tmpdir());
+    const holder = await mkdtemp(join(base, 'lw-tp-web-role-'));
+    const repoRoot = join(holder, 'repo');
+    const runRoot = join(holder, 'runs');
+    try {
+      await mkdir(join(repoRoot, '.loopwright'), { recursive: true });
+      await mkdir(join(repoRoot, 'src'), { recursive: true });
+      await writeFile(join(repoRoot, 'src', 'app.txt'), 'v1\n', 'utf8');
+      await writeFile(
+        join(repoRoot, '.loopwright', 'taskpack.yaml'),
+        serializePrettyYaml({
+          apiVersion: 'loopwright.dev/v1alpha1',
+          kind: 'Taskpack',
+          metadata: { name: 'web-role-isolation' },
+          spec: {
+            goal: { candidate: 'Update app.txt.', noChange: 'Confirm no change.' },
+            scope: { writable: ['src/**'], protected: [] },
+            models: [{ provider: 'openai', id: 'gpt-4o-mini', thinking: 'off', apiKeyEnv: 'OPENAI_API_KEY' }],
+            web: {
+              fetch: {
+                enabled: true,
+                allowedDomains: ['docs.example.com'],
+                maxBytes: 32_768,
+                maxCallsPerRun: 2,
+                timeoutSeconds: 5,
+              },
+            },
+            roles: [
+              { id: 'author', purpose: 'task', provider: 'openai', model: 'gpt-4o-mini', thinking: 'off', tools: ['read', 'write'] },
+              { id: 'reviewer', purpose: 'review', provider: 'openai', model: 'gpt-4o-mini', thinking: 'off', tools: ['read'] },
+              { id: 'opted-reviewer', purpose: 'review', provider: 'openai', model: 'gpt-4o-mini', thinking: 'off', tools: ['read'], mcpServers: ['web'] },
+            ],
+            steps: [
+              { id: 'author-step', kind: 'agent', role: 'author', dependsOn: [] },
+              { id: 'review-step', kind: 'agent', role: 'reviewer', dependsOn: ['author-step'] },
+              { id: 'opted-review-step', kind: 'agent', role: 'opted-reviewer', dependsOn: ['review-step'] },
+              { id: 'check-scope', kind: 'check', check: 'scope-ok', dependsOn: ['opted-review-step'] },
+            ],
+            verification: {
+              localChecks: [{ id: 'scope-ok', implementation: 'scope.v1' }],
+              externalGates: [],
+            },
+            publication: { mode: 'disabled' },
+            memory: { directory: '.loopwright/memory', apply: 'disabled', onNoModelBudget: 'skip' },
+          },
+        }),
+        'utf8',
+      );
+      const headSha = initGitRepo(repoRoot);
+
+      const staged = await stageTaskpackForStep({
+        taskpackPath: '.loopwright/taskpack.yaml',
+        repositoryRoot: repoRoot,
+        runRoot,
+        runId: 'run-web-roles-1',
+        policyProfile: 'local',
+        runtimeEnv: { OPENAI_API_KEY: 'test-openai-key' },
+      });
+      assert.deepEqual(staged.roleMcpServers?.['author'], ['web']);
+      assert.deepEqual(staged.roleMcpServers?.['reviewer'], []);
+      assert.deepEqual(staged.roleMcpServers?.['opted-reviewer'], ['web']);
+      assert.deepEqual(staged.mcpServers, [{ id: 'web', transport: 'http', toolNames: ['mcp__web__fetch'] }]);
+
+      const gateHandle = await openStagedTaskpackStepGate({
+        runRoot,
+        runId: 'run-web-roles-1',
+        runtimeEnv: { OPENAI_API_KEY: 'test-openai-key' },
+      });
+      assert.ok(gateHandle !== null);
+      try {
+        const loadedCfg = await loadTrustedConfiguration({
+          configPath: staged.configPath,
+          registryPath: staged.registryPath,
+          registrySha256: staged.registrySha256,
+          untrustedRoots: [repoRoot],
+        });
+        assert.equal(loadedCfg.ok, true);
+        if (!loadedCfg.ok) return;
+
+        // 1. Author step receives web
+        const step1 = await stepNext(
+          {
+            configuration: loadedCfg.value,
+            repository: repoRoot,
+            runRoot,
+            runId: 'run-web-roles-1',
+            policyProfile: gateHandle.policyProfile,
+            environment: gateHandle.environment,
+          },
+          gateHandle.ports,
+        );
+        assert.equal(step1.ok, true);
+        if (!step1.ok || step1.value.kind !== 'step') throw new Error('expected step 1');
+        assert.equal(step1.value.roleId, 'author');
+        assert.deepEqual(step1.value.allowedMcpServers, ['web']);
+        assert.deepEqual(step1.value.mcpServers, [{ id: 'web', transport: 'http', toolNames: ['mcp__web__fetch'] }]);
+
+        await writeFile(join(step1.value.candidateDir, 'src', 'app.txt'), 'v2\n', 'utf8');
+        const sub1 = await stepSubmit(
+          {
+            runRoot,
+            runId: 'run-web-roles-1',
+            leaseToken: step1.value.leaseToken,
+            status: 'completed',
+            reason: 'author done',
+            environment: gateHandle.environment,
+          },
+          gateHandle.ports,
+        );
+        assert.equal(sub1.ok, true);
+        if (!sub1.ok || sub1.value.kind !== 'step') throw new Error('expected step 2');
+
+        // 2. Default reviewer excludes web
+        assert.equal(sub1.value.roleId, 'reviewer');
+        assert.deepEqual(sub1.value.allowedMcpServers, []);
+        assert.deepEqual(sub1.value.mcpServers, []);
+
+        const sub2 = await stepSubmit(
+          {
+            runRoot,
+            runId: 'run-web-roles-1',
+            leaseToken: sub1.value.leaseToken,
+            verdict: { verdict: 'pass', summary: 'looks good', findings: [] },
+            environment: gateHandle.environment,
+          },
+          gateHandle.ports,
+        );
+        assert.equal(sub2.ok, true);
+        if (!sub2.ok || sub2.value.kind !== 'step') throw new Error('expected step 3');
+
+        // 3. Opt-in reviewer explicitly declaring mcpServers: ['web'] receives web
+        assert.equal(sub2.value.roleId, 'opted-reviewer');
+        assert.deepEqual(sub2.value.allowedMcpServers, ['web']);
+        assert.deepEqual(sub2.value.mcpServers, [{ id: 'web', transport: 'http', toolNames: ['mcp__web__fetch'] }]);
+      } finally {
+        await gateHandle.close();
+      }
+
+      // 4. runTurnkeyTaskpack wires HostMcpRegistry (with mcp__web__fetch) and passes allowedMcpServers per role
+      const observedRoles: Array<{ readonly roleId: string; readonly tools: readonly string[]; readonly mcpNames: readonly string[]; readonly allowedMcpServers?: readonly string[] | undefined }> = [];
+      const turnkeyRes = await runTurnkeyTaskpack({
+        taskpackPath: '.loopwright/taskpack.yaml',
+        repositoryRoot: repoRoot,
+        runRoot,
+        runId: 'run-web-turnkey-1',
+        baseRevision: headSha,
+        runtimeEnv: { OPENAI_API_KEY: 'test-openai-key' },
+        probeFetch: async () => new Response(JSON.stringify({ data: [{ id: 'gpt-4o-mini' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+        openHostSessionAdapter: async (host, input, opts) => {
+          const schemaNames = opts?.mcpRegistry?.toolSchemasFor(input.policy.tools, opts.allowedMcpServers).map(s => s.name) ?? [];
+          observedRoles.push({
+            roleId: input.roleId,
+            tools: input.policy.tools,
+            mcpNames: schemaNames,
+            allowedMcpServers: opts?.allowedMcpServers,
+          });
+          // Verify bindRunStore works against the real LocalRunStore
+          opts?.mcpRegistry?.bindRunStore(host.store);
+          return {
+            ok: false,
+            error: {
+              code: 'CANCELLED',
+              path: '',
+              phase: 'preflight',
+              retryable: false,
+              effect: 'none',
+              requestId: null,
+              operationId: null,
+              stateErrorCode: null,
+            },
+          };
+        },
+      });
+      assert.equal(turnkeyRes.kind, 'blocked');
+      assert.equal(observedRoles.length, 1);
+      assert.equal(observedRoles[0]!.roleId, 'author');
+      assert.equal(observedRoles[0]!.tools.includes('mcp__web__fetch'), true);
+      assert.deepEqual(observedRoles[0]!.allowedMcpServers, ['web']);
+      assert.deepEqual(observedRoles[0]!.mcpNames, ['mcp__web__fetch']);
+
+      // 5. #27: runTurnkeyTaskpack fails closed if an injected mcpRegistry omits required spec.web tools
+      const emptyMcpRegistry = await HostMcpRegistry.connect([]);
+      try {
+        await assert.rejects(
+          () => runTurnkeyTaskpack({
+            taskpackPath: '.loopwright/taskpack.yaml',
+            repositoryRoot: repoRoot,
+            runRoot,
+            runId: 'run-web-missing-tool-1',
+            baseRevision: headSha,
+            runtimeEnv: { OPENAI_API_KEY: 'test-openai-key' },
+            mcpRegistry: emptyMcpRegistry,
+            probeFetch: async () => new Response(JSON.stringify({ data: [{ id: 'gpt-4o-mini' }] }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+          }),
+          (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_HOST_BINDING_INVALID',
+        );
+      } finally {
+        await emptyMcpRegistry.close();
+      }
+    } finally {
+      await removeTreeForceTest(holder);
+    }
+  });
+
+  it('enforces C2 direct-dedicated fail-closed guard for spec.web unless dual-key allowUnisolatedWeb is authorized', async () => {
+    const base = await realpath(tmpdir());
+    const holder = await mkdtemp(join(base, 'lw-tp-web-c2-'));
+    const repoRoot = join(holder, 'repo');
+    const runRoot = join(holder, 'runs');
+    try {
+      await mkdir(join(repoRoot, '.loopwright'), { recursive: true });
+      await mkdir(join(repoRoot, 'src'), { recursive: true });
+      await writeFile(join(repoRoot, 'src', 'app.txt'), 'v1\n', 'utf8');
+
+      const writeManifest = async (allowUnisolatedWeb: boolean): Promise<void> => {
+        await writeFile(
+          join(repoRoot, '.loopwright', 'taskpack.yaml'),
+          serializePrettyYaml({
+            apiVersion: 'loopwright.dev/v1alpha1',
+            kind: 'Taskpack',
+            metadata: { name: 'web-c2-guard' },
+            spec: {
+              goal: { candidate: 'Update app.txt.', noChange: 'Confirm no change.' },
+              ...(allowUnisolatedWeb
+                ? { execution: { mode: 'privileged', capabilities: { allowUnisolatedWeb: true } } }
+                : {}),
+              scope: { writable: ['src/**'], protected: [] },
+              models: [{ provider: 'openai', id: 'gpt-4o-mini', thinking: 'off', apiKeyEnv: 'OPENAI_API_KEY' }],
+              web: {
+                fetch: {
+                  enabled: true,
+                  allowedDomains: ['docs.example.com'],
+                },
+              },
+              verification: {
+                localChecks: [{ id: 'scope-ok', implementation: 'scope.v1' }],
+                externalGates: [],
+              },
+              publication: { mode: 'disabled' },
+              memory: { directory: '.loopwright/memory', apply: 'disabled', onNoModelBudget: 'skip' },
+            },
+          }),
+          'utf8',
+        );
+      };
+
+      await writeManifest(false);
+      initGitRepo(repoRoot);
+
+      const unisolatedManifest = validateTaskpackV2Manifest({
+        apiVersion: 'loopwright.dev/v1alpha1',
+        kind: 'Taskpack',
+        metadata: { name: 'web-c2-guard' },
+        spec: {
+          goal: { candidate: 'Update app.txt.', noChange: 'Confirm no change.' },
+          scope: { writable: ['src/**'], protected: [] },
+          web: { fetch: { enabled: true, allowedDomains: ['docs.example.com'] } },
+          verification: {
+            localChecks: [{ id: 'scope-ok', implementation: 'scope.v1' }],
+            externalGates: [],
+          },
+          publication: { mode: 'disabled' },
+          memory: { directory: '.loopwright/memory', apply: 'disabled', onNoModelBudget: 'skip' },
+        },
+      });
+
+      // 1. Fails closed under GitHub-hosted direct-dedicated default when allowUnisolatedWeb is absent
+      assert.throws(
+        () => assertWebSandboxPosture({
+          manifest: unisolatedManifest,
+          repositoryRoot: repoRoot,
+          relativeTaskpackPath: '.loopwright/taskpack.yaml',
+          policyProfile: 'github',
+          hostPolicy: { policyProfile: 'github', allowPrivileged: true, allowUnisolatedWeb: true },
+          env: { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' },
+        }),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'SANDBOX_CAPABILITY_INSUFFICIENT',
+      );
+
+      // 2. stageTaskpackForStep fails closed under direct-dedicated without dual-key unlock
+      await assert.rejects(
+        stageTaskpackForStep({
+          taskpackPath: '.loopwright/taskpack.yaml',
+          repositoryRoot: repoRoot,
+          runRoot,
+          runId: 'run-c2-blocked',
+          policyProfile: 'github',
+          runtimeEnv: { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' },
+        }),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'SANDBOX_CAPABILITY_INSUFFICIENT',
+      );
+
+      // 3. Manifest with allowUnisolatedWeb: true still fails closed if hostPolicy.allowUnisolatedWeb !== true
+      await writeManifest(true);
+      await assert.rejects(
+        stageTaskpackForStep({
+          taskpackPath: '.loopwright/taskpack.yaml',
+          repositoryRoot: repoRoot,
+          runRoot,
+          runId: 'run-c2-one-key',
+          policyProfile: 'github',
+          hostPolicy: { policyProfile: 'github', allowPrivileged: true, allowUnisolatedWeb: false },
+          runtimeEnv: { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' },
+        }),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'TASKPACK_HOST_BINDING_INVALID',
+      );
+
+      // 4. Dual-key allowUnisolatedWeb: true on BOTH manifest AND hostPolicy unlocks staging under direct-dedicated
+      const unlocked = await stageTaskpackForStep({
+        taskpackPath: '.loopwright/taskpack.yaml',
+        repositoryRoot: repoRoot,
+        runRoot,
+        runId: 'run-c2-unlocked',
+        policyProfile: 'github',
+        hostPolicy: { policyProfile: 'github', allowPrivileged: true, allowUnisolatedWeb: true },
+        runtimeEnv: { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' },
+      });
+      assert.deepEqual(unlocked.mcpServers, [{ id: 'web', transport: 'http', toolNames: ['mcp__web__fetch'] }]);
+    } finally {
+      await removeTreeForceTest(holder);
+    }
+  });
+
+  it('S3: rejects allowAgentNetwork (networkMode: allow-outbound) in assertWebSandboxPosture unless dual-key allowUnisolatedWeb is enabled', async () => {
+    const base = await realpath(tmpdir());
+    const holder = await mkdtemp(join(base, 'lw-tp-web-s3-'));
+    const repoRoot = join(holder, 'repo');
+    const runRoot = join(holder, 'runs');
+    try {
+      await mkdir(join(repoRoot, '.loopwright'), { recursive: true });
+      await mkdir(join(repoRoot, 'src'), { recursive: true });
+      await writeFile(join(repoRoot, 'src', 'app.txt'), 'v1\n', 'utf8');
+
+      const writeS3Manifest = async (allowUnisolatedWeb: boolean): Promise<void> => {
+        await writeFile(
+          join(repoRoot, '.loopwright', 'taskpack.yaml'),
+          serializePrettyYaml({
+            apiVersion: 'loopwright.dev/v1alpha1',
+            kind: 'Taskpack',
+            metadata: { name: 'web-s3-outbound-guard' },
+            spec: {
+              goal: { candidate: 'Update app.txt.', noChange: 'Confirm no change.' },
+              execution: {
+                mode: 'privileged',
+                capabilities: {
+                  allowAgentNetwork: true,
+                  ...(allowUnisolatedWeb ? { allowUnisolatedWeb: true } : {}),
+                },
+              },
+              scope: { writable: ['src/**'], protected: [] },
+              models: [{ provider: 'openai', id: 'gpt-4o-mini', thinking: 'off', apiKeyEnv: 'OPENAI_API_KEY' }],
+              web: {
+                fetch: {
+                  enabled: true,
+                  allowedDomains: ['docs.example.com'],
+                },
+              },
+              verification: {
+                localChecks: [{ id: 'scope-ok', implementation: 'scope.v1' }],
+                externalGates: [],
+              },
+              publication: { mode: 'disabled' },
+              memory: { directory: '.loopwright/memory', apply: 'disabled', onNoModelBudget: 'skip' },
+            },
+          }),
+          'utf8',
+        );
+      };
+
+      await writeS3Manifest(false);
+      initGitRepo(repoRoot);
+
+      const outboundWithoutWebUnlock = validateTaskpackV2Manifest({
+        apiVersion: 'loopwright.dev/v1alpha1',
+        kind: 'Taskpack',
+        metadata: { name: 'web-s3-outbound-guard' },
+        spec: {
+          goal: { candidate: 'Update app.txt.', noChange: 'Confirm no change.' },
+          execution: { mode: 'privileged', capabilities: { allowAgentNetwork: true } },
+          scope: { writable: ['src/**'], protected: [] },
+          web: { fetch: { enabled: true, allowedDomains: ['docs.example.com'] } },
+          verification: {
+            localChecks: [{ id: 'scope-ok', implementation: 'scope.v1' }],
+            externalGates: [],
+          },
+          publication: { mode: 'disabled' },
+          memory: { directory: '.loopwright/memory', apply: 'disabled', onNoModelBudget: 'skip' },
+        },
+      }, { hostPolicy: { allowPrivileged: true } });
+
+      const darwinSandboxHost = {
+        platform: 'darwin' as const,
+        arch: 'arm64' as const,
+        seatbeltExecutable: '/usr/bin/sandbox-exec',
+        probeExecutables: false,
+      };
+
+      // Even on a backend with networkIsolation capability (macos-seatbelt), allowAgentNetwork=true => networkMode='allow-outbound'
+      // MUST fail closed unless dual-key allowUnisolatedWeb is enabled on BOTH manifest and hostPolicy.
+      assert.throws(
+        () => assertWebSandboxPosture({
+          manifest: outboundWithoutWebUnlock,
+          repositoryRoot: repoRoot,
+          relativeTaskpackPath: '.loopwright/taskpack.yaml',
+          policyProfile: 'local',
+          hostPolicy: { policyProfile: 'local', allowPrivileged: true, allowUnisolatedWeb: true },
+          sandboxHost: darwinSandboxHost,
+        }),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'SANDBOX_CAPABILITY_INSUFFICIENT',
+      );
+
+      await assert.rejects(
+        stageTaskpackForStep({
+          taskpackPath: '.loopwright/taskpack.yaml',
+          repositoryRoot: repoRoot,
+          runRoot,
+          runId: 'run-s3-blocked',
+          policyProfile: 'local',
+          hostPolicy: { policyProfile: 'local', allowPrivileged: true, allowUnisolatedWeb: false },
+          sandboxHost: darwinSandboxHost,
+        }),
+        (err: unknown) => err instanceof TaskpackError && err.code === 'SANDBOX_CAPABILITY_INSUFFICIENT',
+      );
+
+      // Dual-key allowUnisolatedWeb: true on BOTH manifest and hostPolicy unlocks staging
+      await writeS3Manifest(true);
+      const unlocked = await stageTaskpackForStep({
+        taskpackPath: '.loopwright/taskpack.yaml',
+        repositoryRoot: repoRoot,
+        runRoot,
+        runId: 'run-s3-unlocked',
+        policyProfile: 'local',
+        hostPolicy: { policyProfile: 'local', allowPrivileged: true, allowUnisolatedWeb: true },
+        sandboxHost: darwinSandboxHost,
+      });
+      assert.deepEqual(unlocked.mcpServers, [{ id: 'web', transport: 'http', toolNames: ['mcp__web__fetch'] }]);
+    } finally {
+      await removeTreeForceTest(holder);
+    }
+  });
+
+  it('P8: turnkey-web-upstreams end-to-end (http-page volatile no_change -> table diff -> host-brokered mcp__web__fetch -> sandbox socket blocked)', async () => {
+    const base = await realpath(tmpdir());
+    const holder = await mkdtemp(join(base, 'lw-tp-p8-'));
+    const repoRoot = join(holder, 'repo');
+    const runRoot = join(holder, 'runs');
+
+    const startLocalHttp = async (
+      handler: (req: IncomingMessage, res: ServerResponse) => void,
+    ): Promise<{ readonly port: number; readonly close: () => Promise<void> }> => {
+      const srv = createServer(handler);
+      await new Promise<void>((resolveListen, rejectListen) => {
+        srv.once('error', rejectListen);
+        srv.listen(0, '127.0.0.1', () => resolveListen());
+      });
+      const addr = srv.address();
+      assert.ok(addr !== null && typeof addr === 'object');
+      return {
+        port: addr.port,
+        close: async () => {
+          srv.closeAllConnections();
+          await new Promise<void>(resolveClose => srv.close(() => resolveClose()));
+        },
+      };
+    };
+
+    const makeLoopbackBridge = (localPort: number) =>
+      ((options: unknown, cb?: (res: IncomingMessage) => void) => {
+        const opts = options as {
+          readonly hostname?: string;
+          readonly path?: string;
+          readonly method?: string;
+          readonly headers?: Readonly<Record<string, string | string[] | undefined>>;
+          readonly lookup?: GuardedDnsLookupFn;
+          readonly signal?: AbortSignal;
+        };
+        const host = String(opts.hostname ?? '');
+        return httpRequest({
+          protocol: 'http:',
+          hostname: '127.0.0.1',
+          port: localPort,
+          path: opts.path ?? '/',
+          method: opts.method ?? 'GET',
+          headers: opts.headers,
+          agent: false,
+          ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+          lookup: (
+            _h: string,
+            lOpts: unknown,
+            done: (err: NodeJS.ErrnoException | null, addressOrList: unknown, family?: number) => void,
+          ) => {
+            if (typeof opts.lookup !== 'function') {
+              done(new Error('expected guarded lookup function'), '');
+              return;
+            }
+            opts.lookup(host, { all: true }, (err) => {
+              if (err) {
+                done(err, '');
+                return;
+              }
+              const wantsAll = typeof lOpts === 'object' && lOpts !== null && (lOpts as { all?: unknown }).all === true;
+              if (wantsAll) {
+                done(null, [{ address: '127.0.0.1', family: 4 }]);
+              } else {
+                done(null, '127.0.0.1', 4);
+              }
+            });
+          },
+        } as unknown as Parameters<typeof httpRequest>[0], cb);
+      }) as NonNullable<Parameters<typeof discoverTaskpackUpstreamsV2>[1]>['requestImpl'];
+
+    const sseToolCall = (model: string, id: string, name: string, args: Record<string, unknown>): string => [
+      'data: ' + JSON.stringify({
+        id: `chatcmpl-${id}`,
+        model,
+        choices: [{
+          index: 0,
+          delta: {
+            role: 'assistant',
+            tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+          },
+          finish_reason: null,
+        }],
+      }),
+      '',
+      'data: ' + JSON.stringify({
+        id: `chatcmpl-${id}`,
+        model,
+        choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      }),
+      '',
+      'data: [DONE]',
+      '',
+      '',
+    ].join('\n');
+
+    const sseStop = (model: string, text: string): string => [
+      'data: ' + JSON.stringify({
+        id: 'chatcmpl-final',
+        model,
+        choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      }),
+      '',
+      'data: [DONE]',
+      '',
+      '',
+    ].join('\n');
+
+    try {
+      await mkdir(join(repoRoot, '.loopwright'), { recursive: true });
+      await mkdir(join(repoRoot, 'src'), { recursive: true });
+      await writeFile(join(repoRoot, 'src', 'versions.txt'), 'SGLang v0.5.17\n', 'utf8');
+
+      const renderUpstreamHtml = (opts: { trid: string; nonce: string; version: string }): string => `
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><script nonce="${opts.nonce}">window.__TRID__="${opts.trid}";</script></head>
+<body>
+  <nav class="nav-${opts.trid}">Nav ${opts.trid}</nav>
+  <h2>Images</h2>
+  <table class="tbl-${opts.trid}" data-spm="${opts.trid}">
+    <tr><td>Component</td><td>Version</td></tr>
+    <tr><td>SGLang</td><td>${opts.version}</td></tr>
+  </table>
+  <footer id="foot-${opts.trid}">Footer ${opts.trid}</footer>
+</body>
+</html>`;
+
+      let upstreamHtml = renderUpstreamHtml({ trid: 'trid-1', nonce: 'n1', version: 'v0.5.17' });
+      const upstreamServer = await startLocalHttp((_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(upstreamHtml);
+      });
+      try {
+        let docsHits = 0;
+        const docsServer = await startLocalHttp((_req, res) => {
+          docsHits += 1;
+          res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+          res.end('SGLang v0.5.18 release notes: verified wheel update\n');
+        });
+        try {
+          let llmTurn = 0;
+          const turnErrors: string[] = [];
+          const sseServer = await startLocalHttp((req, res) => {
+            const chunks: Buffer[] = [];
+            req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+            req.on('end', () => {
+              llmTurn += 1;
+              const rawBody = Buffer.concat(chunks).toString('utf8');
+              const parsedBody = JSON.parse(rawBody) as {
+                messages?: ReadonlyArray<{ role?: string; content?: unknown }>;
+                tools?: ReadonlyArray<{ function?: { name?: string } }>;
+              };
+              const serializedMsgs = JSON.stringify(parsedBody.messages ?? []);
+              const toolNames = (parsedBody.tools ?? []).map(t => t.function?.name).filter(Boolean);
+
+              res.writeHead(200, { 'content-type': 'text/event-stream' });
+              if (llmTurn === 1) {
+                if (!toolNames.includes('mcp__web__fetch')) {
+                  turnErrors.push(`turn 1 missing mcp__web__fetch in tools: ${JSON.stringify(toolNames)}`);
+                }
+                if (!serializedMsgs.includes('v0.5.17') || !serializedMsgs.includes('v0.5.18')) {
+                  turnErrors.push('turn 1 missing staged upstream diff (v0.5.17 -> v0.5.18)');
+                }
+                res.end(sseToolCall('mock-model', 'call-web-1', 'mcp__web__fetch', {
+                  url: 'https://docs.example.com/release-notes',
+                }));
+                return;
+              }
+              if (llmTurn === 2) {
+                if (!serializedMsgs.includes('SGLang v0.5.18 release notes: verified wheel update')) {
+                  turnErrors.push(`turn 2 missing mcp__web__fetch result in messages: ${serializedMsgs}`);
+                }
+                const probeCmd = `"${process.execPath}" -e "const net=require('net');const s=net.connect(${docsServer.port},'127.0.0.1',()=>{process.stdout.write('SOCKET_CONNECTED');process.exit(0);});s.on('error',(e)=>{process.stdout.write('SOCKET_BLOCKED:'+(e.code||e.message));process.exit(42);});setTimeout(()=>{process.stdout.write('SOCKET_TIMEOUT');process.exit(43);},1000);"`;
+                res.end(sseToolCall('mock-model', 'call-bash-1', 'bash', { command: probeCmd }));
+                return;
+              }
+              if (llmTurn === 3) {
+                const toolMsgs = (parsedBody.messages ?? [])
+                  .filter(m => m.role === 'tool')
+                  .map(m => JSON.stringify(m))
+                  .join('\n');
+                if (toolMsgs.includes('SOCKET_CONNECTED') || !toolMsgs.includes('SOCKET_BLOCKED:')) {
+                  turnErrors.push(`turn 3 expected sandboxed socket to fail closed: ${toolMsgs}`);
+                }
+                res.end(sseToolCall('mock-model', 'call-write-1', 'write', {
+                  path: 'src/versions.txt',
+                  content: 'SGLang v0.5.18\n',
+                }));
+                return;
+              }
+              res.end(sseStop('mock-model', JSON.stringify({
+                version: 1,
+                status: 'completed',
+                checks: [],
+                reason: 'synced SGLang v0.5.18 via mcp__web__fetch',
+              })));
+            });
+          });
+          try {
+            const manifestObj = {
+              apiVersion: 'loopwright.dev/v1alpha1',
+              kind: 'Taskpack',
+              metadata: { name: 'p8-web-upstreams' },
+              spec: {
+                goal: { candidate: 'Sync SGLang version from upstream diff.', noChange: 'Confirm no change.' },
+                scope: { writable: ['src/**'], protected: [] },
+                models: [{ provider: 'local-oai', id: 'mock-model', thinking: 'off', apiKeyEnv: 'LOCAL_OAI_KEY' }],
+                roles: [
+                  { id: 'author', purpose: 'task', provider: 'local-oai', model: 'mock-model', thinking: 'off', tools: ['read', 'write', 'bash'] },
+                ],
+                upstreams: [{
+                  id: 'ppu-images',
+                  kind: 'http-page',
+                  source: 'https://help.example.com/images',
+                  extract: {
+                    mode: 'html-table',
+                    afterHeading: 'Images',
+                    headerContains: ['Component', 'Version'],
+                    columns: ['Component', 'Version'],
+                  },
+                  watchedPaths: ['src'],
+                }],
+                web: {
+                  fetch: {
+                    enabled: true,
+                    allowedDomains: ['docs.example.com'],
+                    maxBytes: 32_768,
+                    maxCallsPerRun: 2,
+                    timeoutSeconds: 5,
+                  },
+                },
+                verification: {
+                  localChecks: [{ id: 'scope-ok', implementation: 'scope.v1' }],
+                  externalGates: [],
+                },
+                publication: { mode: 'disabled' },
+                memory: { directory: '.loopwright/memory', apply: 'disabled', onNoModelBudget: 'skip' },
+              },
+            };
+            await writeFile(join(repoRoot, '.loopwright', 'taskpack.yaml'), serializePrettyYaml(manifestObj), 'utf8');
+            const baseSha = initGitRepo(repoRoot);
+            const manifest = validateTaskpackV2Manifest(manifestObj, { controlRoot: '.loopwright' });
+
+            assertWebSandboxPosture({
+              manifest,
+              repositoryRoot: repoRoot,
+              relativeTaskpackPath: '.loopwright/taskpack.yaml',
+              policyProfile: 'local',
+              env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin' },
+            });
+
+            const publicLookup: GuardedDnsLookupFn = (_host, opts, cb) => {
+              if (typeof opts === 'object' && opts !== null && opts.all === true) {
+                cb(null, [{ address: '93.184.216.34', family: 4 }]);
+              } else {
+                cb(null, '93.184.216.34', 4);
+              }
+            };
+            const upstreamBridge = makeLoopbackBridge(upstreamServer.port);
+
+            // (a) Initial discovery -> candidate + observed snapshot written; volatile HTML only -> no_change; table update -> candidate with diff
+            const disc1 = await discoverTaskpackUpstreamsV2(manifest, {
+              repositoryRoot: repoRoot,
+              controlRoot: '.loopwright',
+              writeObservedSnapshots: true,
+              ignoreEnvProxy: true,
+              lookupImpl: publicLookup,
+              requestImpl: upstreamBridge,
+            });
+            assert.equal(disc1.disposition, 'candidate');
+
+            upstreamHtml = renderUpstreamHtml({ trid: 'trid-volatile-only', nonce: 'n2', version: 'v0.5.17' });
+            const disc2 = await discoverTaskpackUpstreamsV2(manifest, {
+              repositoryRoot: repoRoot,
+              controlRoot: '.loopwright',
+              ignoreEnvProxy: true,
+              lookupImpl: publicLookup,
+              requestImpl: upstreamBridge,
+            });
+            assert.equal(disc2.disposition, 'no_change');
+            assert.equal(disc2.records[0]!.status, 'up_to_date');
+
+            upstreamHtml = renderUpstreamHtml({ trid: 'trid-real-update', nonce: 'n3', version: 'v0.5.18' });
+            const disc3 = await discoverTaskpackUpstreamsV2(manifest, {
+              repositoryRoot: repoRoot,
+              controlRoot: '.loopwright',
+              writeObservedSnapshots: true,
+              ignoreEnvProxy: true,
+              lookupImpl: publicLookup,
+              requestImpl: upstreamBridge,
+            });
+            assert.equal(disc3.disposition, 'candidate');
+            const rec3 = disc3.records[0]!;
+            assert.equal(rec3.status, 'available');
+            const diff3 = rec3.metadata?.['diff'] as { added: string[]; removed: string[] };
+            assert.ok(diff3.removed.some(line => line.includes('v0.5.17')));
+            assert.ok(diff3.added.some(line => line.includes('v0.5.18')));
+
+            // (b) & (c) Wire HostMcpRegistry with host-brokered mcp__web__fetch and execute Pi session inside networkIsolation sandbox
+            const modelsJsonPath = join(holder, 'models.json');
+            await writeFile(
+              modelsJsonPath,
+              JSON.stringify({
+                providers: {
+                  'local-oai': {
+                    baseUrl: `http://127.0.0.1:${sseServer.port}/v1`,
+                    api: 'openai-completions',
+                    apiKey: 'LOCAL_OAI_KEY',
+                    models: [{ id: 'mock-model', contextWindow: 128_000, maxTokens: 4_096 }],
+                  },
+                },
+              }),
+              'utf8',
+            );
+
+            const webServer = createWebMcpServer({
+              config: manifest.spec.web!,
+              ignoreEnvProxy: true,
+              lookupImpl: publicLookup,
+              requestImpl: makeLoopbackBridge(docsServer.port) as NonNullable<Parameters<typeof createWebMcpServer>[0]['requestImpl']>,
+            });
+            const mcpRegistry = await HostMcpRegistry.connect([], { inProcessServers: [webServer] });
+            try {
+              const scrubber = new SecretScrubber();
+              const authorPrompt = buildDefaultAuthorPrompt({
+                mode: 'candidate',
+                repositoryFullName: 'local/repo',
+                upstreamRecords: disc3.records,
+                externalMcpTools: mcpRegistry.toolNames,
+                acceptanceCheckIds: ['scope-ok'],
+                runtimeEnv: {},
+                scrubber,
+              });
+              const compiled = await compileDeclarativeTaskpack(manifest, {
+                mode: 'candidate',
+                repository: 'local/repo',
+                repositoryRoot: repoRoot,
+                taskpackPath: '.loopwright/taskpack.yaml',
+                baseRevision: baseSha,
+                sourceRevision: baseSha,
+                budgets: DEFAULT_HOST_BUDGETS,
+                modelsJsonPath,
+                credentialEnvMap: { provider: 'LOCAL_OAI_KEY' },
+                authorPrompt,
+                upstreamRecords: disc3.records,
+                externalMcpTools: mcpRegistry.toolNames,
+                externalMcpToolSchemas: mcpRegistry.toolSchemasFor(mcpRegistry.toolNames),
+                scrubber,
+              });
+
+              const trustedDir = join(runRoot, 'trusted-p8');
+              await mkdir(join(trustedDir, 'registry'), { recursive: true, mode: 0o700 });
+              await mkdir(join(trustedDir, 'config'), { recursive: true, mode: 0o700 });
+              await chmod(trustedDir, 0o700);
+              const regPath = join(trustedDir, 'registry', 'registry.yaml');
+              const cfgPath = join(trustedDir, 'config', 'config.yaml');
+              const cfgBytes = Buffer.from(serializePrettyYaml(compiled.config), 'utf8');
+              await writeFile(regPath, compiled.registryBytes, { mode: 0o600 });
+              await writeFile(cfgPath, cfgBytes, { mode: 0o600 });
+              await stageCompiledInstructionResources(join(trustedDir, 'registry'), compiled.instructionResources);
+              const written: WrittenCompiledTaskpack = {
+                ...compiled,
+                configBytes: cfgBytes,
+                trustedDirectory: trustedDir,
+                registryPath: regPath,
+                configPath: cfgPath,
+              };
+
+              const cycleSummary = await executeTurnkeyCycle({
+                runId: 'p8-web-upstreams-run',
+                attemptSeq: 0,
+                repositoryRoot: repoRoot,
+                taskpack: written,
+                runtimeEnv: {
+                  LOCAL_OAI_KEY: 'sk-local-mock-1234567890',
+                  PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+                },
+                scrubber,
+                mcpRegistry,
+                mcpServers: mcpRegistry.servers.map(s => ({
+                  id: s.id,
+                  transport: s.transport,
+                  toolNames: s.toolNames,
+                })),
+                policyProfile: 'local',
+              });
+
+              assert.deepEqual(turnErrors, [], `unexpected SSE turn assertion errors: ${turnErrors.join('; ')}`);
+              assert.equal(cycleSummary.ok, true, cycleSummary.detail);
+              assert.equal(cycleSummary.status, 'completed');
+              assert.equal(llmTurn, 4);
+              assert.equal(docsHits, 1, 'only host-brokered mcp__web__fetch should reach docsServer; direct sandbox socket must fail closed');
+            } finally {
+              await mcpRegistry.close();
+            }
+          } finally {
+            await sseServer.close();
+          }
+        } finally {
+          await docsServer.close();
+        }
+      } finally {
+        await upstreamServer.close();
+      }
+    } finally {
       await removeTreeForceTest(holder);
     }
   });

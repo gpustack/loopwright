@@ -41,17 +41,29 @@ export function createGitHubAppJwt({ appId, privateKeyPem, nowSeconds }: CreateG
   return `${header}.${payload}.${signature}`;
 }
 
-/** Fixed least-privilege permission profiles, keyed by the two supported broker profiles. */
+/** Fixed least-privilege permission profiles, keyed by the four supported broker profiles. */
 export const INSTALLATION_TOKEN_PROFILES: Readonly<Record<InstallationTokenProfile, InstallationTokenPermissions>> = Object.freeze({
   read_only: Object.freeze({ contents: 'read', metadata: 'read' }),
   publish_pull_request: Object.freeze({ contents: 'write', pull_requests: 'write', metadata: 'read' }),
+  read_actions: Object.freeze({ actions: 'read', metadata: 'read' }),
+  dispatch_workflow: Object.freeze({ actions: 'write', metadata: 'read' }),
 });
+
+function isPlainOrNullProtoRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
 
 /**
  * Fail-closed scope guard for a raw installation-token request: exactly one positive repository id and no
- * permission outside the two fixed profiles. Wildcard, multi-repository, or broad requests are refused.
+ * permission outside the four fixed profiles. Wildcard, multi-repository, broad, or mixed actions+write
+ * requests are refused.
  */
 export function assertTokenScope(request: InstallationTokenRequest): void {
+  if (!isPlainOrNullProtoRecord(request)) {
+    throw new GitHubAppError('TOKEN_SCOPE_VIOLATION', 'installation token request must be an object');
+  }
   if (
     !Array.isArray(request.repositoryIds)
     || request.repositoryIds.length !== 1
@@ -61,22 +73,50 @@ export function assertTokenScope(request: InstallationTokenRequest): void {
   ) {
     throw new GitHubAppError('TOKEN_SCOPE_VIOLATION', 'installation tokens must bind exactly one positive repository id');
   }
+  if (!isPlainOrNullProtoRecord(request.permissions)) {
+    throw new GitHubAppError('TOKEN_SCOPE_VIOLATION', 'installation token permissions must be a plain object');
+  }
   const allowed: Readonly<Record<string, readonly string[]>> = {
     contents: ['read', 'write'],
     metadata: ['read'],
     pull_requests: ['write', 'read'],
+    actions: ['read', 'write'],
   };
   for (const [permission, value] of Object.entries(request.permissions)) {
-    const accepted = allowed[permission];
-    if (accepted === undefined) {
+    if (!Object.hasOwn(allowed, permission)) {
       throw new GitHubAppError('TOKEN_SCOPE_VIOLATION', `permission "${permission}" exceeds the broker profiles`);
     }
-    if (!(accepted as readonly string[]).includes(String(value))) {
+    const accepted = allowed[permission]!;
+    if (typeof value !== 'string' || !accepted.includes(value)) {
       throw new GitHubAppError('TOKEN_SCOPE_VIOLATION', `permission "${permission}" value "${String(value)}" exceeds the broker profiles`);
     }
   }
   if (request.permissions['metadata'] !== 'read') {
     throw new GitHubAppError('TOKEN_SCOPE_VIOLATION', 'metadata permission must stay read-only');
+  }
+  const hasActions = Object.hasOwn(request.permissions, 'actions');
+  const hasContents = Object.hasOwn(request.permissions, 'contents');
+  const hasPullRequests = Object.hasOwn(request.permissions, 'pull_requests');
+  if (
+    request.permissions['actions'] === 'write'
+    && (request.permissions['contents'] === 'write' || request.permissions['pull_requests'] === 'write')
+  ) {
+    throw new GitHubAppError(
+      'TOKEN_SCOPE_VIOLATION',
+      'actions write must never be combined with contents write or pull_requests write',
+    );
+  }
+  if (hasActions) {
+    if (hasContents || hasPullRequests) {
+      throw new GitHubAppError(
+        'TOKEN_SCOPE_VIOLATION',
+        'actions permissions are only valid with the fixed read_actions or dispatch_workflow profiles',
+      );
+    }
+    return;
+  }
+  if (!hasContents) {
+    throw new GitHubAppError('TOKEN_SCOPE_VIOLATION', 'installation token permissions must match a fixed broker profile');
   }
   if (request.permissions['contents'] === 'write' && request.permissions['pull_requests'] !== 'write') {
     throw new GitHubAppError('TOKEN_SCOPE_VIOLATION', 'contents write is only valid with the publish_pull_request profile');
@@ -139,7 +179,12 @@ export class InstallationTokenBroker {
   }
 
   async mint(tenant: TenantIdentity, profile: InstallationTokenProfile): Promise<InstallationTokenGrant> {
-    if (profile !== 'read_only' && profile !== 'publish_pull_request') {
+    if (
+      profile !== 'read_only'
+      && profile !== 'publish_pull_request'
+      && profile !== 'read_actions'
+      && profile !== 'dispatch_workflow'
+    ) {
       throw new GitHubAppError('TOKEN_SCOPE_VIOLATION', `unsupported token profile ${String(profile)}`);
     }
     if (
