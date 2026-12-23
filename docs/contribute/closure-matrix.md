@@ -21,9 +21,9 @@ Read each row as an evidence boundary. Local closure covers its stated criterion
 | `blocked_external` | External qualification remains blocked. |
 | `deferred_owned` | An owned external qualification remains deferred. |
 
-`CLOSURE_CAPABILITY_LEDGER` is a deeply frozen array of exactly 26 `ClosureCapabilityEntry` rows across all 12 workspace packages (`@loopwright/hardware-runner` and `@loopwright/evolution` are registered in `OWNER_PACKAGES`; `@loopwright/taskpack` owns `qualified-host-clock-and-storage-profile` and `interactive-mcp-oauth-browser-flow`).
+`CLOSURE_CAPABILITY_LEDGER` is a deeply frozen array of exactly 25 `ClosureCapabilityEntry` rows across all 11 workspace packages (`@loopwright/evolution` is registered in `OWNER_PACKAGES`; `@loopwright/taskpack` owns `qualified-host-clock-and-storage-profile` and `interactive-mcp-oauth-browser-flow`).
 
-Twenty rows are `closed_local` with `verificationStatus: 'passed'` (`unit_and_integration`, `controlled_local_qualification`, or `frozen_offline_parity`), including `managed-controller-command-v1-direct` and `managed-controller-exec-role-adapter` under `@loopwright/controller`. Six rows carry `evidenceLevel: 'unprovisioned_external'` (`4` `blocked_external` and `2` `deferred_owned`) and stay honestly blocked:
+Twenty rows are `closed_local` with `verificationStatus: 'passed'` (`unit_and_integration`, `controlled_local_qualification`, or `frozen_offline_parity`), including `managed-controller-command-v1-direct` and `managed-controller-exec-role-adapter` under `@loopwright/controller`. Five rows carry `evidenceLevel: 'unprovisioned_external'` (`3` `blocked_external` and `2` `deferred_owned`) and stay honestly blocked:
 
 | Capability | Owner | Disposition | Status |
 | --- | --- | --- | --- |
@@ -32,19 +32,16 @@ Twenty rows are `closed_local` with `verificationStatus: 'passed'` (`unit_and_in
 | `interactive-mcp-oauth-browser-flow` | `@loopwright/taskpack` | `deferred_owned` | `blocked` |
 | `deployed-github-app-and-webhook-ingress` | `@loopwright/github-app` | `blocked_external` | `not_run` |
 | `live-provider-billing-and-effort-attestation` | `@loopwright/agent-pi` | `deferred_owned` | `not_run` |
-| `in-process-benchmark-gate-hardware` | `@loopwright/hardware-runner` | `blocked_external` | `blocked` |
 
 Every row names a closure criterion, a residual boundary, and at least one `evidencePaths` entry that
 resolves to a committed regular file in the repository. Non-passed rows must carry a non-empty
 `unlockPrerequisite`; passed rows must not.
 
-`external-build-and-accelerator-matrix` lists `@loopwright/hardware-runner` evidence paths (`relay-server.ts`, `worker.ts`, `evaluator.ts`, `e2e-nat-loopback.test.ts`, and `docs/configuration/sandbox-backends.md`).
+`external-build-and-accelerator-matrix` lists `@loopwright/controller` evidence paths (`packages/controller/src/benchmark-gate.ts` and `docs/configuration/sandbox-backends.md`).
 
-`in-process-benchmark-gate-hardware` records the `namespaces_blocked` feasibility probe in `packages/hardware-runner/test/bwrap-namespace-probe.test.ts` and its tracked JSONL evidence under `packages/hardware-runner/test/fixtures/bwrap-namespace-probe/evidence/`. Under Pod Security Admission `restricted`, `RuntimeDefault` seccomp denies `clone(CLONE_NEWUSER)`, and Ubuntu `kernel.apparmor_restrict_unprivileged_userns=1` still blocks user-namespace setup under relaxed seccomp.
+The optional `hardwareProvenance.isolation` field (`docker` | `host_attested`) exists in the schema, and `benchmark-gate.v1` plus evolution snapshot/bundle commands refuse `host_attested` fail-closed without opt-in.
 
-Consequently, `loopwright runner inline` and `deviceOwnership: host` are intentionally not implemented in this version. The optional `hardwareProvenance.isolation` field (`docker` | `host_attested`) exists in the schema, and `benchmark-gate.v1` plus evolution snapshot/bundle commands refuse `host_attested` fail-closed without opt-in.
-
-Both `blocked_external` rows stay blocked (`20` `closedLocal`, `6` `unprovisionedExternal`) until signed `ExternalQualificationReceipt` records are attached (`CLOSURE_FALSIFICATION_FORBIDDEN`).
+All `unprovisioned_external` rows stay blocked (`20` `closedLocal`, `5` `unprovisionedExternal`) until signed `ExternalQualificationReceipt` records are attached (`CLOSURE_FALSIFICATION_FORBIDDEN`).
 
 ## Non-falsification invariant
 

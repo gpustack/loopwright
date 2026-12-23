@@ -271,7 +271,7 @@ export function isAllowedWebDomain(rawHostname: string, allowedDomains: readonly
       Acceptance: `packages/evolution/package.json`, `tsconfig.json`, and `src/{campaign,snapshot,bundle,bundle-fs}.ts` import verdict/receipt symbols solely from `@loopwright/controller`; zero references to `@loopwright/hardware-runner` remain; `campaign-e2e.test.ts` and `campaign-hardening.test.ts` use the fake gate server or `host-execution`; `live-gpu-smoke.test.ts` is removed; default `evaluationMode` switches to `'host-execution'` with optional `targetCellId` (keeping `'benchmark-gate'` as explicit opt-in requiring hardware `targetCellId`); snapshot/bundle golden fixtures pass.
       Verify: `npm run build && npm run typecheck && node scripts/run-tests.mjs --pkg evolution --concurrency 1`
 
-- [ ] **T3 · Remove `packages/hardware-runner`, `runner relay|worker` CLI, and all workspace/lockfile/doc link references (Contract)**
+- [x] **T3 · Remove `packages/hardware-runner`, `runner relay|worker` CLI, and all workspace/lockfile/doc link references (Contract)**
       Blocked by: T2
       Owns: `packages/hardware-runner/**`, `packages/cli/**`, `packages/github-app/test/self-upgrade-fixtures.ts`, `package.json`, `package-lock.json`, `tsconfig.test.json`, `scripts/**`, `.opencodereview/rule.json`, `.auto-sync/**`, `AGENTS.md`, `README.md`, `.agents/skills/**`, `docs/**`
       Gate: review

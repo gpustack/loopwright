@@ -15,9 +15,9 @@ function getFullClosureReport(): Promise<ClosureMatrixReport> {
   cachedFullClosureReport ??= evaluateClosureMatrix({ repoRoot: REPO_ROOT, verifyFailures: true });
   return cachedFullClosureReport;
 }
-test('closure: freezes the 26-row ledger with honest summary counts', () => {
+test('closure: freezes the 25-row ledger with honest summary counts', () => {
   assert.equal(Object.isFrozen(CLOSURE_CAPABILITY_LEDGER), true);
-  assert.equal(CLOSURE_CAPABILITY_LEDGER.length, 26);
+  assert.equal(CLOSURE_CAPABILITY_LEDGER.length, 25);
   for (const entry of CLOSURE_CAPABILITY_LEDGER) {
     assert.equal(Object.isFrozen(entry), true);
     assert.equal(Object.isFrozen(entry.evidencePaths), true);
@@ -27,11 +27,11 @@ test('closure: freezes the 26-row ledger with honest summary counts', () => {
     else assert.ok(entry.disposition !== 'closed_local' || entry.unlockPrerequisite !== null || entry.verificationStatus !== 'passed');
   }
   const ids = new Set(CLOSURE_CAPABILITY_LEDGER.map(entry => entry.id));
-  assert.equal(ids.size, 26);
+  assert.equal(ids.size, 25);
   assert.equal(CLOSURE_CAPABILITY_LEDGER.filter(entry => entry.disposition === 'closed_local').length, 20);
-  assert.equal(CLOSURE_CAPABILITY_LEDGER.filter(entry => entry.disposition === 'blocked_external').length, 4);
+  assert.equal(CLOSURE_CAPABILITY_LEDGER.filter(entry => entry.disposition === 'blocked_external').length, 3);
   assert.equal(CLOSURE_CAPABILITY_LEDGER.filter(entry => entry.disposition === 'deferred_owned').length, 2);
-  assert.equal(CLOSURE_CAPABILITY_LEDGER.filter(entry => entry.evidenceLevel === 'unprovisioned_external').length, 6);
+  assert.equal(CLOSURE_CAPABILITY_LEDGER.filter(entry => entry.evidenceLevel === 'unprovisioned_external').length, 5);
   const hostProfileRow = CLOSURE_CAPABILITY_LEDGER.find(entry => entry.id === 'qualified-host-clock-and-storage-profile')!;
   assert.equal(hostProfileRow.ownerPackage, '@loopwright/taskpack');
   assert.ok(hostProfileRow.evidencePaths.includes('packages/taskpack/src/qualification.ts'));
@@ -42,14 +42,12 @@ test('closure: freezes the 26-row ledger with honest summary counts', () => {
   const external = CLOSURE_CAPABILITY_LEDGER.filter(entry => entry.evidenceLevel === 'unprovisioned_external');
   for (const entry of external) { assert.notEqual(entry.verificationStatus, 'passed'); assert.ok(entry.unlockPrerequisite !== null && entry.unlockPrerequisite.length > 0); }
   const accelRow = CLOSURE_CAPABILITY_LEDGER.find(entry => entry.id === 'external-build-and-accelerator-matrix')!;
+  assert.equal(accelRow.ownerPackage, '@loopwright/controller');
   assert.equal(accelRow.disposition, 'blocked_external');
   assert.equal(accelRow.verificationStatus, 'blocked');
   assert.equal(accelRow.evidenceLevel, 'unprovisioned_external');
   assert.deepEqual(accelRow.evidencePaths, [
-    'packages/hardware-runner/src/relay-server.ts',
-    'packages/hardware-runner/src/worker.ts',
-    'packages/hardware-runner/src/evaluator.ts',
-    'packages/hardware-runner/test/e2e-nat-loopback.test.ts',
+    'packages/controller/src/benchmark-gate.ts',
     'docs/configuration/sandbox-backends.md',
   ]);
   const commandDirectRow = CLOSURE_CAPABILITY_LEDGER.find(entry => entry.id === 'managed-controller-command-v1-direct')!;
@@ -76,28 +74,19 @@ test('closure: freezes the 26-row ledger with honest summary counts', () => {
     'packages/controller/test/exec-usage.test.ts',
     'packages/controller/test/recovery-owner.test.ts',
   ]);
-  const inProcessGateRow = CLOSURE_CAPABILITY_LEDGER.find(entry => entry.id === 'in-process-benchmark-gate-hardware')!;
-  assert.equal(inProcessGateRow.disposition, 'blocked_external');
-  assert.equal(inProcessGateRow.verificationStatus, 'blocked');
-  assert.equal(inProcessGateRow.evidenceLevel, 'unprovisioned_external');
-  assert.equal(inProcessGateRow.ownerPackage, '@loopwright/hardware-runner');
-  assert.deepEqual(inProcessGateRow.evidencePaths, [
-    'packages/hardware-runner/test/bwrap-namespace-probe.test.ts',
-    'packages/hardware-runner/test/fixtures/bwrap-namespace-probe/evidence/restricted-probe-output.jsonl',
-  ]);
 });
 test('closure: evaluates the committed repository evidence with clean integrity', async () => {
   const report = await evaluateClosureMatrix({ repoRoot: REPO_ROOT });
   assert.equal(report.version, 1);
   assert.equal(report.integrity.ok, true, JSON.stringify(report.integrity.failures));
-  assert.ok(report.integrity.checkedFiles >= 26);
+  assert.ok(report.integrity.checkedFiles >= 25);
   assert.equal(report.falsificationDetected, false);
   assert.deepEqual(report.diagnostics, []);
-  assert.equal(report.summary.total, 26);
+  assert.equal(report.summary.total, 25);
   assert.equal(report.summary.closedLocal, 20);
-  assert.equal(report.summary.blockedExternal, 4);
+  assert.equal(report.summary.blockedExternal, 3);
   assert.equal(report.summary.deferredOwned, 2);
-  assert.equal(report.summary.unprovisionedExternal, 6);
+  assert.equal(report.summary.unprovisionedExternal, 5);
   assert.equal(report.summary.passed, 20);
   assert.equal(report.failureMatrix, null);
   assert.equal(closureExitCode(report, false), 0);
@@ -124,19 +113,6 @@ test('closure: refuses unprovisioned external upgrades without a hash-bound rece
   const accepted = await evaluateClosureMatrix({ entries: [{ ...forged, unlockPrerequisite: null }], receipts: [receipt] });
   assert.equal(accepted.falsificationDetected, false);
   assert.equal(accepted.diagnostics.length, 0);
-
-  const hwRunnerEntry: ClosureCapabilityEntry = {
-    ...external,
-    ownerPackage: '@loopwright/hardware-runner',
-  };
-  const hwBlocked = await evaluateClosureMatrix({ entries: [hwRunnerEntry] });
-  assert.equal(hwBlocked.falsificationDetected, false);
-  assert.deepEqual(hwBlocked.diagnostics, []);
-  const hwForged = await evaluateClosureMatrix({
-    entries: [{ ...hwRunnerEntry, disposition: 'closed_local', verificationStatus: 'passed', unlockPrerequisite: null }],
-  });
-  assert.equal(hwForged.falsificationDetected, true);
-  assert.ok(hwForged.diagnostics.some(diagnostic => diagnostic.code === CLOSURE_FALSIFICATION_FORBIDDEN));
 
   const evoRow: ClosureCapabilityEntry = {
     ...CLOSURE_CAPABILITY_LEDGER[0]!,
@@ -233,7 +209,7 @@ test('closure: the full 14-scenario matrix passes against real public APIs', { t
   assert.ok(scenario13.assertions.some(claim => claim.includes('spec.vars')));
   assert.equal(codes.get('decision_authority_escalation_refusal'), 'DECISION_AUTHORITY_VIOLATION');
   for (const scenario of report.scenarios) { assert.ok(scenario.assertions.length > 0, scenario.scenarioId); assert.ok(scenario.elapsedMs >= 0); }
-  assert.equal(closureExitCode({ version: 1, integrity: { ok: true, checkedFiles: 26, failures: [] }, falsificationDetected: false, diagnostics: [], summary: { total: 26, closedLocal: 20, deferredOwned: 2, blockedExternal: 4, unprovisionedExternal: 6, passed: 20 }, failureMatrix: report } as ClosureMatrixReport, true), 0);
+  assert.equal(closureExitCode({ version: 1, integrity: { ok: true, checkedFiles: 25, failures: [] }, falsificationDetected: false, diagnostics: [], summary: { total: 25, closedLocal: 20, deferredOwned: 2, blockedExternal: 3, unprovisionedExternal: 5, passed: 20 }, failureMatrix: report } as ClosureMatrixReport, true), 0);
 });
 test('closure: one injected scenario failure flips the report and maps to exit 4', { timeout: 60000 }, async () => {
   const scenarioOverrides: NonNullable<Parameters<typeof runIntegratedFailureMatrix>[0]>['scenarioOverrides'] = {};
@@ -247,7 +223,7 @@ test('closure: one injected scenario failure flips the report and maps to exit 4
   assert.equal(report.failed, 1);
   assert.equal(report.passed, 13);
   assert.equal(report.scenarios.find(scenario => !scenario.passed)?.diagnosticCode, 'INJECTED_FAULT');
-  const withIntegrity: ClosureMatrixReport = { version: 1, integrity: { ok: true, checkedFiles: 26, failures: [] }, falsificationDetected: false, diagnostics: [], summary: { total: 26, closedLocal: 20, deferredOwned: 2, blockedExternal: 4, unprovisionedExternal: 6, passed: 20 }, failureMatrix: report };
+  const withIntegrity: ClosureMatrixReport = { version: 1, integrity: { ok: true, checkedFiles: 25, failures: [] }, falsificationDetected: false, diagnostics: [], summary: { total: 25, closedLocal: 20, deferredOwned: 2, blockedExternal: 3, unprovisionedExternal: 5, passed: 20 }, failureMatrix: report };
   assert.equal(closureExitCode(withIntegrity, true), 4);
   const falsified: ClosureMatrixReport = { ...withIntegrity, falsificationDetected: true };
   assert.equal(closureExitCode(falsified, true), 3);
@@ -266,8 +242,8 @@ test('closure: production subprocess audits the repository and refuses unusable 
   assert.equal(envelope.sequence, 1);
   assert.equal(envelope.runId, null);
   assert.equal(envelope.data.summary.closedLocal, 20);
-  assert.equal(envelope.data.summary.unprovisionedExternal, 6);
-  assert.equal(envelope.data.summary.blockedExternal, 4);
+  assert.equal(envelope.data.summary.unprovisionedExternal, 5);
+  assert.equal(envelope.data.summary.blockedExternal, 3);
   assert.equal(envelope.data.summary.deferredOwned, 2);
   assert.equal(envelope.data.integrity.ok, true);
   const missingRoot = spawnSync(process.execPath, [MAIN, 'closure', '--repo', join(tmpdir(), 'lw-closure-missing-root'), '--json'], { encoding: 'utf8', timeout: 15000, env: { PATH: '/usr/bin:/bin' } });

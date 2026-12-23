@@ -504,47 +504,16 @@ test('cli: parseArguments validates suite check|resolve and --baseline-alignment
   }
 });
 
-test('cli: parseArguments validates runner relay|worker grammar and rejects invalid shapes', () => {
-  const relayBasic = parseArguments(['runner', 'relay', '--config', '/etc/loopwright/relay.yaml']);
-  assert.equal(relayBasic.command, 'runner');
-  assert.equal(relayBasic.runnerAction, 'relay');
-  assert.equal(relayBasic.values.get('config'), '/etc/loopwright/relay.yaml');
-  assert.deepEqual([...relayBasic.flags], []);
-
-  const relayJson = parseArguments(['runner', 'relay', '--config', 'relay.yaml', '--json']);
-  assert.equal(relayJson.runnerAction, 'relay');
-  assert.deepEqual([...relayJson.flags], ['json']);
-
-  const workerBasic = parseArguments(['runner', 'worker', '--config', '/etc/loopwright/worker.yaml']);
-  assert.equal(workerBasic.command, 'runner');
-  assert.equal(workerBasic.runnerAction, 'worker');
-  assert.equal(workerBasic.values.get('config'), '/etc/loopwright/worker.yaml');
-  assert.deepEqual([...workerBasic.flags], []);
-
-  const workerOnceJson = parseArguments(['runner', 'worker', '--config', 'worker.yaml', '--once', '--json']);
-  assert.equal(workerOnceJson.runnerAction, 'worker');
-  assert.deepEqual([...workerOnceJson.flags].sort(), ['json', 'once']);
-
-  for (const bad of [
+test('cli: parseArguments rejects removed runner relay|worker commands with UsageError', () => {
+  for (const removed of [
     ['runner'],
-    ['runner', 'bogus', '--config', 'r.yaml'],
-    ['runner', '--config', 'r.yaml'],
-    ['runner', 'relay'],
-    ['runner', 'worker'],
-    ['runner', 'relay', '--config'],
-    ['runner', 'worker', '--config'],
-    ['runner', 'relay', '--config', '   '],
-    ['runner', 'worker', '--config', '\t'],
-    ['runner', 'relay', '--config', '--json'],
-    ['runner', 'relay', '--config', 'a.yaml', '--config', 'b.yaml'],
-    ['runner', 'worker', '--config', 'w.yaml', '--once', '--once'],
-    ['runner', 'relay', '--config', 'r.yaml', '--once'],
-    ['runner', 'relay', '--config', 'r.yaml', '--role-model', 'author=openai/gpt-5.4'],
-    ['runner', 'worker', '--config', 'w.yaml', '--role-model', 'author=openai/gpt-5.4'],
-    ['runner', 'worker', '--config', 'w.yaml', '--bogus'],
-    ['runner', 'relay', '--config', 'r.yaml', 'extra'],
+    ['runner', '--help'],
+    ['runner', 'relay', '--config', '/etc/loopwright/relay.yaml'],
+    ['runner', 'relay', '--config', 'relay.yaml', '--json'],
+    ['runner', 'worker', '--config', '/etc/loopwright/worker.yaml'],
+    ['runner', 'worker', '--config', 'worker.yaml', '--once', '--json'],
   ]) {
-    assert.throws(() => parseArguments(bad), UsageError, `expected UsageError for ${JSON.stringify(bad)}`);
+    assert.throws(() => parseArguments(removed), UsageError, `expected UsageError for ${JSON.stringify(removed)}`);
   }
 });
 

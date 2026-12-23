@@ -271,7 +271,6 @@ UNMANAGED_WORKSPACES = [
     "packages/state",
     "packages/memory",
     "packages/taskpack-runner",
-    "packages/hardware-runner",
     "packages/evolution",
 ]
 ALL_WORKSPACES = sorted(["packages/agent-pi", *YAML_WORKSPACES, *UNMANAGED_WORKSPACES])
@@ -307,7 +306,6 @@ PROTECTED_TREE_PREFIXES = [
     "packages/state",
     "packages/memory",
     "packages/taskpack-runner",
-    "packages/hardware-runner",
     "packages/evolution",
     "packages/agent-pi/qualification",
     "packages/controller/qualification",

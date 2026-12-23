@@ -10,7 +10,7 @@ The CLI validates trusted configuration, syncs taskpack digest lockfiles, and ma
 - [Step 4: Audit closure](#step-4-audit-closure)
 - [Delegated stepping](#delegated-stepping)
 - [Suites and App](#suites-and-app)
-- [Runner and evolution](#runner-and-evolution)
+- [Evolution campaigns](#evolution-campaigns)
 - [Exit codes](#exit-codes)
 
 ## Step 1: Prepare and check
@@ -65,7 +65,7 @@ Inspect state, `verifier-receipts.json`, `usage.json`, and `run-eval.json` offli
 loopwright closure --verify-failures --json
 ```
 
-Closure audits the 26-capability matrix and 14-case failure suite, exiting `0` when valid, `3` on unsupported/falsified capability, `4` on failure-matrix failure, and `8` on integrity failure.
+Closure audits the 25-capability matrix and 14-case failure suite, exiting `0` when valid, `3` on unsupported/falsified capability, `4` on failure-matrix failure, and `8` on integrity failure.
 
 | Disposition | Evidence scope | Meaning |
 | --- | --- | --- |
@@ -107,34 +107,14 @@ loopwright app-serve --config github-app.yaml --repo . --json
 
 Requires `spec.listen.enabled: true` (exit `2` when disabled or invalid; `130`/`143` on `SIGINT`/`SIGTERM`). See [GitHub App](github-app.md).
 
-## Runner and evolution
-
-### Hardware runner
-
-![Hardware relay and outbound worker topology](../assets/diagrams/hardware-relay-flow.svg)
-
-<!-- flowchart LR
-  Control["Zone 1: Control Plane (CLI or GitHub Actions, Outbound HTTPS)"] -> DMZ["Zone 2: Relay DMZ (HTTPS Gate, HMAC Auth, Lease Fence, CAS)"] -> Firewall["Cluster Firewall (Zero Inbound Ports)"] -> Worker["Zone 3: Private GPU Cluster (Outbound Pull)"] -> Sandbox["Offline Zero-Network Docker (Stage A Build + Stage B Bench)"] -> Receipt["Signed Verdict Receipt"]
--->
-
-```sh
-loopwright runner relay --config relay.yaml --json
-loopwright runner worker --config worker.yaml --once --json
-```
-
-`runner relay` isolates controller HMAC secrets from worker tokens, enforces `leaseEpoch` fencing, and streams `1 MiB` CAS artifacts so private GPU workers open zero inbound ports. Workers compile Stage A without `held_out_workloads` and execute Stage B read-only with `networkMode: none`.
-
-`loopwright runner inline` and `deviceOwnership: host` are not implemented in this version. The Pod Security Admission `restricted` feasibility probe recorded `namespaces_blocked` because `RuntimeDefault` seccomp denies `clone(CLONE_NEWUSER)`.
-
-Single-host isolated Pod runs use Managed Controller `command.v1` (`direct`) and `adapter: exec` instead; see [Managed Controller in Isolated Host](../walkthroughs/managed-controller-in-isolated-host.md).
-
-### Evolution campaigns
+## Evolution campaigns
 
 ```sh
 loopwright evolve check --campaign campaign.yaml --repo . --json
 loopwright evolve run --campaign campaign.yaml --state ../campaign-state --repo . --json
 loopwright evolve status --campaign ../campaign-state --json
 loopwright evolve inspect --campaign ../campaign-state --island 0 --json
+loopwright evolve summary --campaign ../campaign-state --out ../summary.md --json
 loopwright evolve resume --campaign ../campaign-state --repo . --json
 loopwright evolve export --campaign ../campaign-state --out ../bundle --format oci-layout --json
 loopwright evolve export --campaign ../campaign-state --snapshot --out ../snapshot --receipt-secret-env RECEIPT_HMAC --json
@@ -144,13 +124,13 @@ loopwright evolve import --bundle ../snapshot --state ../fresh-state --receipt-s
 
 Keep `--state` strictly outside `--repo` (`EVOLUTION_SCHEMA_INVALID`, exit `2` otherwise). Bundle and snapshot commands verify signed HMAC receipts fail-closed (`EXPORT_UNVERIFIED_FORBIDDEN`, exit `3`), refusing `synthetic_fixture` without `--allow-synthetic-probe` and `host_attested` without `--allow-host-attested`.
 
-`evolve export --snapshot`, `evolve check --bundle`, and `evolve import` treat `--receipt-secret-env NAME` as optional when no individual carries a signed receipt and fail closed when any receipt exists or `NAME` is unset. See [Campaign Snapshots](../configuration/campaign-snapshots.md).
+`evolve export --snapshot`, `evolve check --bundle`, and `evolve import` treat `--receipt-secret-env NAME` as optional when no individual carries a signed receipt and fail closed when any receipt exists or `NAME` is unset. See [Campaign Snapshots](../configuration/campaign-snapshots.md) and [Managed Controller in Isolated Host](../walkthroughs/managed-controller-in-isolated-host.md).
 
 | Environment variable | Purpose |
 | --- | --- |
-| `LOOPWRIGHT_BENCHMARK_GATE_URL` | Fallback HTTPS or loopback `benchmark-gate.v1` URL for `runner relay` |
-| `LOOPWRIGHT_GATE_SIGNING_SECRET` | Required HMAC secret for benchmark submission and fail-closed `evolve export` |
-| `LOOPWRIGHT_GATE_AUTH_TOKEN` | Optional bearer token bound to `authCredentialRef` on remote relays |
+| `LOOPWRIGHT_BENCHMARK_GATE_URL` | Fallback HTTPS or loopback `benchmark-gate.v1` endpoint URL when `evaluationMode: benchmark-gate` |
+| `LOOPWRIGHT_GATE_SIGNING_SECRET` | Required HMAC secret for `benchmark-gate.v1` submission and fail-closed `evolve export` |
+| `LOOPWRIGHT_GATE_AUTH_TOKEN` | Optional bearer token bound to `authCredentialRef` on remote `benchmark-gate.v1` endpoints |
 | `LOOPWRIGHT_MODELS_JSON` | Optional Pi `models.json` path for custom providers and endpoints |
 
 ## Exit codes

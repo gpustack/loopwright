@@ -289,11 +289,11 @@ When Stage 1 selects Mode 2, keep `registry.yaml` and `controller.yaml` outside 
 When Stage 1 selects Mode 3, keep campaign state (`--state`) strictly outside `--repo` and bind every mutable region to `evolve-block-guard.v1`:
 
 1. Fetch the Mode 3 Markdown guides linked from `llms.txt` (`Evolutionary Campaign`, `Evolution Campaign`, `Taskpack`, and `CLI`) before authoring schemas.
-2. Confirm guarded `EVOLVE-BLOCK` source files (`allowedBlockIds`, `maxBlockBytes`), hardware `target.matrix` cell (`accelerator`, `isolationMode`, `driverConstraint`, Stage A static audit bounds), and held-out `benchmark-gate.v1` workloads plus `runner relay|worker` topology one question at a time.
-3. Confirm search `stages` (`single-target` or `specialist-then-portfolio`), `population` islands and `nicheAxes`, multi-objective `objectives`, `budgets`, optional read-only `teamEvolution`, `export` format (`dir` or `oci-layout`), and required secrets (`LOOPWRIGHT_PROVIDER_TOKEN`, `LOOPWRIGHT_BENCHMARK_GATE_URL`, `LOOPWRIGHT_GATE_SIGNING_SECRET`).
+2. Confirm guarded `EVOLVE-BLOCK` source files (`allowedBlockIds`, `maxBlockBytes`), `evaluationMode` (`host-execution` default, or `benchmark-gate` with hardware `target.matrix` cell and external `benchmark-gate.v1` endpoint), one question at a time.
+3. Confirm search `stages` (`single-target` or `specialist-then-portfolio`), `population` islands and `nicheAxes`, multi-objective `objectives`, `budgets`, optional read-only `teamEvolution`, `export` format (`dir` or `oci-layout`), and required secrets (`LOOPWRIGHT_PROVIDER_TOKEN`, plus `LOOPWRIGHT_BENCHMARK_GATE_URL` and `LOOPWRIGHT_GATE_SIGNING_SECRET` for `benchmark-gate`).
 4. Confirm the Stage 5 summary table before writing `.loopwright/taskpack.yaml` and `.loopwright/campaign.yaml`.
 5. Validate offline with `loopwright evolve check --campaign .loopwright/campaign.yaml --repo . --json`.
-6. Qualify locally with a loopback `runner relay` + `runner worker` (`probeMode: synthetic_fixture`, `--allow-synthetic-probe`) before running against live physical hardware (`loopwright evolve run|resume|status|inspect|export`).
+6. Qualify locally with `evaluationMode: host-execution` (or an external loopback `benchmark-gate.v1` fixture with `--allow-synthetic-probe`) before running production campaigns (`loopwright evolve run|resume|status|inspect|summary|export`).
 
 ---
 

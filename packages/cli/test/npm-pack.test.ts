@@ -102,9 +102,9 @@ test('pack-npm: builds single @gpustack/loopwright tarball, keeps workspace pack
       assert.equal(entry.import.includes('node_modules'), false, `${subpath} import must not reference node_modules`);
       assert.equal(entry.types.includes('node_modules'), false, `${subpath} types must not reference node_modules`);
     }
+    assert.equal(installedManifest.bundledDependencies.length, 11);
     assert.ok(installedManifest.bundledDependencies.includes('@loopwright/taskpack'));
     assert.ok(installedManifest.bundledDependencies.includes('@loopwright/github-app'));
-    assert.ok(installedManifest.bundledDependencies.includes('@loopwright/hardware-runner'));
     assert.ok(installedManifest.bundledDependencies.includes('@loopwright/evolution'));
     assert.ok(
       'minimatch' in installedManifest.dependencies,
@@ -116,7 +116,7 @@ test('pack-npm: builds single @gpustack/loopwright tarball, keeps workspace pack
       [
         '--input-type=module',
         '-e',
-        "const tp = await import('@loopwright/taskpack'); const gh = await import('@loopwright/github-app'); const hr = await import('@loopwright/hardware-runner'); const ev = await import('@loopwright/evolution'); if (tp.TaskpackError !== gh.GitHubAppError) throw new Error('error identity mismatch'); if (hr.HARDWARE_RUNNER_PACKAGE_NAME !== '@loopwright/hardware-runner') throw new Error('hardware-runner export mismatch'); if (ev.EVOLUTION_PACKAGE_NAME !== '@loopwright/evolution') throw new Error('evolution export mismatch');",
+        "const tp = await import('@loopwright/taskpack'); const gh = await import('@loopwright/github-app'); const ev = await import('@loopwright/evolution'); if (tp.TaskpackError !== gh.GitHubAppError) throw new Error('error identity mismatch'); if (ev.EVOLUTION_PACKAGE_NAME !== '@loopwright/evolution') throw new Error('evolution export mismatch');",
       ],
       { cwd: installedPkgRoot, encoding: 'utf8', timeout: 10000 },
     );
@@ -136,14 +136,11 @@ test('pack-npm: builds single @gpustack/loopwright tarball, keeps workspace pack
     assert.match(helpRun.stdout, /suite check --suite FILE/);
     assert.match(helpRun.stdout, /suite resolve --suite FILE/);
     assert.match(helpRun.stdout, /app-serve --config FILE/);
-    assert.match(helpRun.stdout, /runner relay --config FILE/);
-    assert.match(helpRun.stdout, /runner worker --config FILE/);
+    assert.doesNotMatch(helpRun.stdout, /\brunner\s+(?:relay|worker)\b/);
 
-    const runnerHelpRun = spawnSync(process.execPath, [binPath, 'runner', '--help'], { encoding: 'utf8', timeout: 10000 });
-    assert.equal(runnerHelpRun.status, 0, `loopwright runner --help failed: ${runnerHelpRun.stderr}`);
-    assert.match(runnerHelpRun.stdout, /^loopwright 0\.1\.0-rc1 runner\n/);
-    assert.match(runnerHelpRun.stdout, /runner relay --config FILE/);
-    assert.match(runnerHelpRun.stdout, /runner worker --config FILE/);
+    const runnerUsageRun = spawnSync(process.execPath, [binPath, 'runner', 'relay', '--config', 'relay.yaml', '--json'], { encoding: 'utf8', timeout: 10000 });
+    assert.equal(runnerUsageRun.status, 2, `removed runner relay must exit 2: ${runnerUsageRun.stdout}${runnerUsageRun.stderr}`);
+    assert.match(runnerUsageRun.stdout, /"code":"CLI_USAGE"/);
 
     const evolveHelpRun = spawnSync(process.execPath, [binPath, 'evolve', '--help'], { encoding: 'utf8', timeout: 10000 });
     assert.equal(evolveHelpRun.status, 0, `loopwright evolve --help failed: ${evolveHelpRun.stderr}`);

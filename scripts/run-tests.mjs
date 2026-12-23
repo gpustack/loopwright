@@ -22,7 +22,6 @@ const PACKAGES = [
   'decisions',
   'taskpack',
   'github-app',
-  'hardware-runner',
   'evolution',
 ];
 
@@ -59,9 +58,7 @@ const PRIORITY_WEIGHTS = new Map([
   ['reconcile.test.js', 35],
   ['progress-capacity.test.js', 35],
   ['gate.test.js', 34],
-  ['e2e-nat-loopback.test.js', 30],
   ['turnkey-action-overlay.test.js', 26],
-  ['worker.test.js', 25],
   ['docs-and-site.test.js', 24],
   ['npm-pack.test.js', 21],
   ['evolve-snapshot.test.js', 20],

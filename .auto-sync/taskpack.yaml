@@ -38,7 +38,6 @@ spec:
       - packages/decisions/**
       - packages/evolution/**
       - packages/github-app/**
-      - packages/hardware-runner/**
       - packages/memory/**
       - packages/state/**
       - packages/taskpack-runner/**

@@ -16,16 +16,14 @@ import {
 import { SecretScrubber } from '@loopwright/core';
 import { SecretScrubber as TaskpackSecretScrubber, loadDeclarativeTaskpack } from '@loopwright/taskpack';
 import {
-  runHardwareWorker,
-  startRelayServer,
-  type WorkerConfig,
-} from '@loopwright/hardware-runner';
+  makeDefaultHardwareProvenance,
+  startFakeBenchmarkGate,
+} from '../../controller/test/fake-benchmark-gate.js';
 import { createCliEvolutionEvaluator } from '../src/evolve.js';
 import { evolutionExitCode, main as cliMain } from '../src/main.js';
 
 const MAIN = fileURLToPath(new URL('../src/main.js', import.meta.url));
 const BENCH_HMAC_SECRET = 'evolve-cli-bench-hmac-secret-0123456789abcdef';
-const WORKER_BEARER_TOKEN = 'evolve-cli-worker-token-0123456789abcdef';
 const LOCAL_OAI_KEY = 'sk-evolve-cli-test-secret-0123456789abcdef';
 
 function sha256Hex(data: Uint8Array | string): string {
@@ -311,6 +309,7 @@ test('evolve-cli: evolve check validates campaign manifests and fails closed wit
           '  name: cli-check-campaign',
           'spec:',
           '  taskpack: .loopwright/taskpack.yaml',
+          '  evaluationMode: benchmark-gate',
           '  targetCellId: cuda-sm90',
           '  stages:',
           '    mode: single-target',
@@ -400,6 +399,54 @@ test('evolve-cli: evolve check validates campaign manifests and fails closed wit
     );
     assert.equal(missingStatus.status, 4, missingStatus.stdout + missingStatus.stderr);
     assert.equal(JSON.parse(missingStatus.stdout).data.code, 'EVOLUTION_NOT_FOUND');
+
+    // Default host-execution campaign omits targetCellId and prints target=host cleanly
+    const hostCampaign = join(root, 'host-campaign.yaml');
+    await writeFile(
+      hostCampaign,
+      [
+        'apiVersion: loopwright.dev/v1alpha1',
+        'kind: EvolutionCampaign',
+        'metadata:',
+        '  name: cli-host-check',
+        'spec:',
+        '  taskpack: .loopwright/taskpack.yaml',
+        '  stages:',
+        '    mode: single-target',
+        '  population:',
+        '    islands: 1',
+        '    migrationIntervalGenerations: 2',
+        '    maxMigrationElites: 1',
+        '    nicheAxes:',
+        '      - id: bound_pipeline',
+        '        kind: enum',
+        '        values: [hbm, tensor_cube]',
+        '  sampling:',
+        '    noveltyDecayLambda: 1.0',
+        '    mutationWeights:',
+        '      diff_tune: 0.5',
+        '      full_rewrite: 0.5',
+        '      crossover: 0.0',
+        '    modelBandit: deterministic-round-robin',
+        '    maxCrossoversPerPrompt: 1',
+        '  objectives:',
+        '    - metric: latency_us_p50',
+        '      direction: minimize',
+        '  budgets:',
+        '    maxGenerations: 1',
+        '    maxEvaluations: 1',
+        '    maxConcurrentEvaluations: 1',
+        '    scratchpadIntervalGenerations: 1',
+      ].join('\n'),
+      { mode: 0o600 },
+    );
+    const hostCheckRes = spawnSync(
+      process.execPath,
+      [MAIN, 'evolve', 'check', '--campaign', hostCampaign, '--repo', repoDir],
+      { encoding: 'utf8', timeout: 10_000, env: { PATH: '/usr/bin:/bin', LOCAL_OAI_KEY } },
+    );
+    assert.equal(hostCheckRes.status, 0, hostCheckRes.stdout + hostCheckRes.stderr);
+    assert.match(hostCheckRes.stdout, /target=host/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -409,96 +456,46 @@ test('evolve-cli: end-to-end specialist-then-portfolio run, SIGINT pause + resum
   const realTmp = await realpath(tmpdir());
   const root = await mkdtemp(join(realTmp, 'lw-evolve-cli-e2e-'));
 
-  const relayCasDir = join(root, 'relay-cas');
-  const workerWorkDir = join(root, 'worker-work');
-  const workloadsDir = join(root, 'workloads');
-  await mkdir(workerWorkDir, { recursive: true, mode: 0o700 });
+  const bs1Cubin = buildElf64Cubin(['flash_decode_bs1_sm90a']);
+  const bs16Cubin = buildElf64Cubin(['flash_decode_bs16_sm90a']);
+  const routerCubin = buildElf64Cubin(['flash_decode_portfolio_router_sm90a']);
+  const bs1CubinHex = bs1Cubin.toString('hex');
 
-  for (const [workloadId, lat, rps] of [
-    ['decode-bs1-4k', 28, 2200] as const,
-    ['decode-bs16-8k', 64, 5400] as const,
-    ['decode-portfolio-holdout', 44, 4100] as const,
-  ]) {
-    await mkdir(join(workloadsDir, workloadId), { recursive: true, mode: 0o700 });
-    const evalScript = [
-      `#!${process.execPath}`,
-      'const payload = {',
-      '  status: "approved",',
-      `  metrics: { latency_us_p50: ${lat}, goodput_rps: ${rps}, max_ulp: 1 },`,
-      '  bucketMetrics: [',
-      `    { bucketId: ${JSON.stringify(workloadId)}, dimensions: { bs: ${workloadId.includes('bs16') ? 16 : 1} }, metrics: { latency_us_p50: ${lat}, goodput_rps: ${rps}, max_ulp: 1 } }`,
-      '  ],',
-      '  hardwareDiagnostics: { boundPipeline: "tensor_cube", occupancyPct: 78, rooflineHeadroom: 1.12 }',
-      '};',
-      'process.stdout.write("LOOPWRIGHT_STAGE_B_RESULT:" + JSON.stringify(payload) + "\\n");',
-      '',
-    ].join('\n');
-    const evalPath = join(workloadsDir, workloadId, 'evaluate.sh');
-    await writeFile(evalPath, evalScript, { mode: 0o755 });
-    await chmod(evalPath, 0o755);
-  }
+  const workloadMetrics: Readonly<Record<string, { readonly lat: number; readonly rps: number; readonly bs: number }>> = {
+    'decode-bs1-4k': { lat: 28, rps: 2200, bs: 1 },
+    'decode-bs16-8k': { lat: 64, rps: 5400, bs: 16 },
+    'decode-portfolio-holdout': { lat: 44, rps: 4100, bs: 1 },
+  };
 
-  const bs1CubinHex = buildElf64Cubin(['flash_decode_bs1_sm90a']).toString('hex');
-  const bs16CubinHex = buildElf64Cubin(['flash_decode_bs16_sm90a']).toString('hex');
-  const routerCubinHex = buildElf64Cubin(['flash_decode_portfolio_router_sm90a']).toString('hex');
-
-  const buildScript = [
-    `#!${process.execPath}`,
-    'const fs = require("node:fs");',
-    'const path = require("node:path");',
-    'const src = fs.readFileSync("src/kernels/flash_decode.cu", "utf8");',
-    'const outDir = process.env.LOOPWRIGHT_STAGE_A_OUT;',
-    'if (src.includes("PORTFOLIO_ROUTER_DISPATCH")) {',
-    `  fs.writeFileSync(path.join(outDir, "portfolio_router.cubin"), Buffer.from(${JSON.stringify(routerCubinHex)}, "hex"));`,
-    '} else if (src.includes("SPECIALIST_BS16")) {',
-    `  fs.writeFileSync(path.join(outDir, "spec_bs16.cubin"), Buffer.from(${JSON.stringify(bs16CubinHex)}, "hex"));`,
-    '} else {',
-    `  fs.writeFileSync(path.join(outDir, "spec_bs1.cubin"), Buffer.from(${JSON.stringify(bs1CubinHex)}, "hex"));`,
-    '}',
-    '',
-  ].join('\n');
-
-  const relay = await startRelayServer({
-    port: 0,
-    casDir: relayCasDir,
-    controllerSigningSecret: BENCH_HMAC_SECRET,
-    workerTokens: [WORKER_BEARER_TOKEN],
-    leaseTtlMs: 30_000,
-    sweepIntervalMs: 150,
-  });
-
-  const workerAbort = new AbortController();
-  let workerFatalError: unknown = null;
-  const workerPromise = runHardwareWorker({
-    config: {
-      workerId: 'evolve-cli-worker',
-      relayUrl: relay.url,
-      workerToken: WORKER_BEARER_TOKEN,
-      workDir: workerWorkDir,
-      heldOutWorkloadsDir: workloadsDir,
-      sandboxBackend: 'native_os',
-      capabilities: {
-        accelerator: 'sm_90a',
-        isolationModes: ['whole_device'],
-        deviceCount: 1,
-        driverVersion: '550.90.07',
-        workloadIds: ['decode-bs1-4k', 'decode-bs16-8k', 'decode-portfolio-holdout'],
-      },
-      pollWaitMs: 40,
-      heartbeatIntervalMs: 250,
-      requestTimeoutMs: 15_000,
-      stageATimeoutMs: 45_000,
-      stageBTimeoutMs: 45_000,
-      toolchainPaths: [join(process.execPath, '..')],
-      probeMode: 'synthetic_fixture',
-    } satisfies WorkerConfig,
-    once: false,
-    signal: workerAbort.signal,
-    registerProcessSignalHandlers: false,
-  }).catch((err: unknown) => {
-    if (!workerAbort.signal.aborted) {
-      workerFatalError = err;
-    }
+  const gate = await startFakeBenchmarkGate({
+    signingSecret: BENCH_HMAC_SECRET,
+    evaluate: ctx => {
+      const workloadId = ctx.request.heldOutWorkloadId;
+      const spec = workloadMetrics[workloadId] ?? { lat: 28, rps: 2200, bs: 1 };
+      const src = ctx.getCandidateFile('src/kernels/flash_decode.cu')?.toString('utf8') ?? '';
+      let art;
+      if (src.includes('PORTFOLIO_ROUTER_DISPATCH')) {
+        art = ctx.registerOutputBlob('portfolio_router.cubin', routerCubin, 'application/octet-stream');
+      } else if (src.includes('SPECIALIST_BS16')) {
+        art = ctx.registerOutputBlob('spec_bs16.cubin', bs16Cubin, 'application/octet-stream');
+      } else {
+        art = ctx.registerOutputBlob('spec_bs1.cubin', bs1Cubin, 'application/octet-stream');
+      }
+      return {
+        status: 'approved',
+        metrics: { latency_us_p50: spec.lat, goodput_rps: spec.rps, max_ulp: 1 },
+        bucketMetrics: [
+          {
+            bucketId: workloadId,
+            dimensions: { bs: spec.bs },
+            metrics: { latency_us_p50: spec.lat, goodput_rps: spec.rps, max_ulp: 1 },
+          },
+        ],
+        hardwareDiagnostics: { boundPipeline: 'tensor_cube', occupancyPct: 78, rooflineHeadroom: 1.12 },
+        hardwareProvenance: makeDefaultHardwareProvenance(ctx.request, { driverVersion: '550.90.07' }),
+        outputArtifacts: [art],
+      };
+    },
   });
 
   // Mock loopback SSE provider returning a write tool call + completed submission
@@ -664,6 +661,7 @@ test('evolve-cli: end-to-end specialist-then-portfolio run, SIGINT pause + resum
           '  name: cli-portfolio-e2e',
           'spec:',
           '  taskpack: .loopwright/taskpack.yaml',
+          '  evaluationMode: benchmark-gate',
           '  targetCellId: cuda-sm90',
           '  stages:',
           '    mode: specialist-then-portfolio',
@@ -702,7 +700,6 @@ test('evolve-cli: end-to-end specialist-then-portfolio run, SIGINT pause + resum
         ].join('\n'),
       },
       'src/kernels/flash_decode.cu': { content: BASELINE_KERNEL_SOURCE },
-      'scripts/build.sh': { content: buildScript, executable: true },
     });
 
     const campaignFile = join(repoDir, '.loopwright', 'campaign.yaml');
@@ -711,7 +708,7 @@ test('evolve-cli: end-to-end specialist-then-portfolio run, SIGINT pause + resum
       PATH: '/usr/bin:/bin',
       LOOPWRIGHT_MODELS_JSON: modelsJsonPath,
       LOOPWRIGHT_ALLOW_MANIFEST_CUSTOM_BASE_URL: 'true',
-      LOOPWRIGHT_BENCHMARK_GATE_URL: `${relay.url}/v1/benchmark/jobs`,
+      LOOPWRIGHT_BENCHMARK_GATE_URL: gate.jobsUrl,
       LOOPWRIGHT_GATE_SIGNING_SECRET: BENCH_HMAC_SECRET,
       LOCAL_OAI_KEY,
     };
@@ -874,13 +871,10 @@ test('evolve-cli: end-to-end specialist-then-portfolio run, SIGINT pause + resum
     assert.equal(tamperedExport.status, 4, tamperedExport.stdout + tamperedExport.stderr);
     assert.equal(JSON.parse(tamperedExport.stdout.trim()).data.code, 'ARTIFACT_INVALID');
   } finally {
-    workerAbort.abort();
-    await workerPromise;
-    await relay.close();
+    await gate.close();
     await new Promise<void>(resolveClose => sseServer.close(() => resolveClose()));
     await rm(root, { recursive: true, force: true });
   }
-  assert.equal(workerFatalError, null);
 });
 
 test('evolve-cli: overlapping --state inside --repo fails closed with EVOLUTION_SCHEMA_INVALID (exit 2)', async () => {
@@ -942,6 +936,7 @@ test('evolve-cli: overlapping --state inside --repo fails closed with EVOLUTION_
           '  name: cli-disjoint-camp',
           'spec:',
           '  taskpack: .loopwright/taskpack.yaml',
+          '  evaluationMode: benchmark-gate',
           '  targetCellId: cuda-sm90',
           '  stages:',
           '    mode: single-target',
@@ -994,78 +989,22 @@ test('evolve-cli: teamEvolution.enabled triggers isolated read-only LocalRunStor
   const realTmp = await realpath(tmpdir());
   const root = await mkdtemp(join(realTmp, 'lw-evolve-cli-team-sup-'));
 
-  const relayCasDir = join(root, 'relay-cas');
-  const workerWorkDir = join(root, 'worker-work');
-  const workloadsDir = join(root, 'workloads');
-  await mkdir(workerWorkDir, { recursive: true, mode: 0o700 });
-  await mkdir(join(workloadsDir, 'decode-bs1-4k'), { recursive: true, mode: 0o700 });
-
-  const evalScript = [
-    `#!${process.execPath}`,
-    'const payload = {',
-    '  status: "approved",',
-    '  metrics: { latency_us_p50: 40, goodput_rps: 2000, max_ulp: 1 },',
-    '  bucketMetrics: [',
-    '    { bucketId: "decode-bs1-4k", dimensions: { bs: 1 }, metrics: { latency_us_p50: 40, goodput_rps: 2000, max_ulp: 1 } }',
-    '  ],',
-    '  hardwareDiagnostics: { boundPipeline: "tensor_cube", occupancyPct: 75, rooflineHeadroom: 1.25 }',
-    '};',
-    'process.stdout.write("LOOPWRIGHT_STAGE_B_RESULT:" + JSON.stringify(payload) + "\\n");',
-    '',
-  ].join('\n');
-  const evalPath = join(workloadsDir, 'decode-bs1-4k', 'evaluate.sh');
-  await writeFile(evalPath, evalScript, { mode: 0o755 });
-  await chmod(evalPath, 0o755);
-
-  const cubinHex = buildElf64Cubin(['flash_decode_team_sm90a']).toString('hex');
-  const buildScript = [
-    `#!${process.execPath}`,
-    'const fs = require("node:fs");',
-    'const path = require("node:path");',
-    'const outDir = process.env.LOOPWRIGHT_STAGE_A_OUT;',
-    `fs.writeFileSync(path.join(outDir, "team_kernel.cubin"), Buffer.from(${JSON.stringify(cubinHex)}, "hex"));`,
-    '',
-  ].join('\n');
-
-  const relay = await startRelayServer({
-    port: 0,
-    casDir: relayCasDir,
-    controllerSigningSecret: BENCH_HMAC_SECRET,
-    workerTokens: [WORKER_BEARER_TOKEN],
-    leaseTtlMs: 30_000,
-    sweepIntervalMs: 150,
-  });
-
-  const workerAbort = new AbortController();
-  let workerFatalError: unknown = null;
-  const workerPromise = runHardwareWorker({
-    config: {
-      workerId: 'evolve-cli-team-worker',
-      relayUrl: relay.url,
-      workerToken: WORKER_BEARER_TOKEN,
-      workDir: workerWorkDir,
-      heldOutWorkloadsDir: workloadsDir,
-      sandboxBackend: 'native_os',
-      capabilities: {
-        accelerator: 'sm_90a',
-        isolationModes: ['whole_device'],
-        deviceCount: 1,
-        driverVersion: '550.90.07',
-        workloadIds: ['decode-bs1-4k'],
-      },
-      pollWaitMs: 40,
-      heartbeatIntervalMs: 250,
-      requestTimeoutMs: 15_000,
-      stageATimeoutMs: 45_000,
-      stageBTimeoutMs: 45_000,
-      toolchainPaths: [join(process.execPath, '..')],
-      probeMode: 'synthetic_fixture',
-    } satisfies WorkerConfig,
-    once: false,
-    signal: workerAbort.signal,
-    registerProcessSignalHandlers: false,
-  }).catch((err: unknown) => {
-    if (!workerAbort.signal.aborted) workerFatalError = err;
+  const teamCubin = buildElf64Cubin(['flash_decode_team_sm90a']);
+  const gate = await startFakeBenchmarkGate({
+    signingSecret: BENCH_HMAC_SECRET,
+    evaluate: ctx => {
+      const art = ctx.registerOutputBlob('team_kernel.cubin', teamCubin, 'application/octet-stream');
+      return {
+        status: 'approved',
+        metrics: { latency_us_p50: 40, goodput_rps: 2000, max_ulp: 1 },
+        bucketMetrics: [
+          { bucketId: 'decode-bs1-4k', dimensions: { bs: 1 }, metrics: { latency_us_p50: 40, goodput_rps: 2000, max_ulp: 1 } },
+        ],
+        hardwareDiagnostics: { boundPipeline: 'tensor_cube', occupancyPct: 75, rooflineHeadroom: 1.25 },
+        hardwareProvenance: makeDefaultHardwareProvenance(ctx.request, { driverVersion: '550.90.07' }),
+        outputArtifacts: [art],
+      };
+    },
   });
 
   let mutateTurn = 0;
@@ -1288,6 +1227,7 @@ test('evolve-cli: teamEvolution.enabled triggers isolated read-only LocalRunStor
           '  name: cli-team-sup-camp',
           'spec:',
           '  taskpack: .loopwright/taskpack.yaml',
+          '  evaluationMode: benchmark-gate',
           '  targetCellId: cuda-sm90',
           '  stages:',
           '    mode: single-target',
@@ -1326,7 +1266,6 @@ test('evolve-cli: teamEvolution.enabled triggers isolated read-only LocalRunStor
         ].join('\n'),
       },
       'src/kernels/flash_decode.cu': { content: BASELINE_KERNEL_SOURCE },
-      'scripts/build.sh': { content: buildScript, executable: true },
     });
 
     const stateDir = join(root, 'campaign-state');
@@ -1334,7 +1273,7 @@ test('evolve-cli: teamEvolution.enabled triggers isolated read-only LocalRunStor
       PATH: '/usr/bin:/bin',
       LOOPWRIGHT_MODELS_JSON: modelsJsonPath,
       LOOPWRIGHT_ALLOW_MANIFEST_CUSTOM_BASE_URL: 'true',
-      LOOPWRIGHT_BENCHMARK_GATE_URL: `${relay.url}/v1/benchmark/jobs`,
+      LOOPWRIGHT_BENCHMARK_GATE_URL: gate.jobsUrl,
       LOOPWRIGHT_GATE_SIGNING_SECRET: BENCH_HMAC_SECRET,
       LOCAL_OAI_KEY,
     };
@@ -1361,95 +1300,32 @@ test('evolve-cli: teamEvolution.enabled triggers isolated read-only LocalRunStor
     assert.equal(inspectEnv.data.teamConfigs.length, 2, 'incumbent + synthesized trial team must be recorded');
     assert.ok(inspectEnv.data.teamConfigs.some(tc => tc.patchCasDigest !== null));
   } finally {
-    workerAbort.abort();
-    await workerPromise;
-    await relay.close();
+    await gate.close();
     await new Promise<void>(resolveClose => sseServer.close(() => resolveClose()));
     await rm(root, { recursive: true, force: true });
   }
-  assert.equal(workerFatalError, null);
 });
 
 test('evolve-cli: exact whitespace/comment clone edit is rejected with NOVELTY_CLONE_REJECTED and 0 hardware benchmark dispatches', { timeout: 120000 }, async () => {
   const realTmp = await realpath(tmpdir());
   const root = await mkdtemp(join(realTmp, 'lw-evolve-cli-novelty-'));
 
-  const relayCasDir = join(root, 'relay-cas');
-  const workerWorkDir = join(root, 'worker-work');
-  const workloadsDir = join(root, 'workloads');
-  await mkdir(workerWorkDir, { recursive: true, mode: 0o700 });
-  await mkdir(join(workloadsDir, 'decode-bs1-4k'), { recursive: true, mode: 0o700 });
-
-  const evalScript = [
-    `#!${process.execPath}`,
-    'const payload = {',
-    '  status: "approved",',
-    '  metrics: { latency_us_p50: 32, goodput_rps: 2800, max_ulp: 1 },',
-    '  bucketMetrics: [',
-    '    { bucketId: "decode-bs1-4k", dimensions: { bs: 1 }, metrics: { latency_us_p50: 32, goodput_rps: 2800, max_ulp: 1 } }',
-    '  ],',
-    '  hardwareDiagnostics: { boundPipeline: "tensor_cube", occupancyPct: 80, rooflineHeadroom: 1.15 }',
-    '};',
-    'process.stdout.write("LOOPWRIGHT_STAGE_B_RESULT:" + JSON.stringify(payload) + "\\n");',
-    '',
-  ].join('\n');
-  const evalPath = join(workloadsDir, 'decode-bs1-4k', 'evaluate.sh');
-  await writeFile(evalPath, evalScript, { mode: 0o755 });
-  await chmod(evalPath, 0o755);
-
-  const cubinHex = buildElf64Cubin(['flash_decode_novelty_sm90a']).toString('hex');
-  const buildScript = [
-    `#!${process.execPath}`,
-    'const fs = require("node:fs");',
-    'const path = require("node:path");',
-    'const outDir = process.env.LOOPWRIGHT_STAGE_A_OUT;',
-    `fs.writeFileSync(path.join(outDir, "novelty_kernel.cubin"), Buffer.from(${JSON.stringify(cubinHex)}, "hex"));`,
-    '',
-  ].join('\n');
-
-  const relay = await startRelayServer({
-    port: 0,
-    casDir: relayCasDir,
-    controllerSigningSecret: BENCH_HMAC_SECRET,
-    workerTokens: [WORKER_BEARER_TOKEN],
-    leaseTtlMs: 30_000,
-    sweepIntervalMs: 150,
-  });
-
-  let workerJobsProcessed = 0;
-  const workerAbort = new AbortController();
-  let workerFatalError: unknown = null;
-  const workerPromise = runHardwareWorker({
-    config: {
-      workerId: 'evolve-cli-novelty-worker',
-      relayUrl: relay.url,
-      workerToken: WORKER_BEARER_TOKEN,
-      workDir: workerWorkDir,
-      heldOutWorkloadsDir: workloadsDir,
-      sandboxBackend: 'native_os',
-      capabilities: {
-        accelerator: 'sm_90a',
-        isolationModes: ['whole_device'],
-        deviceCount: 1,
-        driverVersion: '550.90.07',
-        workloadIds: ['decode-bs1-4k'],
-      },
-      pollWaitMs: 40,
-      heartbeatIntervalMs: 250,
-      requestTimeoutMs: 15_000,
-      stageATimeoutMs: 45_000,
-      stageBTimeoutMs: 45_000,
-      toolchainPaths: [join(process.execPath, '..')],
-      probeMode: 'synthetic_fixture',
-    } satisfies WorkerConfig,
-    once: false,
-    signal: workerAbort.signal,
-    registerProcessSignalHandlers: false,
-    onJobSettled: () => {
-      workerJobsProcessed += 1;
+  const noveltyCubin = buildElf64Cubin(['flash_decode_novelty_sm90a']);
+  const gate = await startFakeBenchmarkGate({
+    signingSecret: BENCH_HMAC_SECRET,
+    evaluate: ctx => {
+      const art = ctx.registerOutputBlob('novelty_kernel.cubin', noveltyCubin, 'application/octet-stream');
+      return {
+        status: 'approved',
+        metrics: { latency_us_p50: 32, goodput_rps: 2800, max_ulp: 1 },
+        bucketMetrics: [
+          { bucketId: 'decode-bs1-4k', dimensions: { bs: 1 }, metrics: { latency_us_p50: 32, goodput_rps: 2800, max_ulp: 1 } },
+        ],
+        hardwareDiagnostics: { boundPipeline: 'tensor_cube', occupancyPct: 80, rooflineHeadroom: 1.15 },
+        hardwareProvenance: makeDefaultHardwareProvenance(ctx.request, { driverVersion: '550.90.07' }),
+        outputArtifacts: [art],
+      };
     },
-  }).catch((err: unknown) => {
-    if (!workerAbort.signal.aborted) workerFatalError = err;
   });
 
   let sseTurn = 0;
@@ -1591,6 +1467,7 @@ test('evolve-cli: exact whitespace/comment clone edit is rejected with NOVELTY_C
           '  name: cli-novelty-camp',
           'spec:',
           '  taskpack: .loopwright/taskpack.yaml',
+          '  evaluationMode: benchmark-gate',
           '  targetCellId: cuda-sm90',
           '  stages:',
           '    mode: single-target',
@@ -1621,7 +1498,6 @@ test('evolve-cli: exact whitespace/comment clone edit is rejected with NOVELTY_C
         ].join('\n'),
       },
       'src/kernels/flash_decode.cu': { content: BASELINE_KERNEL_SOURCE },
-      'scripts/build.sh': { content: buildScript, executable: true },
     });
 
     const stateDir = join(root, 'campaign-state');
@@ -1629,7 +1505,7 @@ test('evolve-cli: exact whitespace/comment clone edit is rejected with NOVELTY_C
       PATH: '/usr/bin:/bin',
       LOOPWRIGHT_MODELS_JSON: modelsJsonPath,
       LOOPWRIGHT_ALLOW_MANIFEST_CUSTOM_BASE_URL: 'true',
-      LOOPWRIGHT_BENCHMARK_GATE_URL: `${relay.url}/v1/benchmark/jobs`,
+      LOOPWRIGHT_BENCHMARK_GATE_URL: gate.jobsUrl,
       LOOPWRIGHT_GATE_SIGNING_SECRET: BENCH_HMAC_SECRET,
       LOCAL_OAI_KEY,
     };
@@ -1643,7 +1519,7 @@ test('evolve-cli: exact whitespace/comment clone edit is rejected with NOVELTY_C
       '--json',
     ], cliEnv);
     assert.equal(runRes.status, 0, runRes.stdout + runRes.stderr);
-    assert.equal(workerJobsProcessed, 1, 'clone candidate must trigger 0 hardware benchmark dispatches');
+    assert.equal(gate.requests.length, 1, 'clone candidate must trigger 0 hardware benchmark dispatches');
 
     const runEnv = JSON.parse(runRes.stdout.trim()) as {
       data: {
@@ -1668,13 +1544,10 @@ test('evolve-cli: exact whitespace/comment clone edit is rejected with NOVELTY_C
       1,
     );
   } finally {
-    workerAbort.abort();
-    await workerPromise;
-    await relay.close();
+    await gate.close();
     await new Promise<void>(resolveClose => sseServer.close(() => resolveClose()));
     await rm(root, { recursive: true, force: true });
   }
-  assert.equal(workerFatalError, null);
 });
 
 test('evolve-cli: 1-role cross-provider TeamPatch binds OPENAI_API_KEY and never leaks ANTHROPIC_API_KEY to openai endpoint', async () => {
@@ -1795,6 +1668,7 @@ test('evolve-cli: 1-role cross-provider TeamPatch binds OPENAI_API_KEY and never
       '  name: xprov-camp',
       'spec:',
       '  taskpack: .loopwright/taskpack.yaml',
+      '  evaluationMode: benchmark-gate',
       '  targetCellId: cuda-sm90',
       '  stages:',
       '    mode: single-target',

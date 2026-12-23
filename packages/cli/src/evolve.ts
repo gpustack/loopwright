@@ -962,7 +962,7 @@ export function createCliEvolutionEvaluator(options: {
         artifactsDir,
         runSucceeded,
         coreScrubber,
-        proposal.manifest.spec.evaluationMode ?? 'benchmark-gate',
+        proposal.manifest.spec.evaluationMode ?? 'host-execution',
       );
 
       let finalStatus: IndividualStatus;

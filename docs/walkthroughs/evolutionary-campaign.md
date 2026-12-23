@@ -11,24 +11,18 @@ For single-run repository automation, follow [Declarative Taskpack](declarative-
 - [Step 1: Mark evolve blocks](#step-1-mark-evolve-blocks)
 - [Step 2: Author taskpack](#step-2-author-taskpack)
 - [Step 3: Author campaign](#step-3-author-campaign)
-- [Step 4: Start runner](#step-4-start-runner)
+- [Step 4: Configure evaluator](#step-4-configure-evaluator)
 - [Step 5: Run and export](#step-5-run-and-export)
 
 ## Overview
 
-![Hardware relay and outbound worker topology](../assets/diagrams/hardware-relay-flow.svg)
-
-<!-- flowchart LR
-  Control["Zone 1: Control Plane (CLI or GitHub Actions, Outbound HTTPS)"] -> DMZ["Zone 2: Relay DMZ (HTTPS Gate, HMAC Auth, Lease Fence, CAS)"] -> Firewall["Cluster Firewall (Zero Inbound Ports)"] -> Worker["Zone 3: Private GPU Cluster (Outbound Pull)"] -> Sandbox["Offline Zero-Network Docker (Stage A Build + Stage B Bench)"] -> Receipt["Signed Verdict Receipt"]
--->
-
-Evolutionary campaign mode separates candidate authoring from blind hardware evaluation across three zones:
+Evolutionary campaign mode separates candidate authoring from independent verification across four invariants:
 
 | Responsibility | Authored files | Runtime invariant |
 | --- | --- | --- |
 | Mutable span guard | `EVOLVE-BLOCK` markers and `evolve-block-guard.v1` | Outside bytes must match baseline SHA-256 exactly |
-| Hardware contract | `target.matrix[].hardware` and `benchmark-gate.v1` | Stage A static audit blocks forbidden symbols and excess spills |
-| Blind evaluation | Outbound `runner relay` and `runner worker` | Zero inbound GPU cluster ports; offline Stage B holdout data |
+| Evaluation contract | `evaluationMode` (`host-execution` or `benchmark-gate`) | Host checks or signed `benchmark-gate.v1` verdicts verify every candidate |
+| Hardware contract | Optional `target.matrix[].hardware` and `benchmark-gate.v1` | Optional external endpoint enforces static audit and holdout thresholds |
 | Archive and export | `.loopwright/campaign.yaml` and `loopwright evolve` | Fenced `campaign.sqlite` outside `--repo`; signed HMAC export |
 
 ## Prompt bootstrap
@@ -36,7 +30,7 @@ Evolutionary campaign mode separates candidate authoring from blind hardware eva
 To configure an evolutionary campaign through an interview-first flow before writing YAML files, paste this prompt into your coding agent inside the target repository:
 
 ```text
-Read https://docs.gpustack.ai/loopwright/llms.txt and its Bootstrap Interview Reference (https://docs.gpustack.ai/loopwright/references/bootstrap-interview.md). Inspect this repository first WITHOUT editing any files yet, then follow Evolutionary campaign mode (Mode 3) to interview me one question at a time with repository-grounded defaults on EVOLVE-BLOCK guarded files, target hardware cell and Stage A static audit limits, held-out benchmark-gate.v1 workloads and runner relay/worker topology, objectives, island/niche budgets, optional teamEvolution, and bundle export. Wait for my approval on the design summary before generating .loopwright/taskpack.yaml and .loopwright/campaign.yaml and validating with loopwright evolve check.
+Read https://docs.gpustack.ai/loopwright/llms.txt and its Bootstrap Interview Reference (https://docs.gpustack.ai/loopwright/references/bootstrap-interview.md). Inspect this repository first WITHOUT editing any files yet, then follow Evolutionary campaign mode (Mode 3) to interview me one question at a time with repository-grounded defaults on EVOLVE-BLOCK guarded files, evaluationMode (host-execution or optional benchmark-gate with target hardware cell), objectives, island/niche budgets, optional teamEvolution, and bundle export. Wait for my approval on the design summary before generating .loopwright/taskpack.yaml and .loopwright/campaign.yaml and validating with loopwright evolve check.
 ```
 
 ## Step 1: Mark evolve blocks
@@ -141,6 +135,7 @@ metadata:
   name: flash-decode-sm90a
 spec:
   taskpack: .loopwright/taskpack.yaml
+  evaluationMode: benchmark-gate # Optional
   targetCellId: cuda-h100-whole
   tracks: # Optional
     - triton
@@ -184,22 +179,20 @@ spec:
     outputDir: .loopwright-out/bundles/flash-decode-sm90a
 ```
 
-Validate both manifests and guarded files offline before starting any worker:
+Validate both manifests and guarded files offline before starting a campaign:
 
 ```sh
 loopwright evolve check --campaign .loopwright/campaign.yaml --repo . --json
 ```
 
-## Step 4: Start runner
+## Step 4: Configure evaluator
 
-Start the relay in a reachable DMZ or loopback host, then start outbound workers on private GPU hosts:
+Choose one evaluation mode for `spec.evaluationMode`:
 
-```sh
-loopwright runner relay --config "$HOME/loopwright-ops/relay.yaml" --json
-loopwright runner worker --config "$HOME/loopwright-ops/worker.yaml" --json
-```
+- **`host-execution` (default)**: Runs local `command.v1` checks directly on the host without requiring `targetCellId` or an external `benchmark-gate.v1` endpoint.
+- **`benchmark-gate` (opt-in)**: Submits candidates to your external HMAC-signed `benchmark-gate.v1` HTTPS or loopback endpoint (`LOOPWRIGHT_BENCHMARK_GATE_URL` and `LOOPWRIGHT_GATE_SIGNING_SECRET`).
 
-For offline smoke tests without GPUs, set `probeMode: synthetic_fixture` on the worker and pass `--allow-synthetic-probe` to `evolve run`. Omit `--allow-synthetic-probe` on real hardware so synthetic receipts fail closed (`HARDWARE_PROVENANCE_MISMATCH`).
+For synthetic benchmark fixtures without live hardware, pass `--allow-synthetic-probe` to `evolve run`. Omit `--allow-synthetic-probe` on real hardware so synthetic receipts fail closed (`HARDWARE_PROVENANCE_MISMATCH`).
 
 ## Step 5: Run and export
 
@@ -207,7 +200,7 @@ Export required secrets and point `--state` strictly outside `--repo`:
 
 ```sh
 export LOOPWRIGHT_PROVIDER_TOKEN="<provider-token>"
-export LOOPWRIGHT_BENCHMARK_GATE_URL="https://relay.example.internal/v1/benchmark/jobs"
+export LOOPWRIGHT_BENCHMARK_GATE_URL="https://gate.example.internal/v1/benchmark/jobs"
 export LOOPWRIGHT_GATE_SIGNING_SECRET="<hmac-secret>"
 
 loopwright evolve run --campaign .loopwright/campaign.yaml --state "$HOME/evo-state/flash-decode" --repo . --json
@@ -224,6 +217,6 @@ loopwright evolve export --campaign "$HOME/evo-state/flash-decode" --out "$HOME/
 
 ---
 
-**See also** — [Evolution Campaign](../configuration/evolution-campaign.md) (`EvolutionCampaign` schema and bundle contract) · [CLI](../operations/cli.md#evolution-campaigns) (`runner` and `evolve` subcommands) · [Taskpack](../configuration/taskpack.md) (`evolve-block-guard.v1` and `benchmark-gate.v1` declarations)
+**See also** — [Evolution Campaign](../configuration/evolution-campaign.md) (`EvolutionCampaign` schema and bundle contract) · [CLI](../operations/cli.md#evolution-campaigns) (`evolve` subcommands and exit codes) · [Taskpack](../configuration/taskpack.md) (`evolve-block-guard.v1` and `benchmark-gate.v1` declarations)
 
 **Next** → [Evolution Campaign](../configuration/evolution-campaign.md) — review `EvolutionCampaign` fields, stages, and bundle export rules.

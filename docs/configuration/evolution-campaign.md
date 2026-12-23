@@ -21,6 +21,7 @@ metadata:
   name: flash-decode-sm90a
 spec:
   taskpack: .loopwright/taskpack.yaml
+  evaluationMode: benchmark-gate # Optional
   targetCellId: cuda-h100-whole
   tracks: # Optional
     - triton
@@ -96,7 +97,7 @@ spec:
 
 Campaigns optimize either one target workload (`single-target`) or bucket-specialized kernels merged into a verified dispatcher (`specialist-then-portfolio`):
 
-- **Taskpack & cell binding**: `spec.taskpack` must point to a repository taskpack whose `target.matrix` declares `spec.targetCellId`.
+- **Taskpack & cell binding**: `spec.taskpack` points to a repository taskpack. Default `evaluationMode: host-execution` leaves `spec.targetCellId` optional; `evaluationMode: benchmark-gate` requires `spec.targetCellId` to match a `target.matrix` entry.
 - **Holdout isolation**: In `specialist-then-portfolio`, `portfolioHeldOutWorkloadId` must differ from every specialist `heldOutWorkloadId` and never enters specialist prompts.
 - **Ring-topology islands**: `1..16` islands maintain independent MAP-Elites archives and migrate rank-1 elites clockwise every `migrationIntervalGenerations`.
 - **Niche projection**: `1..4` `nicheAxes[]` (`enum` or `numeric_bins`) map observed metrics or hardware diagnostics into discrete cells.
@@ -134,6 +135,6 @@ Optional `spec.export` (or `loopwright evolve export`) writes deterministic, con
 
 ---
 
-**See also** — [Evolutionary Campaign](../walkthroughs/evolutionary-campaign.md) (end-to-end setup and `loopwright evolve` walkthrough) · [Task Contract](task-contract.md#hardware-target-cells) (hardware target cells, thresholds, and provenance) · [CLI](../operations/cli.md#evolution-campaigns) (`runner` and `evolve` subcommands)
+**See also** — [Evolutionary Campaign](../walkthroughs/evolutionary-campaign.md) (end-to-end setup and `loopwright evolve` walkthrough) · [Task Contract](task-contract.md#hardware-target-cells) (hardware target cells, thresholds, and provenance) · [CLI](../operations/cli.md#evolution-campaigns) (`evolve` subcommands and exit codes)
 
-**Next** → [Evolutionary Campaign](../walkthroughs/evolutionary-campaign.md) — mark `EVOLVE-BLOCK` spans, run a hardware relay, and export signed bundles.
+**Next** → [Evolutionary Campaign](../walkthroughs/evolutionary-campaign.md) — mark `EVOLVE-BLOCK` spans, configure an evaluator, and export signed bundles.

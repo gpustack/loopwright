@@ -79,7 +79,7 @@ On trigger events (`schedule`, `workflow_dispatch`, `repository_dispatch`, `rele
 
 ## CLI subcommands
 
-CLI limits total `argv` to `64` entries and repeatable `--role-model ROLE=PROVIDER/MODEL[:THINKING]` to `8` unique roles. `run`, `resume`, `step next`, and `step submit` accept `--allow-privileged` and `--allow-workflow-writes`; `run`, `step next`, and `step submit` also accept `--allow-host-mounts <csv>`; `reconcile` accepts `--allow-workflow-writes` only; managed `run --dry-run` (`--config`) and `runner` refuse all privilege flags.
+CLI limits total `argv` to `64` entries and repeatable `--role-model ROLE=PROVIDER/MODEL[:THINKING]` to `8` unique roles. `run`, `resume`, `step next`, and `step submit` accept `--allow-privileged` and `--allow-workflow-writes`; `run`, `step next`, and `step submit` also accept `--allow-host-mounts <csv>`; `reconcile` accepts `--allow-workflow-writes` only; managed `run --dry-run` (`--config`) refuses all privilege flags.
 
 | Subcommand | Required flags | Optional flags | Purpose |
 | --- | --- | --- | --- |
@@ -95,25 +95,24 @@ CLI limits total `argv` to `64` entries and repeatable `--role-model ROLE=PROVID
 | `status` | `--run-root`, `--run-id` | `--json` | Read current run stage, lease state, and checkpoint summary |
 | `inspect` | `--run-root`, `--run-id` | `--output`, `--json` | Export redacted receipts, `verifier-receipts.json`, `usage.json`, `candidate.files.json`, and `run-eval.json` |
 | `reconcile` | `--config`, `--registry`, `--registry-sha256`, `--repo`, `--run-root`, `--run-id`, `--receipt` | `--allow-workflow-writes`, `--output`, `--json`, `--output-format`, `--step-summary-file` | Settle an unknown external outcome with an authenticated receipt |
-| `closure` | None | `--repo`, `--output`, `--verify-failures`, `--json` | Audit the 26-capability closure matrix and 14-case failure suite |
+| `closure` | None | `--repo`, `--output`, `--verify-failures`, `--json` | Audit the 25-capability closure matrix and 14-case failure suite |
 | `app-serve` | `--config` | `--repo`, `--json` | Start the opt-in GitHub App HTTP webhook and token listener |
-| `runner relay` | `--config` | `--json` | Start the outbound-pull benchmark relay and CAS server |
-| `runner worker` | `--config` | `--once`, `--json` | Poll relay leases and execute two-stage hardware benchmarks |
 | `evolve check` | `--campaign` or `--bundle` | `--repo` (with `--campaign`), `--receipt-secret-env`, `--allow-synthetic-probe`, `--allow-host-attested`, `--json` | Validate an `EvolutionCampaign` manifest or offline `campaign-snapshot.v1` directory |
 | `evolve run` | `--campaign`, `--state` | `--repo`, `--out`, `--format`, `--allow-synthetic-probe`, `--json` | Run an evolutionary campaign over isolated child runs |
 | `evolve resume` | `--campaign` (or `--root`) | `--repo`, `--out`, `--format`, `--allow-synthetic-probe`, `--json` | Resume a paused or preempted campaign from `campaign.sqlite` |
 | `evolve status` | `--campaign` (or `--root`) | `--json` | Read campaign stage, generation, evaluations, and island state |
 | `evolve inspect` | `--campaign` (or `--root`) | `--island`, `--individual`, `--json` | Inspect Pareto frontier, niches, teams, and lineage edges |
+| `evolve summary` | `--campaign` (or `--root`), `--out` | `--overwrite`, `--json` | Export a Markdown summary of campaign results |
 | `evolve export` | `--campaign` (or `--root`), `--out` | `--snapshot`, `--format`, `--receipt-secret-env`, `--allow-synthetic-probe`, `--allow-host-attested`, `--overwrite`, `--json` | Export a verified `evolution-bundle.v1` package or `campaign-snapshot.v1` directory |
 | `evolve import` | `--bundle`, `--state` | `--receipt-secret-env`, `--allow-synthetic-probe`, `--allow-host-attested`, `--json` | Verify a `campaign-snapshot.v1` directory and initialize a fresh `campaign.sqlite` authority |
 
-### Runner and evolve environment
+### Evolution environment
 
 | Environment variable | Purpose |
 | --- | --- |
-| `LOOPWRIGHT_BENCHMARK_GATE_URL` | Fallback HTTPS or loopback `benchmark-gate.v1` submission URL for `runner relay` |
-| `LOOPWRIGHT_GATE_SIGNING_SECRET` | Required HMAC secret for benchmark submission and fail-closed `evolve export` (`BENCH_SIGNING_SECRET` fallback) |
-| `LOOPWRIGHT_GATE_AUTH_TOKEN` | Optional bearer token bound to `authCredentialRef` on remote `runner relay` endpoints |
+| `LOOPWRIGHT_BENCHMARK_GATE_URL` | Fallback HTTPS or loopback `benchmark-gate.v1` submission URL when `evaluationMode: benchmark-gate` |
+| `LOOPWRIGHT_GATE_SIGNING_SECRET` | Required HMAC secret for `benchmark-gate.v1` submission and fail-closed `evolve export` (`BENCH_SIGNING_SECRET` fallback) |
+| `LOOPWRIGHT_GATE_AUTH_TOKEN` | Optional bearer token bound to `authCredentialRef` on remote `benchmark-gate.v1` endpoints |
 | `LOOPWRIGHT_MODELS_JSON` | Optional Pi `models.json` path for custom providers and local model endpoints |
 
 ## CLI exit codes
@@ -122,12 +121,12 @@ CLI limits total `argv` to `64` entries and repeatable `--role-model ROLE=PROVID
 | --- | --- |
 | `0` | Completed, no change, successful static command, or `suite` `eligible`/`deferred`/`ignored` |
 | `2` | Usage, configuration, unknown `--domain`, or `TaskpackSuite`/`EvolutionCampaign` manifest rejected |
-| `3` | Unsupported capability, blocked work, `TEAM_ENVELOPE_VIOLATION`, `EXPORT_UNVERIFIED_FORBIDDEN`, `WORKER_DEVICE_QUARANTINED`, or `baseline_merge_conflict` |
+| `3` | Unsupported capability, blocked work, `TEAM_ENVELOPE_VIOLATION`, `EXPORT_UNVERIFIED_FORBIDDEN`, or `baseline_merge_conflict` |
 | `4` | Execution, acceptance, `DIGEST_LOCKFILE_DRIFT`, or artifact validation failed |
 | `5` | Allowance or campaign budget exhausted |
 | `6` | Deadline expired |
-| `7` | Reconciliation, `EVOLUTION_CONFLICT`, `EVOLUTION_LEASE_FENCED`, `EVOLUTION_CLOCK_DRIFT`, or fenced runner lease (`QUEUE_LEASE_FENCED`) |
-| `8` | Authoritative result unavailable, incident, store corruption, `RUNNER_TEARDOWN_FAILED`, or `RUNNER_TRANSPORT_ERROR` |
+| `7` | Reconciliation, `EVOLUTION_CONFLICT`, `EVOLUTION_LEASE_FENCED`, or `EVOLUTION_CLOCK_DRIFT` |
+| `8` | Authoritative result unavailable, incident, or store corruption |
 | `130` | Step cancellation, paused evolution campaign, or accounted `SIGINT` (subject to uncertainty precedence) |
 | `143` | Accounted `SIGTERM` (subject to uncertainty or fenced preemption precedence) |
 
