@@ -1082,3 +1082,116 @@ test('Integrated E2E: real command.v1 direct bucket checks -> HostExecutionEvalu
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('host-execution default: campaign passes checkEvolutionCampaign, runs, renders summary, and snapshots with evaluationMode and targetCellId omitted', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lw-host-default-e2e-')));
+  try {
+    const repoDir = join(root, 'repo');
+    const campaignRoot = join(root, 'campaign-state');
+    const snapshotDir = join(root, 'campaign-snapshot');
+    const importedStateDir = join(root, 'imported-state');
+
+    const revision = await initGitRepo(repoDir, {
+      '.loopwright/taskpack.yaml': { content: HOST_EXEC_TASKPACK_YAML },
+      'kernels/op.py': { content: 'def op(x):\n    return x\n' },
+    });
+
+    const manifest = parseEvolutionCampaignDocument({
+      apiVersion: 'loopwright.dev/v1alpha1',
+      kind: 'EvolutionCampaign',
+      metadata: { name: 'host-default-no-cell' },
+      spec: {
+        taskpack: '.loopwright/taskpack.yaml',
+        population: {
+          islands: 1,
+          migrationIntervalGenerations: 2,
+          maxMigrationElites: 1,
+          nicheAxes: [{ id: 'latency_us', kind: 'numeric_bins', edges: [0, 20, 50] }],
+        },
+        sampling: {
+          noveltyDecayLambda: 0.5,
+          mutationWeights: { diff_tune: 1.0, full_rewrite: 0.0, crossover: 0.0 },
+          maxCrossoversPerPrompt: 0,
+        },
+        objectives: [{ metric: 'latency_us', direction: 'minimize' }],
+        budgets: {
+          maxGenerations: 1,
+          maxEvaluations: 1,
+          maxConcurrentEvaluations: 1,
+        },
+      },
+    });
+
+    assert.equal(manifest.spec.evaluationMode, undefined);
+    assert.equal(manifest.spec.targetCellId, undefined);
+
+    const checked = await checkEvolutionCampaign({ manifest, repositoryRoot: repoDir });
+    assert.equal(checked.valid, true);
+    assert.equal(checked.evaluationMode, 'host-execution');
+    assert.equal(checked.targetCellId, undefined);
+
+    const runRes = await runEvolutionCampaign({
+      campaignRoot,
+      campaignId: 'camp-host-default-no-cell',
+      manifest,
+      repositoryRoot: repoDir,
+      baseRevision: revision,
+      evaluator: async proposal => ({
+        status: 'passed',
+        codeSlice: `def op(x):\n    return x + ${proposal.generation}\n`,
+        metrics: { latency_us: 11.5 },
+        evidenceDigest: makeDigest(`ev-${proposal.individualId}`),
+      }),
+    });
+    try {
+      assert.equal(runRes.campaign.status, 'completed');
+      assert.equal(runRes.campaign.evaluationsUsed, 1);
+
+      // exportEvolutionBundle rejects omitted evaluationMode as host-execution
+      await assert.rejects(
+        () => exportEvolutionBundle({
+          store: runRes.store,
+          campaignId: 'camp-host-default-no-cell',
+          outputDir: join(root, 'forbidden-bundle'),
+          allowUnverifiedSignature: true,
+        }),
+        (err: unknown) =>
+          err instanceof EvolutionError
+          && err.code === 'EVOLUTION_ATTESTED_BUNDLE_FORBIDDEN_IN_HOST_MODE',
+      );
+
+      // Summary renders host-execution cleanly without Target Cell line
+      const summaryMd = renderCampaignSummaryMarkdown({
+        campaign: (await runRes.store.getCampaign('camp-host-default-no-cell'))!,
+        islands: await runRes.store.listIslands('camp-host-default-no-cell'),
+        individuals: await runRes.store.listIndividuals('camp-host-default-no-cell'),
+        teamConfigs: await runRes.store.listTeamConfigs('camp-host-default-no-cell'),
+        lineageEdges: await runRes.store.listLineageEdges('camp-host-default-no-cell'),
+        modelBanditArms: await runRes.store.listModelBanditArms('camp-host-default-no-cell'),
+        scratchpadSnapshots: await runRes.store.listScratchpadSnapshots('camp-host-default-no-cell'),
+        snapshotProvenance: null,
+      });
+      assert.match(summaryMd, /Evaluation Mode:\*\* `host-execution`/);
+      assert.equal(summaryMd.includes('Target Cell:'), false);
+
+      // campaign-snapshot.v1 export -> verify -> import round-trips cleanly without targetCellId
+      await writeCampaignSnapshot({
+        store: runRes.store,
+        campaignId: 'camp-host-default-no-cell',
+        outDir: snapshotDir,
+      });
+      const verified = await verifyCampaignSnapshot({ bundleDir: snapshotDir });
+      assert.equal(verified.individualCount, 1);
+      assert.equal(verified.receiptCount, 0);
+      const imported = await importCampaignSnapshot({
+        bundleDir: snapshotDir,
+        stateDir: importedStateDir,
+      });
+      assert.equal(imported.campaignId, 'camp-host-default-no-cell');
+    } finally {
+      await runRes.store.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

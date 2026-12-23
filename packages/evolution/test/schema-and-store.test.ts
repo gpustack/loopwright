@@ -127,6 +127,35 @@ test('schema: parseEvolutionCampaignDocument produces null-prototype records and
   assert.equal(manifest.spec.sampling.modelBandit, 'ucb1');
   assert.equal(manifest.spec.teamEvolution?.maxTeamSize, 3);
   assert.equal(manifest.spec.objectives.length, 3);
+
+  // Default host-execution mode allows omitting both evaluationMode and targetCellId
+  const hostDefaultYaml = VALID_CAMPAIGN_YAML.replace('  targetCellId: cuda-h100-whole\n', '');
+  const hostDefault = parseEvolutionCampaignDocument(hostDefaultYaml);
+  assert.equal(hostDefault.spec.evaluationMode, undefined);
+  assert.equal(hostDefault.spec.targetCellId, undefined);
+  assert.equal(Object.hasOwn(hostDefault.spec, 'targetCellId'), false);
+
+  // Explicit evaluationMode: benchmark-gate requires targetCellId fail-closed
+  const benchMissingCellYaml = hostDefaultYaml.replace(
+    '  taskpack: .loopwright/taskpack.yaml\n',
+    '  taskpack: .loopwright/taskpack.yaml\n  evaluationMode: benchmark-gate\n',
+  );
+  assert.throws(
+    () => parseEvolutionCampaignDocument(benchMissingCellYaml),
+    (err: unknown) =>
+      err instanceof EvolutionError
+      && err.code === 'EVOLUTION_SCHEMA_INVALID'
+      && err.path === '/spec/targetCellId',
+  );
+
+  // Invalid targetCellId is still rejected under default host-execution
+  assert.throws(
+    () => parseEvolutionCampaignDocument(VALID_CAMPAIGN_YAML.replace('targetCellId: cuda-h100-whole', 'targetCellId: "123-bad"')),
+    (err: unknown) =>
+      err instanceof EvolutionError
+      && err.code === 'EVOLUTION_SCHEMA_INVALID'
+      && err.path === '/spec/targetCellId',
+  );
   assert.equal(manifest.spec.export?.format, 'oci-layout');
 
   // Oversized YAML document (> 65,536 bytes) rejected

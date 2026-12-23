@@ -13,7 +13,7 @@ import {
 import {
   MAX_RECEIPT_FILE_BYTES,
   type BenchmarkOutputArtifact,
-} from '@loopwright/hardware-runner';
+} from '@loopwright/controller';
 import { computeNsga2Ranking } from './pareto.js';
 import {
   canonicalizeJson,
@@ -388,7 +388,7 @@ function synthesizeDispatchManifest(
         rules.push(rule as DispatchRuleV1);
       }
     } else {
-      const fallbackBucket = campaign.manifest.spec.targetCellId;
+      const fallbackBucket = campaign.manifest.spec.targetCellId ?? 'default';
       const key = `${fallbackBucket}:${primaryArt.digest.hex}`;
       if (!seenRuleKey.has(key)) {
         seenRuleKey.add(key);
@@ -800,7 +800,7 @@ export async function exportEvolutionBundle(
     throw new EvolutionError('EVOLUTION_NOT_FOUND', `campaign "${options.campaignId}" not found`, '/campaignId');
   }
 
-  if ((campaign.manifest.spec.evaluationMode ?? 'benchmark-gate') === 'host-execution') {
+  if ((campaign.manifest.spec.evaluationMode ?? 'host-execution') === 'host-execution') {
     throw new EvolutionError(
       'EVOLUTION_ATTESTED_BUNDLE_FORBIDDEN_IN_HOST_MODE',
       `attested evolution-bundle.v1 export is forbidden for host-execution campaign "${campaign.campaignId}"; use writeCampaignSnapshot instead`,
@@ -851,7 +851,9 @@ export async function exportEvolutionBundle(
       maxBytes: MAX_RECEIPT_FILE_BYTES,
     });
     const parsed = await verifyIndividualReceiptBytes(rawBytes, ind, {
-      expectedTargetCellId: campaign.manifest.spec.targetCellId,
+      ...(campaign.manifest.spec.targetCellId !== undefined
+        ? { expectedTargetCellId: campaign.manifest.spec.targetCellId }
+        : {}),
       allowSyntheticProbe,
       allowHostAttested,
       ...(options.receiptSigningSecret !== undefined ? { receiptSigningSecret: options.receiptSigningSecret } : {}),

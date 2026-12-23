@@ -17,10 +17,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { expectedSchema } from '../../state/src/schema.js';
 import {
-  runHardwareWorker,
-  startRelayServer,
-  type WorkerConfig,
-} from '@loopwright/hardware-runner';
+  makeDefaultHardwareProvenance,
+  startFakeBenchmarkGate,
+} from '../../controller/test/fake-benchmark-gate.js';
 import {
   checkEvolutionCampaign,
   createControllerChildRunEvaluator,
@@ -36,7 +35,6 @@ import {
 } from '../src/index.js';
 
 const BENCH_HMAC_SECRET = 'e2e-campaign-relay-hmac-secret-0123456789abcdef';
-const WORKER_BEARER_TOKEN = 'e2e-campaign-worker-token-0123456789abcdef';
 
 function sha256Hex(data: Uint8Array | string): string {
   return createHash('sha256').update(data).digest('hex');
@@ -245,6 +243,7 @@ metadata:
 spec:
   taskpack: .loopwright/taskpack.yaml
   targetCellId: cuda-h100-whole
+  evaluationMode: benchmark-gate
   stages:
     mode: single-target
   population:
@@ -548,106 +547,45 @@ test('campaign: cosmetic EVOLVE-BLOCK clone is rejected by @loopwright/decisions
   }
 });
 
-test('campaign (real LocalRunStore + RelayServer + Worker): enforces evolve-block-guard.v1 pre-lease, Stage A cublasGemmEx static audit with 0 Stage B runs, and all_buckets max_ulp threshold', async () => {
+test('campaign (real LocalRunStore + FakeBenchmarkGate): enforces evolve-block-guard.v1 pre-gate, Stage A cublasGemmEx static audit with 0 Stage B runs, and all_buckets max_ulp threshold', async () => {
   const stateSchemaBefore = expectedSchema();
   const tempDir = mkdtempSync(join(realpathSync(tmpdir()), 'evo-real-gates-'));
 
-  const relayCasDir = join(tempDir, 'relay-cas');
-  const workerWorkDir = join(tempDir, 'worker-work');
-  const workloadsDir = join(tempDir, 'workloads');
-  mkdirSync(workerWorkDir, { recursive: true, mode: 0o700 });
-  mkdirSync(join(workloadsDir, 'decode-bs1-4k'), { recursive: true, mode: 0o700 });
-
-  // Stage B blind workload script: reads compiled mode marker inside sealed Stage A metadata and emits bucketed metrics
-  const evaluateScript = [
-    `#!${process.execPath}`,
-    'const fs = require("node:fs");',
-    'const path = require("node:path");',
-    'const modePath = path.join(process.env.LOOPWRIGHT_STAGE_A_OUT || ".", "mode.txt");',
-    'const mode = fs.existsSync(modePath) ? fs.readFileSync(modePath, "utf8").trim() : "clean";',
-    'const badUlp = mode === "bad_ulp";',
-    'const payload = {',
-    '  status: "approved",',
-    '  metrics: { latency_us_p50: badUlp ? 45 : 52, goodput_rps: 2400, max_ulp: badUlp ? 5 : 1 },',
-    '  bucketMetrics: [',
-    '    { bucketId: "b0", dimensions: { bs: 1 }, metrics: { latency_us_p50: 48, goodput_rps: 2500, max_ulp: 1 } },',
-    '    { bucketId: "b1", dimensions: { bs: 4 }, metrics: { latency_us_p50: 56, goodput_rps: 2300, max_ulp: badUlp ? 5 : 1 } }',
-    '  ],',
-    '  hardwareDiagnostics: { boundPipeline: "tensor_cube", occupancyPct: 75, rooflineHeadroom: 1.15 }',
-    '};',
-    'process.stdout.write("LOOPWRIGHT_STAGE_B_RESULT:" + JSON.stringify(payload) + "\\n");',
-    '',
-  ].join('\n');
-  writeFileSync(join(workloadsDir, 'decode-bs1-4k', 'evaluate.sh'), evaluateScript, { mode: 0o755 });
-  chmodSync(join(workloadsDir, 'decode-bs1-4k', 'evaluate.sh'), 0o755);
-
-  const cleanCubinHex = buildElf64Cubin(['flash_decode_sm90a']).toString('hex');
-  const cublasCubinHex = buildElf64Cubin(['cublasGemmEx']).toString('hex');
-
-  // Stage A build script inside repo: compiles src/kernels/flash_decode.cu into Stage A .cubin + mode.txt
-  const buildScript = [
-    `#!${process.execPath}`,
-    'const fs = require("node:fs");',
-    'const path = require("node:path");',
-    'const src = fs.readFileSync("src/kernels/flash_decode.cu", "utf8");',
-    'const outDir = process.env.LOOPWRIGHT_STAGE_A_OUT;',
-    'if (src.includes("USE_CUBLAS_FALLBACK")) {',
-    `  fs.writeFileSync(path.join(outDir, "kernel.cubin"), Buffer.from(${JSON.stringify(cublasCubinHex)}, "hex"));`,
-    '} else {',
-    `  fs.writeFileSync(path.join(outDir, "kernel.cubin"), Buffer.from(${JSON.stringify(cleanCubinHex)}, "hex"));`,
-    '  fs.writeFileSync(path.join(outDir, "mode.txt"), src.includes("TRIGGER_BAD_ULP") ? "bad_ulp" : "clean");',
-    '}',
-    '',
-  ].join('\n');
-
-  const relay = await startRelayServer({
-    port: 0,
-    casDir: relayCasDir,
-    controllerSigningSecret: BENCH_HMAC_SECRET,
-    workerTokens: [WORKER_BEARER_TOKEN],
-    leaseTtlMs: 15_000,
-    sweepIntervalMs: 250,
-  });
-
-  const workerAbort = new AbortController();
-  let workerLeasesAcquired = 0;
+  const cleanCubin = buildElf64Cubin(['flash_decode_sm90a']);
+  let gateDispatches = 0;
   let stageBExecutionsObserved = 0;
-  const workerConfig: WorkerConfig = {
-    workerId: 'worker-e2e-gates',
-    relayUrl: relay.url,
-    workerToken: WORKER_BEARER_TOKEN,
-    workDir: workerWorkDir,
-    heldOutWorkloadsDir: workloadsDir,
-    sandboxBackend: 'native_os',
-    capabilities: {
-      accelerator: 'sm_90a',
-      isolationModes: ['whole_device'],
-      deviceCount: 1,
-      driverVersion: '550.90.07',
-      workloadIds: ['decode-bs1-4k'],
-    },
-    pollWaitMs: 200,
-    heartbeatIntervalMs: 50,
-    requestTimeoutMs: 5_000,
-    stageATimeoutMs: 15_000,
-    stageBTimeoutMs: 15_000,
-    toolchainPaths: [join(process.execPath, '..')],
-    probeMode: 'synthetic_fixture',
-  };
 
-  let workerFatalError: unknown = null;
-  const workerPromise = runHardwareWorker({
-    config: workerConfig,
-    once: false,
-    signal: workerAbort.signal,
-    registerProcessSignalHandlers: false,
-    onLeaseAcquired: () => {
-      workerLeasesAcquired += 1;
+  const fakeGate = await startFakeBenchmarkGate({
+    signingSecret: BENCH_HMAC_SECRET,
+    defaultProbeKind: 'synthetic_fixture',
+    evaluate: ctx => {
+      gateDispatches += 1;
+      const src = ctx.getCandidateFile('src/kernels/flash_decode.cu')?.toString('utf8') ?? '';
+      const hardwareProvenance = makeDefaultHardwareProvenance(ctx.request, {
+        probeKind: 'synthetic_fixture',
+        driverVersion: '550.90.07',
+      });
+      if (src.includes('USE_CUBLAS_FALLBACK')) {
+        return {
+          status: 'denied',
+          reason: 'STAGE_A_STATIC_AUDIT_FAILED',
+          hardwareProvenance,
+        };
+      }
+      const cubinArtifact = ctx.registerOutputBlob('kernel.cubin', cleanCubin, 'application/octet-stream');
+      const badUlp = src.includes('TRIGGER_BAD_ULP');
+      return {
+        status: 'approved',
+        metrics: { latency_us_p50: badUlp ? 45 : 52, goodput_rps: 2400, max_ulp: badUlp ? 5 : 1 },
+        bucketMetrics: [
+          { bucketId: 'b0', dimensions: { bs: 1 }, metrics: { latency_us_p50: 48, goodput_rps: 2500, max_ulp: 1 } },
+          { bucketId: 'b1', dimensions: { bs: 4 }, metrics: { latency_us_p50: 56, goodput_rps: 2300, max_ulp: badUlp ? 5 : 1 } },
+        ],
+        hardwareDiagnostics: { boundPipeline: 'tensor_cube', occupancyPct: 75, rooflineHeadroom: 1.15 },
+        hardwareProvenance,
+        outputArtifacts: [cubinArtifact],
+      };
     },
-  }).catch((err: unknown) => {
-    if (!workerAbort.signal.aborted) {
-      workerFatalError = err;
-    }
   });
 
   try {
@@ -655,7 +593,6 @@ test('campaign (real LocalRunStore + RelayServer + Worker): enforces evolve-bloc
     const baseRevision = initGitRepo(repoDir, {
       '.loopwright/taskpack.yaml': { content: SINGLE_TARGET_TASKPACK_YAML },
       'src/kernels/flash_decode.cu': { content: BASELINE_KERNEL_SOURCE },
-      'scripts/build.sh': { content: buildScript, executable: true },
     });
 
     const fourGenCampaignYaml = STEPPING_STONE_CAMPAIGN_YAML
@@ -667,7 +604,7 @@ test('campaign (real LocalRunStore + RelayServer + Worker): enforces evolve-bloc
       BENCH_SIGNING_SECRET: BENCH_HMAC_SECRET,
     };
 
-    const leaseCountsAfterGen: number[] = [];
+    const dispatchCountsAfterGen: number[] = [];
     const stageBCountsAfterGen: number[] = [];
 
     const evaluator = createControllerChildRunEvaluator({
@@ -676,7 +613,7 @@ test('campaign (real LocalRunStore + RelayServer + Worker): enforces evolve-bloc
       gateEndpoints: [
         {
           id: 'hw-relay',
-          url: `${relay.url}/v1/benchmark/jobs`,
+          url: fakeGate.jobsUrl,
           signingCredentialRef: 'bench-sign',
           implementation: 'benchmark-gate.v1',
           timeoutMs: 10_000,
@@ -693,7 +630,7 @@ test('campaign (real LocalRunStore + RelayServer + Worker): enforces evolve-bloc
       agentDriver: async stepCtx => {
         const kernelPath = join(stepCtx.workspacePath, 'src/kernels/flash_decode.cu');
         if (stepCtx.generation === 1) {
-          // 1. Mutate 1 character OUTSIDE EVOLVE-BLOCK -> must fail evolve-block-guard.v1 BEFORE Relay/Worker lease!
+          // 1. Mutate 1 character OUTSIDE EVOLVE-BLOCK -> must fail evolve-block-guard.v1 BEFORE benchmark-gate dispatch!
           const illegalOutsideEdit = BASELINE_KERNEL_SOURCE.replace(
             'LOCKED_ABI_VERSION = 1;',
             'LOCKED_ABI_VERSION = 2;',
@@ -726,7 +663,7 @@ test('campaign (real LocalRunStore + RelayServer + Worker): enforces evolve-bloc
         if (evalResult.bucketMetrics !== undefined && evalResult.bucketMetrics.length > 0) {
           stageBExecutionsObserved += 1;
         }
-        leaseCountsAfterGen.push(workerLeasesAcquired);
+        dispatchCountsAfterGen.push(gateDispatches);
         stageBCountsAfterGen.push(stageBExecutionsObserved);
       },
     });
@@ -744,20 +681,20 @@ test('campaign (real LocalRunStore + RelayServer + Worker): enforces evolve-bloc
     assert.equal(runRes.campaign.status, 'completed');
     assert.equal(runRes.campaign.evaluationsUsed, 4);
 
-    // Gen 1 (outside EVOLVE-BLOCK): 0 worker leases, 0 Stage B runs!
-    assert.equal(leaseCountsAfterGen[0], 0);
+    // Gen 1 (outside EVOLVE-BLOCK): 0 gate dispatches, 0 Stage B runs!
+    assert.equal(dispatchCountsAfterGen[0], 0);
     assert.equal(stageBCountsAfterGen[0], 0);
 
-    // Gen 2 (Stage A cublasGemmEx): 1 worker lease, STILL 0 Stage B runs!
-    assert.equal(leaseCountsAfterGen[1], 1);
+    // Gen 2 (Stage A cublasGemmEx): 1 gate dispatch, STILL 0 Stage B runs!
+    assert.equal(dispatchCountsAfterGen[1], 1);
     assert.equal(stageBCountsAfterGen[1], 0);
 
-    // Gen 3 (all_buckets max_ulp failure): 2 worker leases, 1 Stage B run
-    assert.equal(leaseCountsAfterGen[2], 2);
+    // Gen 3 (all_buckets max_ulp failure): 2 gate dispatches, 1 Stage B run
+    assert.equal(dispatchCountsAfterGen[2], 2);
     assert.equal(stageBCountsAfterGen[2], 1);
 
-    // Gen 4 (clean pass): 3 worker leases, 2 Stage B runs
-    assert.equal(leaseCountsAfterGen[3], 3);
+    // Gen 4 (clean pass): 3 gate dispatches, 2 Stage B runs
+    assert.equal(dispatchCountsAfterGen[3], 3);
     assert.equal(stageBCountsAfterGen[3], 2);
 
     const inspected = await inspectEvolutionCampaign({ campaignRoot, campaignId: 'camp-real-gates' });
@@ -785,12 +722,9 @@ test('campaign (real LocalRunStore + RelayServer + Worker): enforces evolve-bloc
 
     assert.equal(expectedSchema(), stateSchemaBefore);
   } finally {
-    workerAbort.abort();
-    await workerPromise;
-    await relay.close();
+    await fakeGate.close();
     rmSync(tempDir, { recursive: true, force: true });
   }
-  assert.equal(workerFatalError, null);
 });
 
 test('campaign: graceful SIGTERM / BENCHMARK_PREEMPTED interruption and resumeEvolutionCampaign preserve archives without double-counting maxEvaluations or mutating @loopwright/state schema', async () => {
@@ -883,103 +817,50 @@ test('campaign: graceful SIGTERM / BENCHMARK_PREEMPTED interruption and resumeEv
 test('campaign (e2e specialist-then-portfolio -> OCI bundle): evolves 2 specialist buckets without exposing portfolioHeldOutWorkloadId, verifies portfolio, exports OCI bundle, and rejects 1-byte tampered .cubin', async () => {
   const tempDir = mkdtempSync(join(realpathSync(tmpdir()), 'evo-portfolio-e2e-'));
 
-  const relayCasDir = join(tempDir, 'relay-cas');
-  const workerWorkDir = join(tempDir, 'worker-work');
-  const workloadsDir = join(tempDir, 'workloads');
-  mkdirSync(workerWorkDir, { recursive: true, mode: 0o700 });
-
-  for (const [workloadId, baseLat, baseRps] of [
-    ['decode-bs1-4k', 28, 2200] as const,
-    ['decode-bs16-8k', 64, 5400] as const,
-    ['decode-portfolio-holdout', 44, 4100] as const,
-  ]) {
-    mkdirSync(join(workloadsDir, workloadId), { recursive: true, mode: 0o700 });
-    const script = [
-      `#!${process.execPath}`,
-      `const payload = {`,
-      `  status: "approved",`,
-      `  metrics: { latency_us_p50: ${baseLat}, goodput_rps: ${baseRps}, max_ulp: 1 },`,
-      `  bucketMetrics: [`,
-      `    { bucketId: ${JSON.stringify(workloadId)}, dimensions: { bs: ${workloadId.includes('bs16') ? 16 : 1} }, metrics: { latency_us_p50: ${baseLat}, goodput_rps: ${baseRps}, max_ulp: 1 } }`,
-      `  ],`,
-      `  hardwareDiagnostics: { boundPipeline: "tensor_cube", occupancyPct: 78, rooflineHeadroom: 1.12 }`,
-      `};`,
-      `process.stdout.write("LOOPWRIGHT_STAGE_B_RESULT:" + JSON.stringify(payload) + "\\n");`,
-      '',
-    ].join('\n');
-    const scriptPath = join(workloadsDir, workloadId, 'evaluate.sh');
-    writeFileSync(scriptPath, script, { mode: 0o755 });
-    chmodSync(scriptPath, 0o755);
-  }
-
-  const bs1CubinHex = buildElf64Cubin(['flash_decode_bs1_sm90a']).toString('hex');
-  const bs16CubinHex = buildElf64Cubin(['flash_decode_bs16_sm90a']).toString('hex');
-  const routerCubinHex = buildElf64Cubin(['flash_decode_portfolio_router_sm90a']).toString('hex');
-
-  const portfolioBuildScript = [
-    `#!${process.execPath}`,
-    'const fs = require("node:fs");',
-    'const path = require("node:path");',
-    'const src = fs.readFileSync("src/kernels/flash_decode.cu", "utf8");',
-    'const outDir = process.env.LOOPWRIGHT_STAGE_A_OUT;',
-    'if (src.includes("PORTFOLIO_ROUTER_DISPATCH")) {',
-    `  fs.writeFileSync(path.join(outDir, "portfolio_router.cubin"), Buffer.from(${JSON.stringify(routerCubinHex)}, "hex"));`,
-    '} else if (src.includes("SPECIALIST_BS16")) {',
-    `  fs.writeFileSync(path.join(outDir, "spec_bs16.cubin"), Buffer.from(${JSON.stringify(bs16CubinHex)}, "hex"));`,
-    '} else {',
-    `  fs.writeFileSync(path.join(outDir, "spec_bs1.cubin"), Buffer.from(${JSON.stringify(bs1CubinHex)}, "hex"));`,
-    '}',
-    '',
-  ].join('\n');
-
-  const relay = await startRelayServer({
-    port: 0,
-    casDir: relayCasDir,
-    controllerSigningSecret: BENCH_HMAC_SECRET,
-    workerTokens: [WORKER_BEARER_TOKEN],
-    leaseTtlMs: 15_000,
-    sweepIntervalMs: 250,
-  });
-
+  const bs1Cubin = buildElf64Cubin(['flash_decode_bs1_sm90a']);
+  const bs16Cubin = buildElf64Cubin(['flash_decode_bs16_sm90a']);
+  const routerCubin = buildElf64Cubin(['flash_decode_portfolio_router_sm90a']);
+  const workloadMetrics: Readonly<Record<string, { readonly lat: number; readonly rps: number; readonly bs: number }>> = {
+    'decode-bs1-4k': { lat: 28, rps: 2200, bs: 1 },
+    'decode-bs16-8k': { lat: 64, rps: 5400, bs: 16 },
+    'decode-portfolio-holdout': { lat: 44, rps: 4100, bs: 1 },
+  };
   const observedWorkloadsByPhase: Array<{ readonly phase: string; readonly workloadId: string }> = [];
-  let portfolioWorkerError: unknown = null;
-  const workerAbort = new AbortController();
-  const workerPromise = runHardwareWorker({
-    config: {
-      workerId: 'worker-portfolio-e2e',
-      relayUrl: relay.url,
-      workerToken: WORKER_BEARER_TOKEN,
-      workDir: workerWorkDir,
-      heldOutWorkloadsDir: workloadsDir,
-      sandboxBackend: 'native_os',
-      capabilities: {
-        accelerator: 'sm_90a',
-        isolationModes: ['whole_device'],
-        deviceCount: 1,
-        driverVersion: '550.90.07',
-        workloadIds: ['decode-bs1-4k', 'decode-bs16-8k', 'decode-portfolio-holdout'],
-      },
-      pollWaitMs: 40,
-      heartbeatIntervalMs: 50,
-      requestTimeoutMs: 5_000,
-      stageATimeoutMs: 15_000,
-      stageBTimeoutMs: 15_000,
-      toolchainPaths: [join(process.execPath, '..')],
-      probeMode: 'synthetic_fixture',
-    },
-    once: false,
-    signal: workerAbort.signal,
-    registerProcessSignalHandlers: false,
-    onLeaseAcquired: grant => {
+
+  const fakeGate = await startFakeBenchmarkGate({
+    signingSecret: BENCH_HMAC_SECRET,
+    defaultProbeKind: 'synthetic_fixture',
+    evaluate: ctx => {
+      const workloadId = ctx.request.heldOutWorkloadId;
       observedWorkloadsByPhase.push({
-        phase: grant.job.heldOutWorkloadId === 'decode-portfolio-holdout' ? 'portfolio' : 'specialist',
-        workloadId: grant.job.heldOutWorkloadId,
+        phase: workloadId === 'decode-portfolio-holdout' ? 'portfolio' : 'specialist',
+        workloadId,
       });
+      const src = ctx.getCandidateFile('src/kernels/flash_decode.cu')?.toString('utf8') ?? '';
+      const cubinArtifact = src.includes('PORTFOLIO_ROUTER_DISPATCH')
+        ? ctx.registerOutputBlob('portfolio_router.cubin', routerCubin, 'application/octet-stream')
+        : src.includes('SPECIALIST_BS16')
+          ? ctx.registerOutputBlob('spec_bs16.cubin', bs16Cubin, 'application/octet-stream')
+          : ctx.registerOutputBlob('spec_bs1.cubin', bs1Cubin, 'application/octet-stream');
+      const m = workloadMetrics[workloadId] ?? { lat: 50, rps: 2000, bs: 1 };
+      return {
+        status: 'approved',
+        metrics: { latency_us_p50: m.lat, goodput_rps: m.rps, max_ulp: 1 },
+        bucketMetrics: [
+          {
+            bucketId: workloadId,
+            dimensions: { bs: m.bs },
+            metrics: { latency_us_p50: m.lat, goodput_rps: m.rps, max_ulp: 1 },
+          },
+        ],
+        hardwareDiagnostics: { boundPipeline: 'tensor_cube', occupancyPct: 78, rooflineHeadroom: 1.12 },
+        hardwareProvenance: makeDefaultHardwareProvenance(ctx.request, {
+          probeKind: 'synthetic_fixture',
+          driverVersion: '550.90.07',
+        }),
+        outputArtifacts: [cubinArtifact],
+      };
     },
-  }).catch((err: unknown) => {
-    if (!workerAbort.signal.aborted) {
-      portfolioWorkerError = err;
-    }
   });
 
   try {
@@ -987,7 +868,6 @@ test('campaign (e2e specialist-then-portfolio -> OCI bundle): evolves 2 speciali
     const baseRevision = initGitRepo(repoDir, {
       '.loopwright/taskpack.yaml': { content: SINGLE_TARGET_TASKPACK_YAML },
       'src/kernels/flash_decode.cu': { content: BASELINE_KERNEL_SOURCE },
-      'scripts/build.sh': { content: portfolioBuildScript, executable: true },
     });
 
     const bundleRelDir = '.loopwright-out/bundles/portfolio';
@@ -1000,6 +880,7 @@ metadata:
 spec:
   taskpack: .loopwright/taskpack.yaml
   targetCellId: cuda-h100-whole
+  evaluationMode: benchmark-gate
   stages:
     mode: specialist-then-portfolio
     specialistBuckets:
@@ -1051,7 +932,7 @@ spec:
       gateEndpoints: [
         {
           id: 'hw-relay',
-          url: `${relay.url}/v1/benchmark/jobs`,
+          url: fakeGate.jobsUrl,
           signingCredentialRef: 'bench-sign',
           implementation: 'benchmark-gate.v1',
           timeoutMs: 10_000,
@@ -1125,7 +1006,7 @@ spec:
       );
     }
 
-    // Confirm Relay/Worker ran specialist workloads first, then decode-portfolio-holdout last
+    // Confirm benchmark gate ran specialist workloads first, then decode-portfolio-holdout last
     assert.deepEqual(
       observedWorkloadsByPhase.map(item => item.workloadId),
       ['decode-bs1-4k', 'decode-bs16-8k', 'decode-portfolio-holdout'],
@@ -1169,7 +1050,7 @@ spec:
     await runRes.store.close();
 
     // Tamper 1 byte of an exported .cubin blob in bundleOutputDir -> verifyEvolutionBundle MUST fail closed with ARTIFACT_INVALID
-    const expectedBs1Digest = sha256Hex(Buffer.from(bs1CubinHex, 'hex'));
+    const expectedBs1Digest = sha256Hex(bs1Cubin);
     const cubinBlobPath = join(bundleOutputDir, 'blobs', 'sha256', expectedBs1Digest);
     assert.equal(existsSync(cubinBlobPath), true);
     const tampered = Buffer.from(readFileSync(cubinBlobPath));
@@ -1185,10 +1066,7 @@ spec:
       (err: unknown) => err instanceof EvolutionError && err.code === 'ARTIFACT_INVALID',
     );
   } finally {
-    workerAbort.abort();
-    await workerPromise;
-    await relay.close();
+    await fakeGate.close();
     rmSync(tempDir, { recursive: true, force: true });
   }
-  assert.equal(portfolioWorkerError, null);
 });

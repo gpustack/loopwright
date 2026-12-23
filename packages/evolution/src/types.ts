@@ -183,7 +183,7 @@ export interface EvolutionCampaignMetadata {
 
 export interface EvolutionCampaignSpec {
   readonly taskpack: string;
-  readonly targetCellId: string;
+  readonly targetCellId?: string;
   readonly evaluationMode?: EvolutionEvaluationMode;
   readonly heldOutWorkloadId?: string;
   readonly tracks?: readonly string[];

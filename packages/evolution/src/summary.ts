@@ -137,7 +137,7 @@ export function renderCampaignSummaryMarkdown(
   const maxBytes = resolveMaxBytes(options.maxBytes);
 
   const { campaign } = input;
-  const evaluationMode = campaign.manifest.spec.evaluationMode ?? 'benchmark-gate';
+  const evaluationMode = campaign.manifest.spec.evaluationMode ?? 'host-execution';
 
   const islands = [...input.islands].sort((a, b) => a.islandId - b.islandId);
   const individuals = [...input.individuals].sort((a, b) => {
@@ -185,7 +185,9 @@ export function renderCampaignSummaryMarkdown(
   lines.push(`- **Status:** \`${campaign.status}\``);
   lines.push(`- **Evaluation Mode:** \`${evaluationMode}\``);
   lines.push(`- **Stage Phase:** \`${campaign.stagePhase}\``);
-  lines.push(`- **Target Cell:** \`${sanitizeCell(campaign.manifest.spec.targetCellId, scrubber, 128)}\``);
+  if (campaign.manifest.spec.targetCellId !== undefined) {
+    lines.push(`- **Target Cell:** \`${sanitizeCell(campaign.manifest.spec.targetCellId, scrubber, 128)}\``);
+  }
   lines.push(`- **Current Generation:** ${campaign.currentGeneration}`);
   lines.push(`- **Evaluations Used:** ${campaign.evaluationsUsed} / ${campaign.manifest.spec.budgets.maxEvaluations}`);
   lines.push(`- **Preemptions:** ${campaign.preemptionsCount}`);

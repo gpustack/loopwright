@@ -866,12 +866,11 @@ export function parseEvolutionCampaignDocument(
   const specObj = expectObject(
     root['spec']!,
     SPEC_KEYS,
-    ['taskpack', 'targetCellId', 'population', 'sampling', 'objectives', 'budgets'],
+    ['taskpack', 'population', 'sampling', 'objectives', 'budgets'],
     '/spec',
   );
 
   const taskpack = expectSafeRelativePath(specObj['taskpack'], '/spec/taskpack');
-  const targetCellId = expectIdentifier(specObj['targetCellId'], '/spec/targetCellId');
 
   let evaluationMode: EvolutionEvaluationMode | undefined;
   if (Object.hasOwn(specObj, 'evaluationMode') && specObj['evaluationMode'] !== undefined) {
@@ -880,6 +879,14 @@ export function parseEvolutionCampaignDocument(
       ['benchmark-gate', 'host-execution'] as const,
       '/spec/evaluationMode',
     );
+  }
+
+  const effectiveEvaluationMode: EvolutionEvaluationMode = evaluationMode ?? 'host-execution';
+  let targetCellId: string | undefined;
+  if (Object.hasOwn(specObj, 'targetCellId') && specObj['targetCellId'] !== undefined) {
+    targetCellId = expectIdentifier(specObj['targetCellId'], '/spec/targetCellId');
+  } else if (effectiveEvaluationMode === 'benchmark-gate') {
+    schemaInvalid('missing required field "targetCellId" for benchmark-gate evaluationMode', '/spec/targetCellId');
   }
 
   let topHeldOutWorkloadId: string | undefined;
@@ -1314,7 +1321,7 @@ export function parseEvolutionCampaignDocument(
 
   const spec = createNullRecord<{
     taskpack: string;
-    targetCellId: string;
+    targetCellId?: string;
     evaluationMode?: EvolutionEvaluationMode;
     heldOutWorkloadId?: string;
     tracks?: readonly string[];
@@ -1328,7 +1335,7 @@ export function parseEvolutionCampaignDocument(
     export?: EvolutionExportSpec;
   }>();
   spec.taskpack = taskpack;
-  spec.targetCellId = targetCellId;
+  if (targetCellId !== undefined) spec.targetCellId = targetCellId;
   if (evaluationMode !== undefined) spec.evaluationMode = evaluationMode;
   if (topHeldOutWorkloadId !== undefined) spec.heldOutWorkloadId = topHeldOutWorkloadId;
   if (tracks !== undefined) spec.tracks = tracks;

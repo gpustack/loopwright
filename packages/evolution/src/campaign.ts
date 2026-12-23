@@ -31,6 +31,7 @@ import {
   type TaskContract,
 } from '@loopwright/core';
 import {
+  MAX_RECEIPT_FILE_BYTES,
   inspectRun,
   loadTrustedConfiguration,
   resolveCanonicalCasBlobPath,
@@ -61,7 +62,6 @@ import {
   type DecisionPolicyConfig,
   type DecisionTransport,
 } from '@loopwright/decisions';
-import { MAX_RECEIPT_FILE_BYTES } from '@loopwright/hardware-runner';
 import {
   compileDeclarativeTaskpack,
   loadDeclarativeTaskpack,
@@ -221,7 +221,7 @@ export interface CheckEvolutionCampaignResult {
   readonly manifest: EvolutionCampaignManifest;
   readonly manifestDigest: Digest;
   readonly taskpack: TaskpackManifest;
-  readonly targetCellId: string;
+  readonly targetCellId?: string | undefined;
   readonly evaluationMode: EvolutionEvaluationMode;
   readonly modelIds: readonly string[];
   readonly stageMode: 'single-target' | 'specialist-then-portfolio';
@@ -304,7 +304,7 @@ export interface ScreenCandidateNoveltyOutcome {
 export interface BuildStageScopedTaskpackOptions {
   readonly taskpack: TaskpackManifest;
   readonly heldOutWorkloadId: string;
-  readonly targetCellId: string;
+  readonly targetCellId?: string | undefined;
   readonly teamPatch?: TeamPatchV1 | undefined;
 }
 
@@ -1011,25 +1011,33 @@ export async function checkEvolutionCampaign(
     }
   }
 
-  const evaluationMode: EvolutionEvaluationMode = manifest.spec.evaluationMode ?? 'benchmark-gate';
+  const evaluationMode: EvolutionEvaluationMode = manifest.spec.evaluationMode ?? 'host-execution';
   const targetMatrix = taskpack.spec.target?.matrix ?? null;
-  const targetCell = targetMatrix?.find(cell => cell.id === manifest.spec.targetCellId);
   if (evaluationMode === 'benchmark-gate') {
+    const targetCellId = manifest.spec.targetCellId;
+    if (targetCellId === undefined) {
+      throw new EvolutionError(
+        'EVOLUTION_SCHEMA_INVALID',
+        `benchmark-gate campaign "${manifest.metadata.name}" requires spec.targetCellId`,
+        '/spec/targetCellId',
+      );
+    }
+    const targetCell = targetMatrix?.find(cell => cell.id === targetCellId);
     if (targetCell === undefined || targetCell.hardware === undefined) {
       throw new EvolutionError(
         'EVOLUTION_SCHEMA_INVALID',
-        `targetCellId "${manifest.spec.targetCellId}" must match a hardware target.matrix cell in taskpack "${taskpack.metadata.name}"`,
+        `targetCellId "${targetCellId}" must match a hardware target.matrix cell in taskpack "${taskpack.metadata.name}"`,
         '/spec/targetCellId',
       );
     }
 
     const matchingBenchGates = taskpack.spec.verification.externalGates.filter(
-      g => g.implementation === 'benchmark-gate.v1' && g.targetCellId === manifest.spec.targetCellId,
+      g => g.implementation === 'benchmark-gate.v1' && g.targetCellId === targetCellId,
     );
     if (matchingBenchGates.length === 0) {
       throw new EvolutionError(
         'EVOLUTION_SCHEMA_INVALID',
-        `taskpack "${taskpack.metadata.name}" must declare a benchmark-gate.v1 externalGate for targetCellId "${manifest.spec.targetCellId}"`,
+        `taskpack "${taskpack.metadata.name}" must declare a benchmark-gate.v1 externalGate for targetCellId "${targetCellId}"`,
         '/spec/targetCellId',
       );
     }
@@ -1090,7 +1098,7 @@ export async function checkEvolutionCampaign(
     manifest,
     manifestDigest,
     taskpack,
-    targetCellId: manifest.spec.targetCellId,
+    ...(manifest.spec.targetCellId !== undefined ? { targetCellId: manifest.spec.targetCellId } : {}),
     evaluationMode,
     modelIds,
     stageMode: manifest.spec.stages.mode,
@@ -1245,23 +1253,23 @@ export function buildStageScopedTaskpack(options: BuildStageScopedTaskpackOption
 export function buildStageScopedTaskpack(
   baseTaskpack: TaskpackManifest,
   heldOutWorkloadId: string,
-  teamPatch: TeamPatchV1 | undefined,
-  targetCellId: string,
+  teamPatch?: TeamPatchV1 | undefined,
+  targetCellId?: string | undefined,
 ): TaskpackManifest;
 export function buildStageScopedTaskpack(
   first: BuildStageScopedTaskpackOptions | TaskpackManifest,
   heldOutWorkloadIdArg?: string,
   teamPatchArg?: TeamPatchV1 | undefined,
-  targetCellIdArg?: string,
+  targetCellIdArg?: string | undefined,
 ): TaskpackManifest {
   const isOptions = !('apiVersion' in first);
   const baseTaskpack = isOptions ? first.taskpack : first;
   const heldOutWorkloadId = isOptions ? first.heldOutWorkloadId : heldOutWorkloadIdArg!;
-  const targetCellId = isOptions ? first.targetCellId : targetCellIdArg!;
+  const targetCellId = isOptions ? first.targetCellId : targetCellIdArg;
   const teamPatch = isOptions ? first.teamPatch : teamPatchArg;
 
   const updatedGates = baseTaskpack.spec.verification.externalGates.map(gate => {
-    if (gate.implementation !== 'benchmark-gate.v1' || gate.targetCellId !== targetCellId) {
+    if (gate.implementation !== 'benchmark-gate.v1' || targetCellId === undefined || gate.targetCellId !== targetCellId) {
       return gate;
     }
     return {
@@ -1588,7 +1596,7 @@ export async function collectChildBenchmarkArtifacts(
   artifactsDir: string,
   runSucceeded: boolean,
   scrubber: SecretScrubber = DEFAULT_CAMPAIGN_SCRUBBER,
-  evaluationMode: EvolutionEvaluationMode = 'benchmark-gate',
+  evaluationMode: EvolutionEvaluationMode = 'host-execution',
 ): Promise<CollectedChildBenchmarkArtifacts> {
   const dirStat = await lstat(artifactsDir).catch((err: NodeJS.ErrnoException) => {
     if (err.code === 'ENOENT') return null;
@@ -1793,7 +1801,7 @@ export async function collectChildBenchmarkArtifacts(
 
 /**
  * Create a real child `LocalRunStore` evaluator backed by `@loopwright/controller` (`stepNext` / `stepSubmit`),
- * `evolve-block-guard.v1`, and `benchmark-gate.v1` (`RelayServer` + `runHardwareWorker`).
+ * `evolve-block-guard.v1`, and optional `benchmark-gate.v1` external gates.
  */
 export function createControllerChildRunEvaluator(
   options: ControllerChildRunEvaluatorOptions,
@@ -2184,7 +2192,7 @@ export function createControllerChildRunEvaluator(
         artifactsDir,
         runSucceeded,
         scrubber,
-        proposal.manifest.spec.evaluationMode ?? 'benchmark-gate',
+        proposal.manifest.spec.evaluationMode ?? 'host-execution',
       );
 
       let finalStatus: IndividualStatus;
@@ -2420,8 +2428,9 @@ function resolveDecisionApiKey(
 
 function resolveTargetDriverConstraint(
   taskpack: TaskpackManifest,
-  targetCellId: string,
+  targetCellId: string | undefined,
 ): string | null {
+  if (targetCellId === undefined) return null;
   const cell = taskpack.spec.target?.matrix?.find(item => item.id === targetCellId);
   return cell?.hardware?.driverConstraint ?? null;
 }
@@ -2545,14 +2554,16 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
   const incompleteWireRowIds = new Set<string>();
   const skippedWarmStartSeedIds: string[] = [];
   let sequenceCounter = (await store.listIndividuals(campaignId)).length;
-  const evaluationMode: EvolutionEvaluationMode = manifest.spec.evaluationMode ?? 'benchmark-gate';
+  const evaluationMode: EvolutionEvaluationMode = manifest.spec.evaluationMode ?? 'host-execution';
 
   const islandRunEvals = new Map<number, RunEvalReport[]>();
   const islandTrajectories = new Map<number, IslandTrajectoryEntry[]>();
 
-  const defaultBenchGate = taskpack.spec.verification.externalGates.find(
-    g => g.implementation === 'benchmark-gate.v1' && g.targetCellId === manifest.spec.targetCellId,
-  );
+  const defaultBenchGate = manifest.spec.targetCellId !== undefined
+    ? taskpack.spec.verification.externalGates.find(
+      g => g.implementation === 'benchmark-gate.v1' && g.targetCellId === manifest.spec.targetCellId,
+    )
+    : undefined;
   const resolvedHeldOutWorkloadId = defaultBenchGate?.heldOutWorkloadId ?? manifest.spec.heldOutWorkloadId;
   let defaultHeldOutWorkloadId: string;
   if (resolvedHeldOutWorkloadId !== undefined) {
@@ -2562,7 +2573,7 @@ async function driveCampaignExecution(opts: InternalDriverOptions): Promise<RunE
   } else {
     throw new EvolutionError(
       'EVOLUTION_SCHEMA_INVALID',
-      `benchmark-gate campaign "${manifest.metadata.name}" requires a resolvable heldOutWorkloadId on target cell "${manifest.spec.targetCellId}"`,
+      `benchmark-gate campaign "${manifest.metadata.name}" requires a resolvable heldOutWorkloadId on target cell "${manifest.spec.targetCellId ?? 'missing'}"`,
       '/spec/heldOutWorkloadId',
     );
   }

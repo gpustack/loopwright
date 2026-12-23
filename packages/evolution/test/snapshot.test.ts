@@ -20,7 +20,7 @@ import {
   type BenchmarkOutputArtifact,
   type BenchmarkVerdict,
   type SignedBenchmarkVerdictReceipt,
-} from '@loopwright/hardware-runner';
+} from '@loopwright/controller';
 import { exportEvolutionBundle, verifyEvolutionBundle } from '../src/bundle.js';
 import { parseEvolutionCampaignDocument, parseHardwareProvenanceJson } from '../src/schema.js';
 import {
@@ -111,6 +111,7 @@ metadata:
 spec:
   taskpack: .loopwright/taskpack.yaml
   targetCellId: cuda-h100-whole
+  evaluationMode: benchmark-gate
   stages:
     mode: single-target
     heldOutWorkloadId: decode-h100-holdout
@@ -2001,6 +2002,150 @@ test('snapshot: rejects non-printable/non-ASCII mediaType, secrets in non-approv
       'EVOLUTION_CONFLICT',
     );
     assert.deepEqual(readdirSync(emptyStateDir), []);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('snapshot: verifies golden-vector benchmark-gate.v1 HMAC verdict receipt across export, verify, and import', async () => {
+  const GOLDEN_SECRET = 'lw-evo-golden-vector-secret-2026-12-23';
+  const GOLDEN_SIG = 'f91dc920a9796b1fa11804ede8307b3526142fc1c0176d69dcf4435a06eeb2f1';
+  const GOLDEN_BLOB_BYTES = Buffer.from('\x7fELF\x02\x01\x01\x00GOLDEN_EVOLUTION_KERNEL_V1', 'binary');
+  const blobDigest: Digest = { algorithm: 'sha256', hex: sha256Hex(GOLDEN_BLOB_BYTES) };
+  const lockHash: Digest = { algorithm: 'sha256', hex: sha256Hex('golden-evolution-lock-v1') };
+  const workloadDigest: Digest = { algorithm: 'sha256', hex: sha256Hex('golden-workload-v1') };
+
+  const goldenProvenance: HardwareProvenance = {
+    targetCellId: 'cuda-h100-whole',
+    probeKind: 'physical',
+    vendor: 'nvidia',
+    deviceModel: 'NVIDIA H100 80GB HBM3',
+    accelerator: 'sm_90a',
+    isolationMode: 'whole_device',
+    deviceCount: 1,
+    driverVersion: '560.35.03',
+    runtimeVersion: 'cuda-12.6',
+    topology: 'single_gpu',
+    workloadDigest,
+    clockLockMode: 'locked',
+  };
+  const goldenDiagnostics: HardwareDiagnostics = {
+    boundPipeline: 'tensor_cube',
+    occupancyPct: 82.5,
+    rooflineHeadroom: 1.12,
+  };
+  const goldenReceipt: SignedBenchmarkVerdictReceipt = {
+    version: 1,
+    kind: 'benchmark_verdict',
+    storeId: 'store-golden-evo',
+    runId: 'run-golden-evo',
+    lockHash,
+    operationId: 'verify.0.check.gpu-bench',
+    dispatchId: 'disp-golden-evo',
+    dispatchGeneration: 1,
+    gateId: 'flash-decode-bench',
+    checkId: 'gpu-bench',
+    candidateDigest: 'c'.repeat(64),
+    status: 'approved',
+    reason: null,
+    expiresAtMs: '1900000000000',
+    preemptionCount: 0,
+    metrics: { latency_us_p50: 37.25, goodput_rps: 2450 },
+    hardwareProvenance: goldenProvenance,
+    hardwareDiagnostics: goldenDiagnostics,
+    outputArtifacts: [
+      {
+        name: 'kernel.cubin',
+        digest: blobDigest,
+        byteLength: GOLDEN_BLOB_BYTES.byteLength,
+        mediaType: 'application/octet-stream',
+      },
+    ],
+    signature: GOLDEN_SIG,
+  };
+
+  assert.equal(verifyBenchmarkVerdictSignature(GOLDEN_SECRET, goldenReceipt, GOLDEN_SIG), true);
+
+  const tempDir = mkdtempSync(join(tmpdir(), 'evo-snapshot-golden-vector-'));
+  try {
+    const campRoot = join(tempDir, 'camp-golden');
+    const store = await EvolutionCampaignStore.open({ campaignRoot: campRoot, clock: makeSteppingClock(HIGH_MONO_MS) });
+    try {
+      const lease = await store.acquireLease('golden-snap-owner');
+      const manifest = parseEvolutionCampaignDocument(SINGLE_TARGET_CAMPAIGN_YAML);
+      await store.createCampaign(lease, {
+        campaignId: 'camp-golden-snap',
+        manifest,
+        manifestDigest: makeDigest(SINGLE_TARGET_CAMPAIGN_YAML),
+        baseRevision: 'a'.repeat(40),
+        lockHash,
+        modelIds: ['claude-sonnet-4-6'],
+      });
+      const teamConfigId = (await store.listIslands('camp-golden-snap'))[0]!.activeTeamConfigId;
+      const cubinCas = await store.writeCasBlob(GOLDEN_BLOB_BYTES);
+      const codeCas = await store.writeCasBlob(Buffer.from('int k() { return 1; }\n', 'utf8'));
+      const receiptCas = await store.writeCasBlob(Buffer.from(JSON.stringify(goldenReceipt), 'utf8'));
+
+      await store.recordIndividual(lease, {
+        individualId: 'ind-golden-snap-1',
+        campaignId: 'camp-golden-snap',
+        islandId: 0,
+        generation: 1,
+        bucketId: null,
+        teamConfigId,
+        modelId: 'claude-sonnet-4-6',
+        trackId: null,
+        mutationKind: 'baseline',
+        status: 'passed',
+        failureReason: null,
+        nicheKey: 'bound_pipeline=tensor_cube',
+        paretoRank: 1,
+        crowdingDistance: Number.POSITIVE_INFINITY,
+        scalarFitness: 1.0,
+        codeSliceCasDigest: codeCas.digest,
+        evidenceDigest: receiptCas.digest,
+        verdictReceiptCasDigest: receiptCas.digest,
+        outputArtifacts: [
+          {
+            name: '.loopwright-verifier/check.gpu-bench/kernel.cubin',
+            digest: cubinCas.digest,
+            byteLength: cubinCas.byteLength,
+            uri: `cas://sha256/${cubinCas.digest.hex}`,
+            mediaType: 'application/octet-stream',
+          },
+        ],
+        metrics: { latency_us_p50: 37.25, goodput_rps: 2450 },
+        hardwareProvenance: goldenProvenance,
+        hardwareDiagnostics: goldenDiagnostics,
+      });
+
+      const snapDir = join(tempDir, 'golden-snapshot');
+      const written = await writeCampaignSnapshot({
+        store,
+        campaignId: 'camp-golden-snap',
+        outDir: snapDir,
+        receiptSigningSecret: GOLDEN_SECRET,
+      });
+      assert.equal(written.receiptCount, 1);
+
+      const verified = await verifyCampaignSnapshot({
+        bundleDir: snapDir,
+        receiptSigningSecret: GOLDEN_SECRET,
+      });
+      assert.equal(verified.individualCount, 1);
+      assert.equal(verified.receiptCount, 1);
+
+      const imported = await importCampaignSnapshot({
+        bundleDir: snapDir,
+        stateDir: join(tempDir, 'imported-golden'),
+        receiptSigningSecret: GOLDEN_SECRET,
+        clock: makeSteppingClock(LOW_MONO_MS),
+      });
+      assert.equal(imported.campaignId, 'camp-golden-snap');
+      assert.equal(imported.receiptCount, 1);
+    } finally {
+      await store.close();
+    }
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
