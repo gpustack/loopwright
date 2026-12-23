@@ -303,7 +303,7 @@ export function isAllowedWebDomain(rawHostname: string, allowedDomains: readonly
 
 #### Phase 3 — Composable Event Triggers, Suite Handoffs, and Host-Derived Bounded `repairChain`
 
-- [ ] **T7 · Add `spec.triggers.events`, Taskpack `spec.outputs.slices`, Suite `spec.handoffs`, and `spec.repairChain` schemas + resolution**
+- [x] **T7 · Add `spec.triggers.events`, Taskpack `spec.outputs.slices`, Suite `spec.handoffs`, and `spec.repairChain` schemas + resolution**
       Blocked by: T5 *(serialization edge on `packages/taskpack/src/{types,schema}.ts`)*
       Owns: `packages/taskpack/src/types.ts`, `packages/taskpack/src/schema.ts`, `packages/taskpack/src/suite.ts`, `packages/taskpack/src/handoff.ts`, `packages/taskpack/test/suite.test.ts`, `packages/taskpack/test/handoff.test.ts`
       Gate: review

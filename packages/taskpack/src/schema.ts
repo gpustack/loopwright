@@ -41,19 +41,27 @@ import {
 import {
   BASELINE_ALIGNMENT_POLICIES, DEFAULT_BASELINE_ALIGNMENT_POLICY,
   DEFAULT_BASELINE_MAX_CONFLICT_BYTES, DEFAULT_BASELINE_MAX_CONFLICT_FILES,
-  DEFAULT_COMMENT_PREFIXES, GITHUB_PROTECTED_AUTOMATION_PATHS, LOCAL_PROTECTED_AUTOMATION_PATHS,
+  DEFAULT_COMMENT_PREFIXES, DEFAULT_REPAIR_CHAIN_BRANCH_PREFIX,
+  DEFAULT_REPAIR_CHAIN_MAX_ITERATIONS, DEFAULT_REPAIR_CHAIN_MAX_PRS_PER_24H,
+  DEFAULT_WORKFLOW_RUN_TRIGGER_CONCLUSIONS, DEFAULT_WORKFLOW_RUN_TRIGGER_EVENTS,
+  GITHUB_PROTECTED_AUTOMATION_PATHS, LOCAL_PROTECTED_AUTOMATION_PATHS,
   LOCAL_COMMAND_GATE_ENDPOINT_ID, MAX_BASELINE_MAX_CONFLICT_BYTES, MAX_BASELINE_MAX_CONFLICT_FILES,
-  MAX_STEP_REWORKS, MAX_TASKPACK_ROLES, MAX_TASKPACK_STEPS,
+  MAX_PULL_REQUEST_CHANGED_FILES, MAX_REPAIR_CHAIN_ITERATIONS_CEILING, MAX_REPAIR_CHAIN_PRS_PER_24H_CEILING,
+  MAX_SLICE_KEYS_PER_ENTRY, MAX_SLICE_PATH_MAP_RULES, MAX_STEP_REWORKS,
+  MAX_TASKPACK_ROLES, MAX_TASKPACK_STEPS, MAX_TASKPACK_TRIGGER_EVENTS, MAX_TRIGGER_FILTER_ITEMS,
   MIN_BASELINE_MAX_CONFLICT_BYTES, MIN_BASELINE_MAX_CONFLICT_FILES,
-  MULTI_TENANT_HOST_POLICY, REPOSITORY_FULL_NAME_PATTERN, TASKPACK_COMMENT_COMMANDS, TASKPACK_MANIFEST_API_VERSION,
+  MULTI_TENANT_HOST_POLICY, REPOSITORY_FULL_NAME_PATTERN, SLICE_IDENTIFIER_PATTERN,
+  SLICE_SCRIPT_MAX_TIMEOUT_SECONDS, TASKPACK_COMMENT_COMMANDS, TASKPACK_MANIFEST_API_VERSION,
   TASKPACK_MANIFEST_BYTES, TASKPACK_OUTPUT_FORMATS, TASKPACK_TOOL_NAMES, TaskpackError,
+  WORKFLOW_RUN_TRIGGER_CONCLUSIONS,
   type BaselineAlignmentConfig, type BaselineAlignmentOverride, type BaselineAlignmentPolicy,
   type CandidateScopeSnapshot,
   type CommandMountMode,
   type ExecutionHostPolicy, type PolicyProfile,
+  type PullRequestMergedTriggerMatcher, type PullRequestMergedTriggerWhere,
   type ResolvedBaselineAlignmentConfig, type ResolvedCommandMount, type ResolvedTaskpackExecutionCapabilities,
   type SandboxBackendId, type SandboxCapability,
-  type SandboxNetworkMode, type TargetMatrixCell,
+  type SandboxNetworkMode, type TagPushedTriggerMatcher, type TargetMatrixCell,
   type TaskpackCheckParameterValue, type TaskpackCommentCommand, type TaskpackDecisionDisclosurePolicy,
   type TaskpackDecisionProviderKind, type TaskpackDecisionsDeclaration, type TaskpackDecisionTriageRule,
   type TaskpackDecisionTriageRuleKind, type TaskpackDecisionTriageSeverity,
@@ -63,18 +71,24 @@ import {
   type TaskpackLimitsDeclaration, type TaskpackManifest, type TaskpackManifestWithProposal, type TaskpackMcpDeclaration,
   type TaskpackMcpServerDeclaration, type TaskpackMemoryApplyMode, type TaskpackMemoryDeclaration,
   type TaskpackMemoryNoBudgetMode, type TaskpackModelDeclaration, type TaskpackOutputDeclaration,
-  type TaskpackOutputFormat, type TaskpackPreflightDeclaration, type TaskpackProposalDeclaration,
-  type TaskpackPublicationDeclaration, type TaskpackResourceEntry, type TaskpackRoleDeclaration, type TaskpackRolePurpose,
-  type TaskpackSandboxDeclaration, type TaskpackStdioMcpServerDeclaration, type TaskpackStepDeclaration,
+  type TaskpackOutputFormat, type TaskpackOutputsDeclaration, type TaskpackPathMapSliceOutputDeclaration,
+  type TaskpackPreflightDeclaration, type TaskpackProposalDeclaration,
+  type TaskpackPublicationDeclaration, type TaskpackRepairChainDeclaration, type TaskpackResourceEntry,
+  type TaskpackRoleDeclaration, type TaskpackRolePurpose,
+  type TaskpackSandboxDeclaration, type TaskpackScriptSliceOutputDeclaration,
+  type TaskpackSliceOutputDeclaration, type TaskpackSlicePathMapRule, type TaskpackSliceRecord,
+  type TaskpackStdioMcpServerDeclaration, type TaskpackStepDeclaration,
   type TaskpackStepKind, type TaskpackSubmissionDeclaration, type TaskpackTargetDeclaration,
-  type TaskpackToolName, type TaskpackTriggersDeclaration, type TaskpackUpstreamDescriptor,
+  type TaskpackToolName, type TaskpackTriggerEventContext, type TaskpackTriggerEventMatcher,
+  type TaskpackTriggerMatchResult, type TaskpackTriggersDeclaration, type TaskpackUpstreamDescriptor,
   type TaskpackUpstreamExtractSpec,
   type TaskpackUpstreamGroupDeclaration, type TaskpackUpstreamGroupPolicy,
   type TaskpackGitFileUpstreamDescriptor, type TaskpackHttpPageUpstreamDescriptor,
   type TaskpackLegacyUpstreamDescriptor, type TaskpackLegacyUpstreamKind,
   type TaskpackV2CheckDeclaration, type TaskpackV2Manifest,
   type TaskpackWebDeclaration, type TaskpackWebFetchDeclaration, type TaskpackWebSearchDeclaration,
-  type TableColumnSelector,
+  type TableColumnSelector, type WorkflowRunCompletedTriggerMatcher, type WorkflowRunCompletedTriggerWhere,
+  type WorkflowRunTriggerConclusion,
 } from './types.js';
 import { parseYamlDocument, type Json } from './yaml.js';
 import { validateTaskpackModelsDeclaration } from './models-config.js';
@@ -83,6 +97,9 @@ export { MULTI_TENANT_HOST_POLICY };
 export type { Json };
 
 export const IDENTIFIER_PATTERN = /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/;
+export const WORKFLOW_FILE_PATH_PATTERN = /^\.github\/workflows\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:yml|yaml)$/;
+export const SAFE_WORKFLOW_BASENAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:yml|yaml)$/;
+const GITHUB_TRIGGER_EVENT_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
 const TARGET_BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
 const COMMENT_PREFIX_PATTERN = /^\/[A-Za-z0-9_-]{0,31}$/;
 const FIELD_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -637,32 +654,343 @@ export type GitHubTriggerEvent =
   | {
     readonly eventName: string;
     readonly commentCommand?: TaskpackCommentCommand | string | undefined;
+    readonly payload?: unknown | undefined;
+    readonly repositoryFullName?: string | undefined;
+    readonly changedFiles?: readonly string[] | undefined;
+    readonly changedFilesCount?: number | undefined;
   };
 
-/** True when at least one GitHub event or comment command trigger is declared on `spec.triggers`. */
+/** True when at least one GitHub event, comment command, or declarative event matcher is declared on `spec.triggers`. */
 export function hasAnyDeclaredGitHubTrigger(triggers: TaskpackTriggersDeclaration): boolean {
   return triggers.schedule
     || triggers.workflowDispatch
     || triggers.releasePublished
-    || triggers.commentCommands.length > 0;
+    || triggers.commentCommands.length > 0
+    || (triggers.events !== undefined && triggers.events.length > 0);
+}
+
+function isSameRepositoryRecord(
+  candidateRepo: unknown,
+  expectedRepoFullName: string | undefined,
+  baseRepo: unknown,
+): boolean {
+  if (expectedRepoFullName === undefined || !REPOSITORY_FULL_NAME_PATTERN.test(expectedRepoFullName)) {
+    return false;
+  }
+  if (!isPlainObjectRecord(candidateRepo)) return false;
+  const fullName = candidateRepo['full_name'];
+  if (typeof fullName !== 'string' || fullName.trim().length === 0) return false;
+  if (fullName.trim().toLowerCase() !== expectedRepoFullName.trim().toLowerCase()) return false;
+  if (candidateRepo['fork'] === true) {
+    const sameForkRepo = isPlainObjectRecord(baseRepo)
+      && baseRepo['fork'] === true
+      && typeof candidateRepo['id'] === 'number'
+      && candidateRepo['id'] === baseRepo['id'];
+    if (!sameForkRepo) return false;
+  }
+  return true;
+}
+
+function resolvePayloadRepositoryFullName(
+  payload: Record<string, Json>,
+  explicitRepoFullName: string | undefined,
+): { readonly ok: true; readonly repositoryFullName: string | undefined } | { readonly ok: false; readonly reason: string } {
+  const payloadRepoObj = isPlainObjectRecord(payload['repository']) ? payload['repository'] : undefined;
+  const payloadRepoFullName = typeof payloadRepoObj?.['full_name'] === 'string' && payloadRepoObj['full_name'].trim().length > 0
+    ? payloadRepoObj['full_name'].trim()
+    : undefined;
+  const trimmedExplicit = explicitRepoFullName?.trim();
+  const explicitRepo = trimmedExplicit !== undefined && trimmedExplicit.length > 0 ? trimmedExplicit : undefined;
+  if (
+    explicitRepo !== undefined
+    && payloadRepoFullName !== undefined
+    && explicitRepo.toLowerCase() !== payloadRepoFullName.toLowerCase()
+  ) {
+    return { ok: false, reason: 'repository_mismatch' };
+  }
+  return { ok: true, repositoryFullName: explicitRepo ?? payloadRepoFullName };
 }
 
 /**
- * Check whether an incoming GitHub event (and optional comment command) is explicitly declared
- * by the manifest's `spec.triggers`. Fails closed (`false`) for undeclared or unknown events.
+ * Payload-aware evaluator for `spec.triggers` (both legacy flags and declarative `spec.triggers.events`).
+ * Enforces fail-closed invariants:
+ * - `pull_request.merged`: `action === 'closed'`, `pull_request.merged === true`, same-repo head, `<= 3000` changed files.
+ * - `tag.pushed`: `deleted !== true`, `refs/tags/<tag>` prefix match.
+ * - `workflow_run.completed`: `action === 'completed'`, exact `.github/workflows/<file>.yml|yaml` path, same-repo `head_repository`, allowed triggering `event` and `conclusion`.
+ */
+export function matchTaskpackTriggerEvent(
+  triggers: TaskpackTriggersDeclaration,
+  eventContext: TaskpackTriggerEventContext,
+): TaskpackTriggerMatchResult {
+  const { eventName, payload, changedFiles, changedFilesCount, commentCommand } = eventContext;
+  switch (eventName) {
+    case 'schedule':
+      return triggers.schedule === true
+        ? Object.freeze({ matched: true, reason: 'matched' })
+        : Object.freeze({ matched: false, reason: 'trigger_not_declared' });
+    case 'workflow_dispatch':
+      return triggers.workflowDispatch === true
+        ? Object.freeze({ matched: true, reason: 'matched' })
+        : Object.freeze({ matched: false, reason: 'trigger_not_declared' });
+    case 'release': {
+      if (triggers.releasePublished !== true) {
+        return Object.freeze({ matched: false, reason: 'trigger_not_declared' });
+      }
+      if (payload !== undefined) {
+        if (!isPlainObjectRecord(payload)) {
+          return Object.freeze({ matched: false, reason: 'invalid_payload' });
+        }
+        if (payload['action'] !== 'published') {
+          return Object.freeze({ matched: false, reason: 'release_not_published' });
+        }
+      }
+      return Object.freeze({ matched: true, reason: 'matched' });
+    }
+    case 'issue_comment':
+    case 'pull_request_review':
+    case 'pull_request_review_comment': {
+      const ok = commentCommand !== undefined
+        ? (triggers.commentCommands as readonly string[]).includes(commentCommand)
+        : triggers.commentCommands.length > 0;
+      return ok
+        ? Object.freeze({ matched: true, reason: 'matched' })
+        : Object.freeze({ matched: false, reason: 'trigger_not_declared' });
+    }
+    case 'pull_request':
+    case 'pull_request.merged': {
+      const matchers = (triggers.events ?? []).filter(
+        (m): m is PullRequestMergedTriggerMatcher => m.on === 'pull_request.merged',
+      );
+      if (matchers.length === 0) {
+        return Object.freeze({ matched: false, reason: 'trigger_not_declared' });
+      }
+      if (!isPlainObjectRecord(payload)) {
+        return Object.freeze({ matched: false, reason: 'invalid_payload' });
+      }
+      if (payload['action'] !== undefined && payload['action'] !== 'closed') {
+        return Object.freeze({ matched: false, reason: 'pull_request_not_closed' });
+      }
+      const pr = payload['pull_request'];
+      if (!isPlainObjectRecord(pr)) {
+        return Object.freeze({ matched: false, reason: 'invalid_payload' });
+      }
+      if (pr['merged'] !== true) {
+        return Object.freeze({ matched: false, reason: 'pull_request_not_merged' });
+      }
+      const repoResolution = resolvePayloadRepositoryFullName(payload, eventContext.repositoryFullName);
+      if (!repoResolution.ok) {
+        return Object.freeze({ matched: false, reason: repoResolution.reason });
+      }
+      const head = isPlainObjectRecord(pr['head']) ? pr['head'] : undefined;
+      const base = isPlainObjectRecord(pr['base']) ? pr['base'] : undefined;
+      const baseRepo = base !== undefined && isPlainObjectRecord(base['repo'])
+        ? base['repo']
+        : (isPlainObjectRecord(payload['repository']) ? payload['repository'] : undefined);
+      if (head === undefined || !isSameRepositoryRecord(head['repo'], repoResolution.repositoryFullName, baseRepo)) {
+        return Object.freeze({ matched: false, reason: 'cross_fork_pull_request' });
+      }
+
+      const payloadChangedFilesCount = pr['changed_files'];
+      if (payloadChangedFilesCount !== undefined) {
+        if (
+          typeof payloadChangedFilesCount !== 'number'
+          || !Number.isSafeInteger(payloadChangedFilesCount)
+          || payloadChangedFilesCount < 0
+          || payloadChangedFilesCount > MAX_PULL_REQUEST_CHANGED_FILES
+        ) {
+          return Object.freeze({ matched: false, reason: 'pull_request_changed_files_exceeded' });
+        }
+      }
+      if (changedFilesCount !== undefined) {
+        if (
+          !Number.isSafeInteger(changedFilesCount)
+          || changedFilesCount < 0
+          || changedFilesCount > MAX_PULL_REQUEST_CHANGED_FILES
+        ) {
+          return Object.freeze({ matched: false, reason: 'pull_request_changed_files_exceeded' });
+        }
+      }
+      if (changedFiles !== undefined && changedFiles.length > MAX_PULL_REQUEST_CHANGED_FILES) {
+        return Object.freeze({ matched: false, reason: 'pull_request_changed_files_exceeded' });
+      }
+
+      const baseRef = typeof base?.['ref'] === 'string' ? base['ref'] : undefined;
+      const headRef = typeof head['ref'] === 'string' ? head['ref'] : undefined;
+      const title = typeof pr['title'] === 'string' ? pr['title'] : undefined;
+      const prLabels = Array.isArray(pr['labels'])
+        ? pr['labels']
+          .filter(isPlainObjectRecord)
+          .map(l => l['name'])
+          .filter((n): n is string => typeof n === 'string' && n.length > 0)
+        : [];
+      let normalizedChangedFiles: readonly string[] | undefined;
+      if (changedFiles !== undefined) {
+        const list: string[] = [];
+        for (const rawFile of changedFiles) {
+          const norm = tryNormalizeRelativePath(rawFile);
+          if (norm === undefined) {
+            return Object.freeze({ matched: false, reason: 'invalid_changed_file_path' });
+          }
+          list.push(norm);
+        }
+        normalizedChangedFiles = list;
+      }
+
+      for (const matcher of matchers) {
+        const where = matcher.where;
+        if (where === undefined) {
+          return Object.freeze({ matched: true, reason: 'matched', matcher });
+        }
+        if (where.baseBranches !== undefined) {
+          if (baseRef === undefined || !where.baseBranches.includes(baseRef)) continue;
+        }
+        if (where.headBranchPrefixes !== undefined) {
+          if (headRef === undefined || !where.headBranchPrefixes.some(p => headRef.startsWith(p))) continue;
+        }
+        if (where.titlePrefixes !== undefined) {
+          if (title === undefined || !where.titlePrefixes.some(p => title.startsWith(p))) continue;
+        }
+        if (where.labels !== undefined) {
+          if (!where.labels.some(label => prLabels.includes(label))) continue;
+        }
+        if (where.paths !== undefined) {
+          if (normalizedChangedFiles === undefined || normalizedChangedFiles.length === 0) continue;
+          if (changedFilesCount !== undefined && changedFilesCount > normalizedChangedFiles.length) {
+            return Object.freeze({ matched: false, reason: 'pull_request_changed_files_incomplete' });
+          }
+          if (typeof payloadChangedFilesCount === 'number' && payloadChangedFilesCount > normalizedChangedFiles.length) {
+            return Object.freeze({ matched: false, reason: 'pull_request_changed_files_incomplete' });
+          }
+          const anyPathMatch = normalizedChangedFiles.some(file => (
+            where.paths!.some(pattern => {
+              const res = matchesScopePattern(pattern, file);
+              return res.ok && res.value === true;
+            })
+          ));
+          if (!anyPathMatch) continue;
+        }
+        return Object.freeze({ matched: true, reason: 'matched', matcher });
+      }
+      return Object.freeze({ matched: false, reason: 'trigger_filter_mismatch' });
+    }
+    case 'push':
+    case 'tag.pushed': {
+      const matchers = (triggers.events ?? []).filter(
+        (m): m is TagPushedTriggerMatcher => m.on === 'tag.pushed',
+      );
+      if (matchers.length === 0) {
+        return Object.freeze({ matched: false, reason: 'trigger_not_declared' });
+      }
+      if (!isPlainObjectRecord(payload)) {
+        return Object.freeze({ matched: false, reason: 'invalid_payload' });
+      }
+      if (payload['deleted'] === true) {
+        return Object.freeze({ matched: false, reason: 'tag_deleted_ignored' });
+      }
+      const ref = payload['ref'];
+      if (typeof ref !== 'string' || !ref.startsWith('refs/tags/') || /[\0\r\n]/.test(ref)) {
+        return Object.freeze({ matched: false, reason: 'not_a_tag_ref' });
+      }
+      const tagName = ref.slice('refs/tags/'.length);
+      if (tagName.length === 0) {
+        return Object.freeze({ matched: false, reason: 'not_a_tag_ref' });
+      }
+      for (const matcher of matchers) {
+        if (matcher.where.tagPrefixes.some(prefix => tagName.startsWith(prefix))) {
+          return Object.freeze({ matched: true, reason: 'matched', matcher });
+        }
+      }
+      return Object.freeze({ matched: false, reason: 'trigger_filter_mismatch' });
+    }
+    case 'workflow_run':
+    case 'workflow_run.completed': {
+      const matchers = (triggers.events ?? []).filter(
+        (m): m is WorkflowRunCompletedTriggerMatcher => m.on === 'workflow_run.completed',
+      );
+      if (matchers.length === 0) {
+        return Object.freeze({ matched: false, reason: 'trigger_not_declared' });
+      }
+      if (!isPlainObjectRecord(payload)) {
+        return Object.freeze({ matched: false, reason: 'invalid_payload' });
+      }
+      if (payload['action'] !== 'completed') {
+        return Object.freeze({ matched: false, reason: 'workflow_run_not_completed' });
+      }
+      const wr = payload['workflow_run'];
+      if (!isPlainObjectRecord(wr)) {
+        return Object.freeze({ matched: false, reason: 'invalid_payload' });
+      }
+      const workflowObj = isPlainObjectRecord(payload['workflow']) ? payload['workflow'] : undefined;
+      const wfObjPath = typeof workflowObj?.['path'] === 'string' ? workflowObj['path'].trim() : undefined;
+      const wrPath = typeof wr['path'] === 'string' ? wr['path'].trim() : undefined;
+      if (wfObjPath !== undefined && wrPath !== undefined && wfObjPath !== wrPath) {
+        return Object.freeze({ matched: false, reason: 'workflow_path_mismatch' });
+      }
+      const workflowPath = wfObjPath ?? wrPath;
+      if (workflowPath === undefined || !WORKFLOW_FILE_PATH_PATTERN.test(workflowPath)) {
+        return Object.freeze({ matched: false, reason: 'workflow_path_invalid' });
+      }
+      const repoResolution = resolvePayloadRepositoryFullName(payload, eventContext.repositoryFullName);
+      if (!repoResolution.ok) {
+        return Object.freeze({ matched: false, reason: repoResolution.reason });
+      }
+      const baseRepo = isPlainObjectRecord(payload['repository']) ? payload['repository'] : undefined;
+      if (!isSameRepositoryRecord(wr['head_repository'], repoResolution.repositoryFullName, baseRepo)) {
+        return Object.freeze({ matched: false, reason: 'cross_fork_workflow_run' });
+      }
+      const wrEvent = typeof wr['event'] === 'string' ? wr['event'] : undefined;
+      const wrConclusion = typeof wr['conclusion'] === 'string' ? wr['conclusion'] : undefined;
+      const wrHeadBranch = typeof wr['head_branch'] === 'string' ? wr['head_branch'] : undefined;
+      if (wrEvent === undefined || wrConclusion === undefined) {
+        return Object.freeze({ matched: false, reason: 'invalid_payload' });
+      }
+      for (const matcher of matchers) {
+        if (!matcher.where.workflowPaths.includes(workflowPath)) continue;
+        const allowedEvents = matcher.where.events ?? DEFAULT_WORKFLOW_RUN_TRIGGER_EVENTS;
+        if (!allowedEvents.includes(wrEvent)) continue;
+        const allowedConclusions = matcher.where.conclusions ?? DEFAULT_WORKFLOW_RUN_TRIGGER_CONCLUSIONS;
+        if (!(allowedConclusions as readonly string[]).includes(wrConclusion)) continue;
+        if (matcher.where.branches !== undefined) {
+          if (wrHeadBranch === undefined || !matcher.where.branches.includes(wrHeadBranch)) continue;
+        }
+        if (matcher.where.headBranchPrefixes !== undefined) {
+          if (wrHeadBranch === undefined || !matcher.where.headBranchPrefixes.some(p => wrHeadBranch.startsWith(p))) continue;
+        }
+        return Object.freeze({ matched: true, reason: 'matched', matcher });
+      }
+      return Object.freeze({ matched: false, reason: 'trigger_filter_mismatch' });
+    }
+    default:
+      return Object.freeze({ matched: false, reason: 'unsupported_event' });
+  }
+}
+
+/**
+ * Check whether an incoming GitHub event (and optional comment command or full payload) is explicitly declared
+ * by the manifest's `spec.triggers`. Fails closed (`false`) for undeclared, mismatched, or unknown events.
  */
 export function isGitHubTriggerDeclared(
   triggers: TaskpackTriggersDeclaration,
   event: GitHubTriggerEvent,
+  payload?: unknown,
+  changedFiles?: readonly string[],
 ): boolean {
   const eventName = typeof event === 'string' ? event : event.eventName;
   const commentCommand = typeof event === 'string' ? undefined : event.commentCommand;
+  const effectivePayload = payload !== undefined ? payload : (typeof event === 'string' ? undefined : event.payload);
+  const effectiveChangedFiles = changedFiles !== undefined ? changedFiles : (typeof event === 'string' ? undefined : event.changedFiles);
+  const effectiveChangedFilesCount = typeof event === 'string' ? undefined : event.changedFilesCount;
+  const effectiveRepo = typeof event === 'string' ? undefined : event.repositoryFullName;
+
   switch (eventName) {
     case 'schedule':
       return triggers.schedule === true;
     case 'workflow_dispatch':
       return triggers.workflowDispatch === true;
     case 'release':
+      if (effectivePayload !== undefined) {
+        return matchTaskpackTriggerEvent(triggers, { eventName, payload: effectivePayload }).matched;
+      }
       return triggers.releasePublished === true;
     case 'issue_comment':
     case 'pull_request_review':
@@ -671,6 +999,38 @@ export function isGitHubTriggerDeclared(
         return (triggers.commentCommands as readonly string[]).includes(commentCommand);
       }
       return triggers.commentCommands.length > 0;
+    case 'pull_request':
+    case 'pull_request.merged':
+      if (effectivePayload === undefined) {
+        return (triggers.events ?? []).some(m => m.on === 'pull_request.merged');
+      }
+      return matchTaskpackTriggerEvent(triggers, {
+        eventName,
+        payload: effectivePayload,
+        repositoryFullName: effectiveRepo,
+        changedFiles: effectiveChangedFiles,
+        changedFilesCount: effectiveChangedFilesCount,
+      }).matched;
+    case 'push':
+    case 'tag.pushed':
+      if (effectivePayload === undefined) {
+        return (triggers.events ?? []).some(m => m.on === 'tag.pushed');
+      }
+      return matchTaskpackTriggerEvent(triggers, {
+        eventName,
+        payload: effectivePayload,
+        repositoryFullName: effectiveRepo,
+      }).matched;
+    case 'workflow_run':
+    case 'workflow_run.completed':
+      if (effectivePayload === undefined) {
+        return (triggers.events ?? []).some(m => m.on === 'workflow_run.completed');
+      }
+      return matchTaskpackTriggerEvent(triggers, {
+        eventName,
+        payload: effectivePayload,
+        repositoryFullName: effectiveRepo,
+      }).matched;
     default:
       return false;
   }
@@ -1187,6 +1547,7 @@ export interface EffectiveProtectedPathsOptions {
   readonly instructions?: readonly TaskpackResourceEntry[] | undefined;
   readonly skills?: readonly TaskpackResourceEntry[] | undefined;
   readonly preflightScript?: string | undefined;
+  readonly sliceScript?: string | undefined;
   readonly commandScripts?: readonly string[] | undefined;
   readonly toolchainPaths?: readonly string[] | undefined;
   readonly proposalPath?: string | undefined;
@@ -1245,6 +1606,7 @@ function explicitProtectedPathsWithoutControlRoot(
     for (const skill of options.skills) baseSet.add(resolveTaskpackResourcePath(skill));
   }
   if (options.preflightScript !== undefined) baseSet.add(options.preflightScript);
+  if (options.sliceScript !== undefined) baseSet.add(options.sliceScript);
   if (options.commandScripts !== undefined) {
     for (const script of options.commandScripts) {
       baseSet.add(script);
@@ -1379,6 +1741,7 @@ export function resolveEffectiveProtectedPaths(
     instructions: instructions.length > 0 ? instructions : undefined,
     skills: skills.length > 0 ? skills : undefined,
     preflightScript: options.preflightScript ?? manifest.spec.preflight?.script,
+    sliceScript: options.sliceScript ?? (manifest.spec.outputs?.slices?.kind === 'script' ? manifest.spec.outputs.slices.script : undefined),
     commandScripts: commandScripts.length > 0 ? commandScripts : undefined,
     toolchainPaths: toolchainPaths.length > 0 ? toolchainPaths : undefined,
     proposalPath: options.proposalPath ?? manifest.spec.proposal?.path,
@@ -1522,6 +1885,9 @@ export function assertManifestScopeInvariants(
   const preflightScript = manifest.spec.preflight !== undefined
     ? normalizeRelativePath(manifest.spec.preflight.script, '/spec/preflight/script')
     : undefined;
+  const sliceScript = manifest.spec.outputs?.slices?.kind === 'script'
+    ? normalizeRelativePath(manifest.spec.outputs.slices.script, '/spec/outputs/slices/script')
+    : undefined;
   const digestsLockfile = manifest.spec.execution?.digests.lockfile !== undefined
     ? normalizeRelativePath(manifest.spec.execution.digests.lockfile, '/spec/execution/digests/lockfile')
     : undefined;
@@ -1569,6 +1935,15 @@ export function assertManifestScopeInvariants(
       );
     }
   }
+  if (sliceScript !== undefined) {
+    if (!scriptPlacementProtected.some(protectedPath => scopePatternsMayIntersect(sliceScript, asProtectedSubtreePattern(protectedPath), false))) {
+      throw new TaskpackError(
+        'TASKPACK_SCOPE_VIOLATION',
+        `outputs.slices script "${sliceScript}" must reside inside a protected path`,
+        '/spec/outputs/slices/script',
+      );
+    }
+  }
   for (const [index, script] of commandScripts.entries()) {
     if (!scriptPlacementProtected.some(protectedPath => scopePatternsMayIntersect(script, asProtectedSubtreePattern(protectedPath), false))) {
       throw new TaskpackError(
@@ -1599,6 +1974,7 @@ export function assertManifestScopeInvariants(
     instructions,
     skills,
     preflightScript,
+    sliceScript,
     commandScripts,
     toolchainPaths: relativeToolchainPaths.length > 0 ? relativeToolchainPaths : undefined,
     proposalPath,
@@ -2787,6 +3163,7 @@ export function collectManifestControlPlanePaths(
     ...(manifest.spec.roles ?? []).flatMap(role => role.skills ?? []),
   ]);
   const preflightScript = options.preflightScript ?? manifest.spec.preflight?.script;
+  const sliceScript = options.sliceScript ?? (manifest.spec.outputs?.slices?.kind === 'script' ? manifest.spec.outputs.slices.script : undefined);
   const digestsLockfile = options.digestsLockfile ?? manifest.spec.execution?.digests.lockfile;
   const commandScripts = options.commandScripts ?? manifest.spec.verification.localChecks
     .filter(c => c.implementation === 'command.v1')
@@ -2808,6 +3185,7 @@ export function collectManifestControlPlanePaths(
     instructions: instructions.length > 0 ? instructions : undefined,
     skills: skills.length > 0 ? skills : undefined,
     preflightScript,
+    sliceScript,
     commandScripts: commandScripts.length > 0 ? commandScripts : undefined,
     toolchainPaths: toolchainPaths.length > 0 ? toolchainPaths : undefined,
     proposalPath,
@@ -2830,6 +3208,9 @@ export function collectManifestControlPlanePaths(
   for (const skill of skills) compact.add(skill);
   if (preflightScript !== undefined && !pathCoveredBy(preflightScript, controlRoot)) {
     compact.add(preflightScript);
+  }
+  if (sliceScript !== undefined && !pathCoveredBy(sliceScript, controlRoot)) {
+    compact.add(sliceScript);
   }
   for (const script of commandScripts) {
     if (!pathCoveredBy(script, controlRoot)) compact.add(script);
@@ -3701,6 +4082,331 @@ function validateStepsDag(
   return Object.freeze(steps);
 }
 
+function requireUniqueTriggerStrings(
+  value: unknown,
+  path: string,
+  min: number,
+  max: number,
+  maxLen: number,
+  allowWhitespace: boolean,
+): readonly string[] {
+  if (!Array.isArray(value) || value.length < min || value.length > max) {
+    manifestInvalid(`expected an array of ${min}..${max} entries`, path);
+  }
+  const seen = new Set<string>();
+  return Object.freeze(value.map((item, idx) => {
+    const itemPath = `${path}/${idx}`;
+    const text = requireString(item, itemPath, 1, maxLen);
+    if (!allowWhitespace && /[\s\p{C}]/u.test(text)) {
+      manifestInvalid('entry must not contain whitespace or control characters', itemPath);
+    }
+    if (seen.has(text)) {
+      manifestInvalid(`duplicate entry "${text}"`, itemPath);
+    }
+    seen.add(text);
+    return text;
+  }));
+}
+
+/** Validate `spec.triggers.events` declarative GitHub event matchers (including null-prototype records). */
+export function validateTriggerEventsDeclaration(
+  value: unknown,
+  path: string,
+): readonly TaskpackTriggerEventMatcher[] {
+  if (!Array.isArray(value) || value.length > MAX_TASKPACK_TRIGGER_EVENTS) {
+    manifestInvalid(`spec.triggers.events must contain 0..${MAX_TASKPACK_TRIGGER_EVENTS} entries`, path);
+  }
+  return Object.freeze(value.map((item, idx) => {
+    const ePath = `${path}/${idx}`;
+    const rec = requireObject(item, ePath, ['on', 'where']);
+    const onVal = requireString(rec['on'], `${ePath}/on`, 1, 32);
+    switch (onVal) {
+      case 'pull_request.merged': {
+        let where: PullRequestMergedTriggerWhere | undefined;
+        if (rec['where'] !== undefined) {
+          const wPath = `${ePath}/where`;
+          const rawWhere = requireObject(rec['where'], wPath, [
+            'baseBranches', 'headBranchPrefixes', 'titlePrefixes', 'labels', 'paths',
+          ]);
+          const baseBranches = rawWhere['baseBranches'] === undefined
+            ? undefined
+            : requireUniqueTriggerStrings(rawWhere['baseBranches'], `${wPath}/baseBranches`, 1, MAX_TRIGGER_FILTER_ITEMS, 128, false);
+          const headBranchPrefixes = rawWhere['headBranchPrefixes'] === undefined
+            ? undefined
+            : requireUniqueTriggerStrings(rawWhere['headBranchPrefixes'], `${wPath}/headBranchPrefixes`, 1, MAX_TRIGGER_FILTER_ITEMS, 128, false);
+          const titlePrefixes = rawWhere['titlePrefixes'] === undefined
+            ? undefined
+            : requireUniqueTriggerStrings(rawWhere['titlePrefixes'], `${wPath}/titlePrefixes`, 1, MAX_TRIGGER_FILTER_ITEMS, 256, true);
+          const labels = rawWhere['labels'] === undefined
+            ? undefined
+            : requireUniqueTriggerStrings(rawWhere['labels'], `${wPath}/labels`, 1, MAX_TRIGGER_FILTER_ITEMS, 128, true);
+          let paths: readonly string[] | undefined;
+          if (rawWhere['paths'] !== undefined) {
+            if (!Array.isArray(rawWhere['paths']) || rawWhere['paths'].length < 1 || rawWhere['paths'].length > MAX_TRIGGER_FILTER_ITEMS) {
+              manifestInvalid(`paths must contain 1..${MAX_TRIGGER_FILTER_ITEMS} entries`, `${wPath}/paths`);
+            }
+            const seenPaths = new Set<string>();
+            paths = Object.freeze(rawWhere['paths'].map((p, pIdx) => {
+              const norm = normalizeScopePattern(p, `${wPath}/paths/${pIdx}`);
+              if (seenPaths.has(norm)) manifestInvalid(`duplicate path pattern "${norm}"`, `${wPath}/paths/${pIdx}`);
+              seenPaths.add(norm);
+              return norm;
+            }));
+          }
+          where = Object.freeze({
+            ...(baseBranches === undefined ? {} : { baseBranches }),
+            ...(headBranchPrefixes === undefined ? {} : { headBranchPrefixes }),
+            ...(titlePrefixes === undefined ? {} : { titlePrefixes }),
+            ...(labels === undefined ? {} : { labels }),
+            ...(paths === undefined ? {} : { paths }),
+          });
+        }
+        return Object.freeze({
+          on: 'pull_request.merged' as const,
+          ...(where === undefined ? {} : { where }),
+        });
+      }
+      case 'tag.pushed': {
+        const wPath = `${ePath}/where`;
+        const rawWhere = requireObject(rec['where'], wPath, ['tagPrefixes']);
+        const tagPrefixes = requireUniqueTriggerStrings(
+          rawWhere['tagPrefixes'],
+          `${wPath}/tagPrefixes`,
+          1,
+          MAX_TRIGGER_FILTER_ITEMS,
+          128,
+          false,
+        );
+        return Object.freeze({
+          on: 'tag.pushed' as const,
+          where: Object.freeze({ tagPrefixes }),
+        });
+      }
+      case 'workflow_run.completed': {
+        const wPath = `${ePath}/where`;
+        const rawWhere = requireObject(rec['where'], wPath, [
+          'workflowPaths', 'events', 'conclusions', 'branches', 'headBranchPrefixes',
+        ]);
+        const rawWorkflowPaths = requireUniqueTriggerStrings(
+          rawWhere['workflowPaths'],
+          `${wPath}/workflowPaths`,
+          1,
+          MAX_TRIGGER_FILTER_ITEMS,
+          256,
+          false,
+        );
+        for (const [wpIdx, wfPath] of rawWorkflowPaths.entries()) {
+          if (!WORKFLOW_FILE_PATH_PATTERN.test(wfPath)) {
+            manifestInvalid(
+              `workflowPaths entry "${wfPath}" must be an exact .github/workflows/<file>.yml|yaml path`,
+              `${wPath}/workflowPaths/${wpIdx}`,
+            );
+          }
+          normalizeRelativePath(wfPath, `${wPath}/workflowPaths/${wpIdx}`);
+        }
+        let events: readonly string[] = DEFAULT_WORKFLOW_RUN_TRIGGER_EVENTS;
+        if (rawWhere['events'] !== undefined) {
+          const parsedEvents = requireUniqueTriggerStrings(rawWhere['events'], `${wPath}/events`, 1, 16, 64, false);
+          for (const [evIdx, evName] of parsedEvents.entries()) {
+            if (!GITHUB_TRIGGER_EVENT_NAME_PATTERN.test(evName)) {
+              manifestInvalid(`invalid GitHub workflow_run event "${evName}"`, `${wPath}/events/${evIdx}`);
+            }
+          }
+          events = parsedEvents;
+        }
+        let conclusions: readonly WorkflowRunTriggerConclusion[] = DEFAULT_WORKFLOW_RUN_TRIGGER_CONCLUSIONS;
+        if (rawWhere['conclusions'] !== undefined) {
+          const parsedConclusions = requireUniqueTriggerStrings(
+            rawWhere['conclusions'],
+            `${wPath}/conclusions`,
+            1,
+            WORKFLOW_RUN_TRIGGER_CONCLUSIONS.length,
+            16,
+            false,
+          );
+          for (const [cIdx, conc] of parsedConclusions.entries()) {
+            if (!(WORKFLOW_RUN_TRIGGER_CONCLUSIONS as readonly string[]).includes(conc)) {
+              manifestInvalid(`unsupported workflow_run conclusion "${conc}"`, `${wPath}/conclusions/${cIdx}`);
+            }
+          }
+          conclusions = parsedConclusions as readonly WorkflowRunTriggerConclusion[];
+        }
+        const branches = rawWhere['branches'] === undefined
+          ? undefined
+          : requireUniqueTriggerStrings(rawWhere['branches'], `${wPath}/branches`, 1, MAX_TRIGGER_FILTER_ITEMS, 128, false);
+        const headBranchPrefixes = rawWhere['headBranchPrefixes'] === undefined
+          ? undefined
+          : requireUniqueTriggerStrings(rawWhere['headBranchPrefixes'], `${wPath}/headBranchPrefixes`, 1, MAX_TRIGGER_FILTER_ITEMS, 128, false);
+        const where: WorkflowRunCompletedTriggerWhere = Object.freeze({
+          workflowPaths: rawWorkflowPaths,
+          events,
+          conclusions,
+          ...(branches === undefined ? {} : { branches }),
+          ...(headBranchPrefixes === undefined ? {} : { headBranchPrefixes }),
+        });
+        return Object.freeze({
+          on: 'workflow_run.completed' as const,
+          where,
+        });
+      }
+      default:
+        manifestInvalid(
+          `unsupported trigger event "${onVal}"; expected pull_request.merged, tag.pushed, or workflow_run.completed`,
+          `${ePath}/on`,
+        );
+    }
+  }));
+}
+
+function validateSliceRecordObject(value: unknown, path: string): TaskpackSliceRecord {
+  if (!isPlainObjectRecord(value)) {
+    manifestInvalid('slice record must be a plain object', path);
+  }
+  const keys = Object.keys(value);
+  if (keys.length < 1 || keys.length > MAX_SLICE_KEYS_PER_ENTRY) {
+    manifestInvalid(`slice record must contain 1..${MAX_SLICE_KEYS_PER_ENTRY} entries`, path);
+  }
+  const sortedKeys = [...keys].sort();
+  const out: Record<string, string> = {};
+  for (const key of sortedKeys) {
+    const kPath = `${path}/${key}`;
+    if (FORBIDDEN_KEYS.has(key) || !SLICE_IDENTIFIER_PATTERN.test(key)) {
+      manifestInvalid(`slice key "${key}" must match ${SLICE_IDENTIFIER_PATTERN.source}`, kPath);
+    }
+    const rawVal = value[key];
+    if (typeof rawVal !== 'string' || !SLICE_IDENTIFIER_PATTERN.test(rawVal)) {
+      manifestInvalid(`slice value for "${key}" must match ${SLICE_IDENTIFIER_PATTERN.source}`, kPath);
+    }
+    out[key] = rawVal;
+  }
+  return Object.freeze(out);
+}
+
+/** Validate `spec.outputs` (deterministic `slices` via `path-map` or protected `script`). */
+export function validateOutputsDeclaration(
+  value: unknown,
+  path: string,
+  scriptPlacementProtected?: readonly string[],
+): TaskpackOutputsDeclaration {
+  const rawOutputs = requireObject(value, path, ['slices']);
+  let slices: TaskpackSliceOutputDeclaration | undefined;
+  if (rawOutputs['slices'] !== undefined) {
+    const sPath = `${path}/slices`;
+    if (!isPlainObjectRecord(rawOutputs['slices'])) {
+      manifestInvalid('expected an object', sPath);
+    }
+    const kind = requireString(rawOutputs['slices']['kind'], `${sPath}/kind`, 1, 16);
+    if (kind === 'path-map') {
+      const rawMap = requireObject(rawOutputs['slices'], sPath, ['kind', 'rules']);
+      const rawRules = rawMap['rules'];
+      if (!Array.isArray(rawRules) || rawRules.length < 1 || rawRules.length > MAX_SLICE_PATH_MAP_RULES) {
+        manifestInvalid(`path-map rules must contain 1..${MAX_SLICE_PATH_MAP_RULES} entries`, `${sPath}/rules`);
+      }
+      const rules: TaskpackSlicePathMapRule[] = rawRules.map((ruleItem, rIdx) => {
+        const rPath = `${sPath}/rules/${rIdx}`;
+        const ruleRec = requireObject(ruleItem, rPath, ['match', 'slice']);
+        const rawMatch = ruleRec['match'];
+        if (!Array.isArray(rawMatch) || rawMatch.length < 1 || rawMatch.length > MAX_TRIGGER_FILTER_ITEMS) {
+          manifestInvalid(`rule match must contain 1..${MAX_TRIGGER_FILTER_ITEMS} patterns`, `${rPath}/match`);
+        }
+        const seenPatterns = new Set<string>();
+        const match = Object.freeze(rawMatch.map((pat, pIdx) => {
+          const norm = normalizeScopePattern(pat, `${rPath}/match/${pIdx}`);
+          if (seenPatterns.has(norm)) manifestInvalid(`duplicate match pattern "${norm}"`, `${rPath}/match/${pIdx}`);
+          seenPatterns.add(norm);
+          return norm;
+        }));
+        const slice = validateSliceRecordObject(ruleRec['slice'], `${rPath}/slice`);
+        return Object.freeze({ match, slice });
+      });
+      const decl: TaskpackPathMapSliceOutputDeclaration = Object.freeze({
+        kind: 'path-map' as const,
+        rules: Object.freeze(rules),
+      });
+      slices = decl;
+    } else if (kind === 'script') {
+      const rawScript = requireObject(rawOutputs['slices'], sPath, ['kind', 'script', 'timeoutSeconds']);
+      const script = normalizeRelativePath(rawScript['script'], `${sPath}/script`);
+      if (
+        scriptPlacementProtected !== undefined
+        && !scriptPlacementProtected.some(protectedPath => scopePatternsMayIntersect(script, asProtectedSubtreePattern(protectedPath), false))
+      ) {
+        throw new TaskpackError(
+          'TASKPACK_SCOPE_VIOLATION',
+          `outputs.slices script "${script}" must reside inside a protected path`,
+          `${sPath}/script`,
+        );
+      }
+      const timeoutSeconds = rawScript['timeoutSeconds'] === undefined
+        ? undefined
+        : requireSafeIntInRange(rawScript['timeoutSeconds'], `${sPath}/timeoutSeconds`, 1, SLICE_SCRIPT_MAX_TIMEOUT_SECONDS);
+      const decl: TaskpackScriptSliceOutputDeclaration = Object.freeze({
+        kind: 'script' as const,
+        script,
+        ...(timeoutSeconds === undefined ? {} : { timeoutSeconds }),
+      });
+      slices = decl;
+    } else {
+      manifestInvalid(`unsupported outputs.slices kind "${kind}"; expected "path-map" or "script"`, `${sPath}/kind`);
+    }
+  }
+  return Object.freeze({
+    ...(slices === undefined ? {} : { slices }),
+  });
+}
+
+/** Validate `spec.repairChain` with strict ceilings (`maxRepairIterations` 1..5, `maxRepairPrsPer24h` 1..20). */
+export function validateRepairChainDeclaration(
+  value: unknown,
+  path: string,
+): TaskpackRepairChainDeclaration {
+  const raw = requireObject(value, path, [
+    'enabled',
+    'maxRepairIterations',
+    'maxRepairPrsPer24h',
+    'branchPrefix',
+    'requireDisplayTitleChain',
+    'emitBreakoutArtifact',
+  ]);
+  const enabled = requireBoolean(raw['enabled'], `${path}/enabled`);
+  const maxRepairIterations = raw['maxRepairIterations'] === undefined
+    ? DEFAULT_REPAIR_CHAIN_MAX_ITERATIONS
+    : requireSafeIntInRange(raw['maxRepairIterations'], `${path}/maxRepairIterations`, 1, MAX_REPAIR_CHAIN_ITERATIONS_CEILING);
+  const maxRepairPrsPer24h = raw['maxRepairPrsPer24h'] === undefined
+    ? DEFAULT_REPAIR_CHAIN_MAX_PRS_PER_24H
+    : requireSafeIntInRange(raw['maxRepairPrsPer24h'], `${path}/maxRepairPrsPer24h`, 1, MAX_REPAIR_CHAIN_PRS_PER_24H_CEILING);
+  let branchPrefix: string = DEFAULT_REPAIR_CHAIN_BRANCH_PREFIX;
+  if (raw['branchPrefix'] !== undefined) {
+    const bp = requireString(raw['branchPrefix'], `${path}/branchPrefix`, 2, 64);
+    const trimmed = bp.replace(/\/$/, '');
+    const segments = trimmed.split('/');
+    if (
+      !bp.endsWith('/')
+      || bp.includes('//')
+      || bp.startsWith('/')
+      || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}$/.test(trimmed)
+      || segments.some(seg => seg.length === 0 || seg === '.' || seg === '..' || seg.startsWith('.') || seg.endsWith('.lock'))
+    ) {
+      manifestInvalid('branchPrefix must be a valid slash-terminated git branch prefix', `${path}/branchPrefix`);
+    }
+    branchPrefix = bp;
+  }
+  const requireDisplayTitleChain = raw['requireDisplayTitleChain'] === undefined
+    ? true
+    : requireBoolean(raw['requireDisplayTitleChain'], `${path}/requireDisplayTitleChain`);
+  const emitBreakoutArtifact = raw['emitBreakoutArtifact'] === undefined
+    ? true
+    : requireBoolean(raw['emitBreakoutArtifact'], `${path}/emitBreakoutArtifact`);
+  return Object.freeze({
+    enabled,
+    maxRepairIterations,
+    maxRepairPrsPer24h,
+    branchPrefix,
+    requireDisplayTitleChain,
+    emitBreakoutArtifact,
+  });
+}
+
 function validateTaskpackManifestInternal(
   value: Json,
   options: ValidateTaskpackManifestOptions,
@@ -3717,6 +4423,7 @@ function validateTaskpackManifestInternal(
     'goal', 'scope', 'instructions', 'skills', 'execution', 'preflight', 'vars', 'target',
     'upstreams', 'upstreamGroups', 'proposal', 'submission', 'verification',
     'publication', 'memory', 'triggers', 'baselineAlignment', 'sandbox', 'decisions', 'models', 'mcp', 'web', 'limits', 'roles', 'steps', 'output',
+    'outputs', 'repairChain',
   ]);
   const vars: Readonly<Record<string, string>> | undefined = rawSpecBeforeInterp['vars'] === undefined
     ? undefined
@@ -4760,11 +5467,22 @@ function validateTaskpackManifestInternal(
       commentPrefixes: Object.freeze([] as readonly string[]),
     });
   } else {
-    const triggers = requireObject(spec['triggers'], '/spec/triggers', ['schedule', 'workflowDispatch', 'releasePublished', 'commentCommands', 'commentPrefixes']);
-    const schedule = requireBoolean(triggers['schedule'], '/spec/triggers/schedule');
-    const workflowDispatch = requireBoolean(triggers['workflowDispatch'], '/spec/triggers/workflowDispatch');
-    const releasePublished = requireBoolean(triggers['releasePublished'], '/spec/triggers/releasePublished');
-    const commentCommandsValue = triggers['commentCommands'];
+    const triggers = requireObject(spec['triggers'], '/spec/triggers', [
+      'schedule', 'workflowDispatch', 'releasePublished', 'commentCommands', 'commentPrefixes', 'events',
+    ]);
+    const hasEvents = triggers['events'] !== undefined;
+    const schedule = hasEvents && triggers['schedule'] === undefined
+      ? false
+      : requireBoolean(triggers['schedule'], '/spec/triggers/schedule');
+    const workflowDispatch = hasEvents && triggers['workflowDispatch'] === undefined
+      ? false
+      : requireBoolean(triggers['workflowDispatch'], '/spec/triggers/workflowDispatch');
+    const releasePublished = hasEvents && triggers['releasePublished'] === undefined
+      ? false
+      : requireBoolean(triggers['releasePublished'], '/spec/triggers/releasePublished');
+    const commentCommandsValue = hasEvents && triggers['commentCommands'] === undefined
+      ? []
+      : triggers['commentCommands'];
     if (!Array.isArray(commentCommandsValue) || commentCommandsValue.length > TASKPACK_COMMENT_COMMANDS.length) {
       manifestInvalid(`commentCommands must contain 0..${TASKPACK_COMMENT_COMMANDS.length} entries`, '/spec/triggers/commentCommands');
     }
@@ -4778,17 +5496,21 @@ function validateTaskpackManifestInternal(
     });
     const commentPrefixesValue = triggers['commentPrefixes'];
     const commentPrefixes = commentPrefixesValue === undefined
-      ? DEFAULT_COMMENT_PREFIXES
+      ? (hasEvents && commentCommands.length === 0 ? Object.freeze([] as readonly string[]) : DEFAULT_COMMENT_PREFIXES)
       : requireStringList(commentPrefixesValue, '/spec/triggers/commentPrefixes', 1, 8).map((entry, index) => {
         if (!COMMENT_PREFIX_PATTERN.test(entry)) manifestInvalid(`comment prefix "${entry}" must match /<token>`, `/spec/triggers/commentPrefixes/${index}`);
         return entry;
       });
+    const events = hasEvents
+      ? validateTriggerEventsDeclaration(triggers['events'], '/spec/triggers/events')
+      : undefined;
     triggersRecord = Object.freeze({
       schedule,
       workflowDispatch,
       releasePublished,
       commentCommands: Object.freeze(commentCommands),
       commentPrefixes: Object.freeze(commentPrefixes),
+      ...(events === undefined ? {} : { events }),
     });
   }
 
@@ -5308,7 +6030,15 @@ function validateTaskpackManifestInternal(
     }
   }
 
-  // Final effective protected-path check including command scripts, preflight script, lockfile, toolchainPaths, and per-role assets.
+  const outputs: TaskpackOutputsDeclaration | undefined = spec['outputs'] === undefined
+    ? undefined
+    : validateOutputsDeclaration(spec['outputs'], '/spec/outputs', scriptPlacementProtected);
+
+  const repairChain: TaskpackRepairChainDeclaration | undefined = spec['repairChain'] === undefined
+    ? undefined
+    : validateRepairChainDeclaration(spec['repairChain'], '/spec/repairChain');
+
+  // Final effective protected-path check including command scripts, preflight script, slice script, lockfile, toolchainPaths, and per-role assets.
   const combinedInstructions = [...(instructions ?? []), ...allRoleInstructions];
   const combinedSkills = [...(skills ?? []), ...allRoleSkills];
   const extraProtectedPaths = options.extraProtectedPaths?.map((entry, idx) => (
@@ -5322,6 +6052,7 @@ function validateTaskpackManifestInternal(
     instructions: combinedInstructions.length > 0 ? combinedInstructions : undefined,
     skills: combinedSkills.length > 0 ? combinedSkills : undefined,
     preflightScript: preflight?.script,
+    sliceScript: outputs?.slices?.kind === 'script' ? outputs.slices.script : undefined,
     commandScripts,
     toolchainPaths: relativeToolchainPaths.length > 0 ? relativeToolchainPaths : undefined,
     proposalPath,
@@ -5445,6 +6176,8 @@ function validateTaskpackManifestInternal(
     ...(roles === undefined ? {} : { roles }),
     ...(steps === undefined ? {} : { steps }),
     ...(output === undefined ? {} : { output }),
+    ...(outputs === undefined ? {} : { outputs }),
+    ...(repairChain === undefined ? {} : { repairChain }),
   });
 
   const manifest: TaskpackV2Manifest = {

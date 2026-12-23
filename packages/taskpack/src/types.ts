@@ -538,12 +538,131 @@ export type TaskpackPublicationDeclaration =
   | TaskpackPullRequestPublicationDeclaration
   | TaskpackDisabledPublicationDeclaration;
 
+export const MAX_TASKPACK_TRIGGER_EVENTS = 16;
+export const MAX_TRIGGER_FILTER_ITEMS = 32;
+export const MAX_PULL_REQUEST_CHANGED_FILES = 3_000;
+export const WORKFLOW_RUN_TRIGGER_CONCLUSIONS = Object.freeze(['failure', 'timed_out', 'cancelled'] as const);
+export type WorkflowRunTriggerConclusion = typeof WORKFLOW_RUN_TRIGGER_CONCLUSIONS[number];
+export const DEFAULT_WORKFLOW_RUN_TRIGGER_EVENTS: readonly string[] = Object.freeze([
+  'push',
+  'workflow_dispatch',
+  'schedule',
+]);
+export const DEFAULT_WORKFLOW_RUN_TRIGGER_CONCLUSIONS: readonly WorkflowRunTriggerConclusion[] = Object.freeze([
+  'failure',
+]);
+
+export interface PullRequestMergedTriggerWhere {
+  readonly baseBranches?: readonly string[] | undefined;
+  readonly headBranchPrefixes?: readonly string[] | undefined;
+  readonly titlePrefixes?: readonly string[] | undefined;
+  readonly labels?: readonly string[] | undefined;
+  readonly paths?: readonly string[] | undefined;
+}
+
+export interface PullRequestMergedTriggerMatcher {
+  readonly on: 'pull_request.merged';
+  readonly where?: PullRequestMergedTriggerWhere | undefined;
+}
+
+export interface TagPushedTriggerWhere {
+  readonly tagPrefixes: readonly string[];
+}
+
+export interface TagPushedTriggerMatcher {
+  readonly on: 'tag.pushed';
+  readonly where: TagPushedTriggerWhere;
+}
+
+export interface WorkflowRunCompletedTriggerWhere {
+  readonly workflowPaths: readonly string[];
+  readonly events?: readonly string[] | undefined;
+  readonly conclusions?: readonly WorkflowRunTriggerConclusion[] | undefined;
+  readonly branches?: readonly string[] | undefined;
+  readonly headBranchPrefixes?: readonly string[] | undefined;
+}
+
+export interface WorkflowRunCompletedTriggerMatcher {
+  readonly on: 'workflow_run.completed';
+  readonly where: WorkflowRunCompletedTriggerWhere;
+}
+
+export type TaskpackTriggerEventMatcher =
+  | PullRequestMergedTriggerMatcher
+  | TagPushedTriggerMatcher
+  | WorkflowRunCompletedTriggerMatcher;
+
+export interface TaskpackTriggerEventContext {
+  readonly eventName: string;
+  readonly payload?: unknown | undefined;
+  readonly repositoryFullName?: string | undefined;
+  readonly changedFiles?: readonly string[] | undefined;
+  readonly changedFilesCount?: number | undefined;
+  readonly commentCommand?: TaskpackCommentCommand | string | undefined;
+}
+
+export interface TaskpackTriggerMatchResult {
+  readonly matched: boolean;
+  readonly reason: string;
+  readonly matcher?: TaskpackTriggerEventMatcher | undefined;
+}
+
 export interface TaskpackTriggersDeclaration {
   readonly schedule: boolean;
   readonly workflowDispatch: boolean;
   readonly releasePublished: boolean;
   readonly commentCommands: readonly TaskpackCommentCommand[];
   readonly commentPrefixes: readonly string[];
+  readonly events?: readonly TaskpackTriggerEventMatcher[] | undefined;
+}
+
+export const SLICE_IDENTIFIER_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const MAX_SLICE_OUTPUT_ENTRIES = 256;
+export const MAX_SLICE_PATH_MAP_RULES = 64;
+export const MAX_SLICE_KEYS_PER_ENTRY = 16;
+export const SLICE_SCRIPT_MAX_STDOUT_BYTES = 65_536;
+export const SLICE_SCRIPT_DEFAULT_TIMEOUT_SECONDS = 30;
+export const SLICE_SCRIPT_MAX_TIMEOUT_SECONDS = 300;
+
+export type TaskpackSliceRecord = Readonly<Record<string, string>>;
+
+export interface TaskpackSlicePathMapRule {
+  readonly match: readonly string[];
+  readonly slice: TaskpackSliceRecord;
+}
+
+export interface TaskpackPathMapSliceOutputDeclaration {
+  readonly kind: 'path-map';
+  readonly rules: readonly TaskpackSlicePathMapRule[];
+}
+
+export interface TaskpackScriptSliceOutputDeclaration {
+  readonly kind: 'script';
+  readonly script: string;
+  readonly timeoutSeconds?: number | undefined;
+}
+
+export type TaskpackSliceOutputDeclaration =
+  | TaskpackPathMapSliceOutputDeclaration
+  | TaskpackScriptSliceOutputDeclaration;
+
+export interface TaskpackOutputsDeclaration {
+  readonly slices?: TaskpackSliceOutputDeclaration | undefined;
+}
+
+export const DEFAULT_REPAIR_CHAIN_MAX_ITERATIONS = 3;
+export const MAX_REPAIR_CHAIN_ITERATIONS_CEILING = 5;
+export const DEFAULT_REPAIR_CHAIN_MAX_PRS_PER_24H = 6;
+export const MAX_REPAIR_CHAIN_PRS_PER_24H_CEILING = 20;
+export const DEFAULT_REPAIR_CHAIN_BRANCH_PREFIX = 'loopwright/repair/' as const;
+
+export interface TaskpackRepairChainDeclaration {
+  readonly enabled: boolean;
+  readonly maxRepairIterations: number;
+  readonly maxRepairPrsPer24h: number;
+  readonly branchPrefix: string;
+  readonly requireDisplayTitleChain: boolean;
+  readonly emitBreakoutArtifact: boolean;
 }
 
 export interface TaskpackManifestSpecBase<TCheck> {
@@ -572,6 +691,8 @@ export interface TaskpackManifestSpecBase<TCheck> {
   readonly roles?: readonly TaskpackRoleDeclaration[] | undefined;
   readonly steps?: readonly TaskpackStepDeclaration[] | undefined;
   readonly output?: TaskpackOutputDeclaration | undefined;
+  readonly outputs?: TaskpackOutputsDeclaration | undefined;
+  readonly repairChain?: TaskpackRepairChainDeclaration | undefined;
 }
 
 /** Taskpack 2.0 manifest with optional `spec.proposal` and built-in structural guard checks. */
@@ -1311,6 +1432,38 @@ export interface TaskpackSuiteDomainDeclaration {
   readonly matrix?: TaskpackSuiteDomainMatrix | undefined;
 }
 
+export const MAX_SUITE_HANDOFFS = 16;
+export const MAX_HANDOFF_STATIC_INPUTS = 32;
+export const DEFAULT_HANDOFF_CHAIN_INPUT_NAME = 'loopwright_chain' as const;
+export const SUITE_HANDOFF_MODES = Object.freeze(['matrix-output', 'workflow-dispatch'] as const);
+export type TaskpackSuiteHandoffMode = typeof SUITE_HANDOFF_MODES[number];
+
+export interface TaskpackSuiteHandoffDeclaration {
+  readonly id: string;
+  readonly on: 'pull_request.merged';
+  readonly domain: string;
+  readonly mode: TaskpackSuiteHandoffMode;
+  readonly workflow?: string | undefined;
+  readonly ref?: string | undefined;
+  readonly staticInputs?: Readonly<Record<string, string>> | undefined;
+  readonly chainInputName: string;
+}
+
+export interface SuiteHandoffPlan {
+  readonly handoffId: string;
+  readonly on: 'pull_request.merged';
+  readonly domainId: string;
+  readonly taskpackPath: string;
+  readonly mode: TaskpackSuiteHandoffMode;
+  readonly workflow?: string | undefined;
+  readonly ref?: string | undefined;
+  readonly staticInputs?: Readonly<Record<string, string>> | undefined;
+  readonly chainInputName: string;
+  readonly chainId?: string | undefined;
+  readonly mergeCommitSha?: string | undefined;
+  readonly slices?: readonly TaskpackSliceRecord[] | undefined;
+}
+
 export interface TaskpackSuiteManifest {
   readonly apiVersion: typeof TASKPACK_MANIFEST_API_VERSION;
   readonly kind: 'TaskpackSuite';
@@ -1320,6 +1473,7 @@ export interface TaskpackSuiteManifest {
   readonly spec: {
     readonly domains: readonly TaskpackSuiteDomainDeclaration[];
     readonly stages: readonly TaskpackSuiteStageDeclaration[];
+    readonly handoffs?: readonly TaskpackSuiteHandoffDeclaration[] | undefined;
   };
 }
 
@@ -1406,6 +1560,7 @@ export interface SuiteResolutionResult {
   readonly cells: readonly SuiteDomainResolution[];
   readonly eligibleCells: readonly SuiteMatrixCell[];
   readonly matrix: { readonly include: readonly SuiteMatrixCell[] };
+  readonly handoffs?: readonly SuiteHandoffPlan[] | undefined;
 }
 
 // ---------------------------------------------------------------------------

@@ -6,6 +6,11 @@ import { extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:p
 import { promisify } from 'node:util';
 import { LIMITS } from '@loopwright/core';
 import { assertDigestLockfileVerified } from './digests.js';
+import {
+  computeRepairChainId,
+  evaluatePathMapSlices,
+  evaluateTaskpackSlices,
+} from './handoff.js';
 import { collectControlRootSiblingPaths, collectGitHubSiblingPaths } from './sandbox.js';
 import {
   collectManifestControlPlanePaths,
@@ -13,12 +18,15 @@ import {
   headBranchPrefixesCollide,
   IDENTIFIER_PATTERN,
   isGitHubTriggerDeclared,
+  matchTaskpackTriggerEvent,
   normalizeRelativePath,
   parseTaskpackDocument,
   pathCoveredBy,
   pathCoveredByCaseInsensitive,
+  SAFE_WORKFLOW_BASENAME_PATTERN,
   validateRfc6901JsonPointer,
   validateTaskpackV2Manifest,
+  WORKFLOW_FILE_PATH_PATTERN,
   writableOverlapsMandatoryProtected,
   type Json,
   type ManifestControlPlanePathsSummary,
@@ -30,14 +38,19 @@ import {
 } from './taskpack.js';
 import {
   DEFAULT_COMMENT_PREFIXES,
+  DEFAULT_HANDOFF_CHAIN_INPUT_NAME,
   DEFAULT_TASKPACK_SUITE_PATH,
   GITHUB_PROTECTED_AUTOMATION_PATHS,
   LOCAL_PROTECTED_AUTOMATION_PATHS,
+  MAX_HANDOFF_STATIC_INPUTS,
+  MAX_PULL_REQUEST_CHANGED_FILES,
   MAX_SUITE_DOMAINS,
+  MAX_SUITE_HANDOFFS,
   MAX_SUITE_STAGE_READINESS_PROBES,
   MAX_SUITE_STAGE_VERSION_BLOB_BYTES,
   MAX_SUITE_STAGES,
   REPOSITORY_FULL_NAME_PATTERN,
+  SUITE_HANDOFF_MODES,
   SUITE_STAGE_READINESS_PROBE_KINDS,
   TASKPACK_COMMENT_COMMANDS,
   TASKPACK_MANIFEST_API_VERSION,
@@ -51,6 +64,7 @@ import {
   type PolicyProfile,
   type SuiteDisposition,
   type SuiteDomainResolution,
+  type SuiteHandoffPlan,
   type SuiteMatrixCell,
   type SuiteResolutionResult,
   type SuiteStageProbeEvaluation,
@@ -60,8 +74,11 @@ import {
   type TargetMatrixCell,
   type TaskpackCommentCommand,
   type TaskpackManifest,
+  type TaskpackSliceRecord,
   type TaskpackSuiteDomainDeclaration,
   type TaskpackSuiteDomainMatrix,
+  type TaskpackSuiteHandoffDeclaration,
+  type TaskpackSuiteHandoffMode,
   type TaskpackSuiteManifest,
   type TaskpackSuiteStageDeclaration,
 } from './types.js';
@@ -379,6 +396,110 @@ function computeTopologicalStageOrder(stages: readonly TaskpackSuiteStageDeclara
   return Object.freeze(order);
 }
 
+const HANDOFF_INPUT_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+
+function validateSuiteHandoffDeclaration(
+  raw: unknown,
+  path: string,
+  domainIds: ReadonlySet<string>,
+  seenHandoffIds: Set<string>,
+): TaskpackSuiteHandoffDeclaration {
+  const rec = requireSuiteObject(raw, path, [
+    'id', 'on', 'domain', 'mode', 'workflow', 'ref', 'staticInputs', 'chainInputName',
+  ]);
+  const id = requireSuiteIdentifier(rec['id'], `${path}/id`);
+  if (seenHandoffIds.has(id)) {
+    suiteInvalid(`duplicate handoff id "${id}"`, `${path}/id`);
+  }
+  seenHandoffIds.add(id);
+
+  const onVal = requireSuiteString(rec['on'], `${path}/on`, 1, 32);
+  if (onVal !== 'pull_request.merged') {
+    suiteInvalid(`unsupported handoff trigger "${onVal}"; expected "pull_request.merged"`, `${path}/on`);
+  }
+
+  const domain = requireSuiteIdentifier(rec['domain'], `${path}/domain`);
+  if (!domainIds.has(domain)) {
+    suiteInvalid(`handoff "${id}" references unknown domain "${domain}"`, `${path}/domain`);
+  }
+
+  const modeStr = requireSuiteString(rec['mode'], `${path}/mode`, 1, 32);
+  if (!(SUITE_HANDOFF_MODES as readonly string[]).includes(modeStr)) {
+    suiteInvalid(`unsupported handoff mode "${modeStr}"; expected "matrix-output" or "workflow-dispatch"`, `${path}/mode`);
+  }
+  const mode = modeStr as TaskpackSuiteHandoffMode;
+
+  let workflow: string | undefined;
+  if (Object.hasOwn(rec, 'workflow') && rec['workflow'] !== undefined) {
+    const rawWf = requireSuiteString(rec['workflow'], `${path}/workflow`, 1, 256);
+    if (!WORKFLOW_FILE_PATH_PATTERN.test(rawWf) && !SAFE_WORKFLOW_BASENAME_PATTERN.test(rawWf)) {
+      suiteInvalid(
+        `handoff workflow "${rawWf}" must be a safe .github/workflows/<file>.yml|yaml path or workflow filename`,
+        `${path}/workflow`,
+      );
+    }
+    normalizeRelativePath(rawWf, `${path}/workflow`);
+    workflow = rawWf;
+  }
+  if (mode === 'workflow-dispatch' && workflow === undefined) {
+    suiteInvalid(`handoff "${id}" with mode "workflow-dispatch" requires "workflow"`, `${path}/workflow`);
+  }
+
+  let ref: string | undefined;
+  if (Object.hasOwn(rec, 'ref') && rec['ref'] !== undefined) {
+    const rawRef = requireSuiteString(rec['ref'], `${path}/ref`, 1, 256);
+    if (!SAFE_GIT_REF_PATTERN.test(rawRef) || rawRef.startsWith('-')) {
+      suiteInvalid(`invalid handoff git ref "${rawRef}"`, `${path}/ref`);
+    }
+    ref = rawRef;
+  }
+
+  let chainInputName: string = DEFAULT_HANDOFF_CHAIN_INPUT_NAME;
+  if (Object.hasOwn(rec, 'chainInputName') && rec['chainInputName'] !== undefined) {
+    const rawChainInput = requireSuiteString(rec['chainInputName'], `${path}/chainInputName`, 1, 64);
+    if (FORBIDDEN_KEYS.has(rawChainInput) || !HANDOFF_INPUT_NAME_PATTERN.test(rawChainInput)) {
+      suiteInvalid(`invalid chainInputName "${rawChainInput}"`, `${path}/chainInputName`);
+    }
+    chainInputName = rawChainInput;
+  }
+
+  let staticInputs: Readonly<Record<string, string>> | undefined;
+  if (Object.hasOwn(rec, 'staticInputs') && rec['staticInputs'] !== undefined) {
+    const siPath = `${path}/staticInputs`;
+    const rawInputs = rec['staticInputs'];
+    if (!isObjectRecord(rawInputs)) {
+      suiteInvalid('staticInputs must be an object mapping input names to strings', siPath);
+    }
+    const keys = Object.keys(rawInputs);
+    if (keys.length > MAX_HANDOFF_STATIC_INPUTS) {
+      suiteInvalid(`staticInputs must contain at most ${MAX_HANDOFF_STATIC_INPUTS} entries`, siPath);
+    }
+    const out: Record<string, string> = {};
+    for (const key of keys) {
+      const kPath = `${siPath}/${key}`;
+      if (FORBIDDEN_KEYS.has(key) || !HANDOFF_INPUT_NAME_PATTERN.test(key)) {
+        suiteInvalid(`invalid staticInputs key "${key}"`, kPath);
+      }
+      if (key === chainInputName) {
+        suiteInvalid(`staticInputs must not override chainInputName "${chainInputName}"`, kPath);
+      }
+      out[key] = requireSuiteString(rawInputs[key], kPath, 0, 256);
+    }
+    staticInputs = Object.freeze(out);
+  }
+
+  return Object.freeze({
+    id,
+    on: 'pull_request.merged' as const,
+    domain,
+    mode,
+    ...(workflow !== undefined ? { workflow } : {}),
+    ...(ref !== undefined ? { ref } : {}),
+    ...(staticInputs !== undefined ? { staticInputs } : {}),
+    chainInputName,
+  });
+}
+
 export interface ValidateTaskpackSuiteOptions {
   readonly suitePath?: string | undefined;
   readonly controlRoot?: string | undefined;
@@ -409,7 +530,7 @@ export function validateTaskpackSuiteManifest(
   const metadata = requireSuiteObject(root['metadata'], '/metadata', ['name']);
   const name = requireSuiteIdentifier(metadata['name'], '/metadata/name');
 
-  const spec = requireSuiteObject(root['spec'], '/spec', ['domains', 'stages']);
+  const spec = requireSuiteObject(root['spec'], '/spec', ['domains', 'stages', 'handoffs']);
   const rawDomains = spec['domains'];
   if (!Array.isArray(rawDomains) || rawDomains.length < 1 || rawDomains.length > MAX_SUITE_DOMAINS) {
     suiteInvalid(`spec.domains must contain 1..${MAX_SUITE_DOMAINS} entries`, '/spec/domains');
@@ -525,6 +646,18 @@ export function validateTaskpackSuiteManifest(
     }
   }
 
+  let handoffs: readonly TaskpackSuiteHandoffDeclaration[] | undefined;
+  if (Object.hasOwn(spec, 'handoffs') && spec['handoffs'] !== undefined) {
+    const rawHandoffs = spec['handoffs'];
+    if (!Array.isArray(rawHandoffs) || rawHandoffs.length > MAX_SUITE_HANDOFFS) {
+      suiteInvalid(`spec.handoffs must contain 0..${MAX_SUITE_HANDOFFS} entries`, '/spec/handoffs');
+    }
+    const seenHandoffIds = new Set<string>();
+    handoffs = Object.freeze(rawHandoffs.map((item, idx) => (
+      validateSuiteHandoffDeclaration(item, `/spec/handoffs/${idx}`, domainIds, seenHandoffIds)
+    )));
+  }
+
   const suiteManifest: TaskpackSuiteManifest = {
     apiVersion: TASKPACK_MANIFEST_API_VERSION,
     kind: 'TaskpackSuite',
@@ -532,6 +665,7 @@ export function validateTaskpackSuiteManifest(
     spec: Object.freeze({
       domains: Object.freeze(domains),
       stages,
+      ...(handoffs !== undefined ? { handoffs } : {}),
     }),
   };
   Object.defineProperty(suiteManifest, 'controlRoot', { value: controlRoot, enumerable: false });
@@ -1229,6 +1363,9 @@ export async function loadTaskpackSuite(options: LoadTaskpackSuiteOptions): Prom
         ...(item.manifest.spec.roles ?? []).flatMap(r => r.skills ?? []),
       ],
       preflightScript: item.manifest.spec.preflight?.script,
+      sliceScript: item.manifest.spec.outputs?.slices?.kind === 'script'
+        ? item.manifest.spec.outputs.slices.script
+        : undefined,
       proposalPath: ownCarvedProposal,
       extraProtectedPaths: extraList,
       allowWorkflowWrites: item.allowWorkflowWrites,
@@ -2778,6 +2915,9 @@ export interface ResolveTaskpackSuiteOptions extends LoadTaskpackSuiteOptions {
   readonly remoteBaseRevision?: boolean | undefined;
   readonly eventName?: string | undefined;
   readonly eventPayload?: unknown | undefined;
+  readonly changedFiles?: readonly string[] | undefined;
+  readonly changedFilesCount?: number | undefined;
+  readonly evaluateHandoffSlices?: boolean | undefined;
   readonly schedule?: string | undefined;
   readonly domain?: string | undefined;
   readonly domains?: readonly string[] | undefined;
@@ -3007,6 +3147,7 @@ export async function resolveTaskpackSuite(options: ResolveTaskpackSuiteOptions)
     readonly code?: TaskpackError['code'] | undefined;
     readonly comment?: ParsedSuiteCommentCommand | undefined;
     readonly cells?: readonly SuiteDomainResolution[] | undefined;
+    readonly handoffs?: readonly SuiteHandoffPlan[] | undefined;
   }): SuiteResolutionResult => {
     const cells = Object.freeze(input.cells ?? []);
     const eligibleCells = Object.freeze(
@@ -3025,6 +3166,9 @@ export async function resolveTaskpackSuite(options: ResolveTaskpackSuiteOptions)
           protectedPaths: c.protectedPaths,
         })),
     );
+    const handoffs = input.handoffs !== undefined && input.handoffs.length > 0
+      ? Object.freeze([...input.handoffs])
+      : undefined;
     return Object.freeze({
       suiteName: suite.manifest.metadata.name,
       suitePath: suite.suitePath,
@@ -3041,6 +3185,7 @@ export async function resolveTaskpackSuite(options: ResolveTaskpackSuiteOptions)
       cells,
       eligibleCells,
       matrix: Object.freeze({ include: eligibleCells }),
+      ...(handoffs !== undefined ? { handoffs } : {}),
     });
   };
 
@@ -3433,8 +3578,9 @@ export async function resolveTaskpackSuite(options: ResolveTaskpackSuiteOptions)
   const evaluateDomainCell = async (
     domain: LoadedTaskpackSuiteDomain,
     headSha?: string | undefined,
+    cellBaseRevision?: string | undefined,
   ): Promise<SuiteDomainResolution> => {
-    const baseCell = toMatrixCell(domain, resolvedBaseRevision, headSha);
+    const baseCell = toMatrixCell(domain, cellBaseRevision ?? resolvedBaseRevision, headSha);
     if (!domain.enabled) {
       return Object.freeze({
         ...baseCell,
@@ -3460,7 +3606,465 @@ export async function resolveTaskpackSuite(options: ResolveTaskpackSuiteOptions)
     });
   };
 
-  // 1. Pull-request comment events (`issue_comment`, `pull_request_review`, `pull_request_review_comment`)
+  // 1a. Declarative GitHub event triggers (`pull_request`, `push`, `workflow_run`) — NEVER routed to comment/revise parsing
+  const filterRequestedDomains = ():
+    | { readonly ok: true; readonly domains: readonly LoadedTaskpackSuiteDomain[] }
+    | { readonly ok: false; readonly result: SuiteResolutionResult } => {
+    if (options.domain !== undefined) {
+      const selected = domainById.get(options.domain);
+      if (selected === undefined) {
+        return {
+          ok: false,
+          result: buildResult({
+            disposition: 'blocked',
+            reason: 'unknown_domain',
+            detail: `unknown suite domain "${options.domain}"; valid domains: ${validDomainIds.join(', ')}`,
+            code: 'TASKPACK_MANIFEST_INVALID',
+          }),
+        };
+      }
+      return { ok: true, domains: [selected] };
+    }
+    if (options.domains !== undefined) {
+      const allowed = new Set<string>(options.domains);
+      return { ok: true, domains: suite.domains.filter(d => allowed.has(d.id)) };
+    }
+    return { ok: true, domains: suite.domains };
+  };
+
+  if (inferredEventName === 'pull_request') {
+    if (!isPlainRecord(options.eventPayload)) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: 'invalid_event_payload',
+        detail: 'pull_request eventPayload must be a JSON object',
+        code: 'ACTION_INPUT_INVALID',
+      });
+    }
+    const payload = options.eventPayload;
+    const action = typeof payload['action'] === 'string' ? payload['action'] : undefined;
+    const prObj = isPlainRecord(payload['pull_request']) ? payload['pull_request'] : undefined;
+    if (prObj === undefined) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: 'invalid_event_payload',
+        detail: 'pull_request eventPayload is missing pull_request object',
+        code: 'ACTION_INPUT_INVALID',
+      });
+    }
+    if ((action !== undefined && action !== 'closed') || prObj['merged'] !== true) {
+      return buildResult({
+        disposition: 'ignored',
+        reason: 'pull_request_not_merged',
+        detail: 'only closed, merged pull_request events are eligible',
+      });
+    }
+
+    const payloadRepoObj = isPlainRecord(payload['repository']) ? payload['repository'] : undefined;
+    const payloadRepoFullName = typeof payloadRepoObj?.['full_name'] === 'string' && payloadRepoObj['full_name'].trim().length > 0
+      ? payloadRepoObj['full_name'].trim()
+      : undefined;
+    if (
+      effectiveRepoFullName !== undefined
+      && payloadRepoFullName !== undefined
+      && effectiveRepoFullName.toLowerCase() !== payloadRepoFullName.toLowerCase()
+    ) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: 'repository_mismatch',
+        detail: `pull_request payload repository "${payloadRepoFullName}" does not match "${effectiveRepoFullName}"`,
+        code: 'TASKPACK_SCOPE_VIOLATION',
+      });
+    }
+    const repoForEvent = effectiveRepoFullName ?? payloadRepoFullName;
+    const headObj = isPlainRecord(prObj['head']) ? prObj['head'] : undefined;
+    const baseObj = isPlainRecord(prObj['base']) ? prObj['base'] : undefined;
+    const headRepo = headObj !== undefined && isPlainRecord(headObj['repo']) ? headObj['repo'] : undefined;
+    const baseRepo = baseObj !== undefined && isPlainRecord(baseObj['repo']) ? baseObj['repo'] : payloadRepoObj;
+    const headRepoFullName = typeof headRepo?.['full_name'] === 'string' ? headRepo['full_name'].trim() : undefined;
+    const isSameForkRepo = headRepo !== undefined
+      && baseRepo !== undefined
+      && headRepo['fork'] === true
+      && baseRepo['fork'] === true
+      && typeof headRepo['id'] === 'number'
+      && headRepo['id'] === baseRepo['id'];
+    if (
+      repoForEvent === undefined
+      || !REPOSITORY_FULL_NAME_PATTERN.test(repoForEvent)
+      || headRepo === undefined
+      || (headRepo['fork'] === true && !isSameForkRepo)
+      || headRepoFullName === undefined
+      || headRepoFullName.toLowerCase() !== repoForEvent.toLowerCase()
+    ) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: 'cross_fork_pull_request',
+        detail: 'cross-fork or untrusted pull_request head repository is refused',
+        code: 'TASKPACK_SCOPE_VIOLATION',
+      });
+    }
+
+    const payloadChangedFilesCount = prObj['changed_files'];
+    if (
+      (payloadChangedFilesCount !== undefined && (
+        typeof payloadChangedFilesCount !== 'number'
+        || !Number.isSafeInteger(payloadChangedFilesCount)
+        || payloadChangedFilesCount < 0
+        || payloadChangedFilesCount > MAX_PULL_REQUEST_CHANGED_FILES
+      ))
+      || (options.changedFilesCount !== undefined && (
+        !Number.isSafeInteger(options.changedFilesCount)
+        || options.changedFilesCount < 0
+        || options.changedFilesCount > MAX_PULL_REQUEST_CHANGED_FILES
+      ))
+      || (options.changedFiles !== undefined && options.changedFiles.length > MAX_PULL_REQUEST_CHANGED_FILES)
+    ) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: 'pull_request_changed_files_exceeded',
+        detail: `pull_request changed files exceed fail-closed ceiling of ${MAX_PULL_REQUEST_CHANGED_FILES}`,
+        code: 'ACTION_INPUT_INVALID',
+      });
+    }
+
+    const rawMergeSha = typeof prObj['merge_commit_sha'] === 'string' ? prObj['merge_commit_sha'].trim() : undefined;
+    if (rawMergeSha !== undefined && rawMergeSha.length > 0 && !COMMIT_SHA_PATTERN.test(rawMergeSha)) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: 'invalid_merge_commit_sha',
+        detail: `invalid pull_request merge_commit_sha "${rawMergeSha}"`,
+        code: 'ACTION_INPUT_INVALID',
+      });
+    }
+    const mergeCommitSha = rawMergeSha !== undefined && rawMergeSha.length > 0
+      ? rawMergeSha.toLowerCase()
+      : undefined;
+    const prHeadRef = typeof headObj?.['ref'] === 'string' ? headObj['ref'] : undefined;
+    const prBaseRef = typeof baseObj?.['ref'] === 'string' ? baseObj['ref'] : undefined;
+
+    const domainSelection = filterRequestedDomains();
+    if (!domainSelection.ok) return domainSelection.result;
+    const scopedDomains = domainSelection.domains;
+    const scopedDomainIds = new Set(scopedDomains.map(d => d.id));
+
+    const triggerContext = {
+      eventName: 'pull_request',
+      payload,
+      repositoryFullName: repoForEvent,
+      changedFiles: options.changedFiles,
+      changedFilesCount: options.changedFilesCount,
+    };
+
+    const matchedTriggerDomains = scopedDomains.filter(dom => (
+      dom.enabled && matchTaskpackTriggerEvent(dom.manifest.spec.triggers, triggerContext).matched
+    ));
+
+    const cells: SuiteDomainResolution[] = [];
+    for (const dom of matchedTriggerDomains) {
+      cells.push(await evaluateDomainCell(dom, undefined, mergeCommitSha ?? resolvedBaseRevision));
+    }
+
+    const handoffPlans: SuiteHandoffPlan[] = [];
+    for (const handoff of suite.manifest.spec.handoffs ?? []) {
+      if (handoff.on !== 'pull_request.merged') continue;
+      if (!scopedDomainIds.has(handoff.domain)) continue;
+      const targetDomain = domainById.get(handoff.domain);
+      if (targetDomain === undefined || !targetDomain.enabled) continue;
+
+      const domainDeclaresPrMerged = (targetDomain.manifest.spec.triggers.events ?? []).some(
+        m => m.on === 'pull_request.merged',
+      );
+      let handoffMatches = false;
+      if (domainDeclaresPrMerged) {
+        handoffMatches = matchTaskpackTriggerEvent(targetDomain.manifest.spec.triggers, triggerContext).matched;
+      } else if (prHeadRef !== undefined) {
+        const branchMatch = matchSuitePullRequestDomain([targetDomain], prHeadRef, prBaseRef);
+        handoffMatches = branchMatch.matched?.id === targetDomain.id;
+      }
+      if (!handoffMatches) continue;
+
+      let slices: readonly TaskpackSliceRecord[] | undefined;
+      const sliceDecl = targetDomain.manifest.spec.outputs?.slices;
+      if (sliceDecl !== undefined && options.changedFiles !== undefined) {
+        try {
+          if (sliceDecl.kind === 'path-map') {
+            slices = evaluatePathMapSlices(sliceDecl, options.changedFiles);
+          } else if (options.evaluateHandoffSlices === true) {
+            const evaluated = await evaluateTaskpackSlices({
+              manifest: targetDomain.manifest,
+              repositoryRoot: options.repositoryRoot,
+              changedFiles: options.changedFiles,
+              baseRevision: resolvedBaseRevision,
+              mergeCommitSha,
+              repositoryFullName: repoForEvent,
+              controlRoot: targetDomain.controlRoot,
+              policyProfile: effectivePolicyProfile,
+              hostPolicy: options.hostPolicy,
+              env: runtimeEnv,
+              scrubber,
+              timeoutMs,
+            });
+            slices = evaluated.slices;
+          }
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          return buildResult({
+            disposition: 'blocked',
+            reason: 'handoff_slice_evaluation_failed',
+            detail,
+            code: error instanceof TaskpackError ? error.code : 'TASKPACK_MANIFEST_INVALID',
+            cells,
+          });
+        }
+      }
+
+      let chainId: string | undefined;
+      if (mergeCommitSha !== undefined && handoff.workflow !== undefined) {
+        const canonicalWorkflowPath = WORKFLOW_FILE_PATH_PATTERN.test(handoff.workflow)
+          ? handoff.workflow
+          : `.github/workflows/${handoff.workflow}`;
+        chainId = computeRepairChainId(repoForEvent, mergeCommitSha, canonicalWorkflowPath);
+      }
+
+      handoffPlans.push(Object.freeze({
+        handoffId: handoff.id,
+        on: handoff.on,
+        domainId: targetDomain.id,
+        taskpackPath: targetDomain.taskpackPath,
+        mode: handoff.mode,
+        ...(handoff.workflow !== undefined ? { workflow: handoff.workflow } : {}),
+        ...(handoff.ref !== undefined ? { ref: handoff.ref } : {}),
+        ...(handoff.staticInputs !== undefined ? { staticInputs: handoff.staticInputs } : {}),
+        chainInputName: handoff.chainInputName,
+        ...(chainId !== undefined ? { chainId } : {}),
+        ...(mergeCommitSha !== undefined ? { mergeCommitSha } : {}),
+        ...(slices !== undefined ? { slices } : {}),
+      }));
+    }
+
+    const blockedCell = cells.find(c => c.disposition === 'blocked');
+    if (blockedCell !== undefined) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: blockedCell.reason,
+        detail: blockedCell.detail,
+        code: blockedCell.code,
+        cells,
+        handoffs: handoffPlans,
+      });
+    }
+    if (cells.some(c => c.disposition === 'eligible') || handoffPlans.length > 0) {
+      return buildResult({
+        disposition: 'eligible',
+        reason: cells.some(c => c.disposition === 'eligible') ? 'ready' : 'handoffs_ready',
+        cells,
+        handoffs: handoffPlans,
+      });
+    }
+    if (cells.length > 0) {
+      return buildResult({
+        disposition: 'deferred',
+        reason: 'stage_not_ready',
+        detail: cells.find(c => c.detail !== undefined)?.detail,
+        cells,
+      });
+    }
+    return buildResult({
+      disposition: 'deferred',
+      reason: 'no_matching_domains',
+      detail: 'no enabled domains or handoffs matched pull_request.merged event',
+    });
+  }
+
+  if (inferredEventName === 'push') {
+    if (!isPlainRecord(options.eventPayload)) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: 'invalid_event_payload',
+        detail: 'push eventPayload must be a JSON object',
+        code: 'ACTION_INPUT_INVALID',
+      });
+    }
+    const payload = options.eventPayload;
+    if (payload['deleted'] === true) {
+      return buildResult({
+        disposition: 'ignored',
+        reason: 'tag_deleted_ignored',
+        detail: 'deleted tag push events are ignored',
+      });
+    }
+    const ref = payload['ref'];
+    if (typeof ref !== 'string' || !ref.startsWith('refs/tags/') || ref.length <= 'refs/tags/'.length) {
+      return buildResult({
+        disposition: 'ignored',
+        reason: 'not_a_tag_ref',
+        detail: 'only refs/tags/* push events match tag.pushed triggers',
+      });
+    }
+
+    const domainSelection = filterRequestedDomains();
+    if (!domainSelection.ok) return domainSelection.result;
+    const candidateDomains = domainSelection.domains.filter(dom => (
+      dom.enabled && matchTaskpackTriggerEvent(dom.manifest.spec.triggers, {
+        eventName: 'push',
+        payload,
+        repositoryFullName: effectiveRepoFullName,
+      }).matched
+    ));
+    if (candidateDomains.length === 0) {
+      return buildResult({
+        disposition: 'deferred',
+        reason: 'no_matching_domains',
+        detail: `no enabled domains matched tag push "${ref}"`,
+      });
+    }
+    const cells: SuiteDomainResolution[] = [];
+    for (const dom of candidateDomains) {
+      cells.push(await evaluateDomainCell(dom));
+    }
+    const blockedCell = cells.find(c => c.disposition === 'blocked');
+    if (blockedCell !== undefined) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: blockedCell.reason,
+        detail: blockedCell.detail,
+        code: blockedCell.code,
+        cells,
+      });
+    }
+    if (cells.some(c => c.disposition === 'eligible')) {
+      return buildResult({
+        disposition: 'eligible',
+        reason: 'ready',
+        cells,
+      });
+    }
+    return buildResult({
+      disposition: 'deferred',
+      reason: 'stage_not_ready',
+      detail: cells.find(c => c.detail !== undefined)?.detail,
+      cells,
+    });
+  }
+
+  if (inferredEventName === 'workflow_run') {
+    if (!isPlainRecord(options.eventPayload)) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: 'invalid_event_payload',
+        detail: 'workflow_run eventPayload must be a JSON object',
+        code: 'ACTION_INPUT_INVALID',
+      });
+    }
+    const payload = options.eventPayload;
+    if (payload['action'] !== 'completed') {
+      return buildResult({
+        disposition: 'ignored',
+        reason: 'workflow_run_not_completed',
+        detail: 'only completed workflow_run events are eligible',
+      });
+    }
+    const wr = isPlainRecord(payload['workflow_run']) ? payload['workflow_run'] : undefined;
+    if (wr === undefined) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: 'invalid_event_payload',
+        detail: 'workflow_run eventPayload is missing workflow_run object',
+        code: 'ACTION_INPUT_INVALID',
+      });
+    }
+    const payloadRepoObj = isPlainRecord(payload['repository']) ? payload['repository'] : undefined;
+    const payloadRepoFullName = typeof payloadRepoObj?.['full_name'] === 'string' && payloadRepoObj['full_name'].trim().length > 0
+      ? payloadRepoObj['full_name'].trim()
+      : undefined;
+    if (
+      effectiveRepoFullName !== undefined
+      && payloadRepoFullName !== undefined
+      && effectiveRepoFullName.toLowerCase() !== payloadRepoFullName.toLowerCase()
+    ) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: 'repository_mismatch',
+        detail: `workflow_run payload repository "${payloadRepoFullName}" does not match "${effectiveRepoFullName}"`,
+        code: 'TASKPACK_SCOPE_VIOLATION',
+      });
+    }
+    const repoForEvent = effectiveRepoFullName ?? payloadRepoFullName;
+    const headRepo = isPlainRecord(wr['head_repository']) ? wr['head_repository'] : undefined;
+    const headRepoFullName = typeof headRepo?.['full_name'] === 'string' ? headRepo['full_name'].trim() : undefined;
+    const isSameForkRepo = headRepo !== undefined
+      && payloadRepoObj !== undefined
+      && headRepo['fork'] === true
+      && payloadRepoObj['fork'] === true
+      && typeof headRepo['id'] === 'number'
+      && headRepo['id'] === payloadRepoObj['id'];
+    if (
+      repoForEvent === undefined
+      || !REPOSITORY_FULL_NAME_PATTERN.test(repoForEvent)
+      || headRepo === undefined
+      || (headRepo['fork'] === true && !isSameForkRepo)
+      || headRepoFullName === undefined
+      || headRepoFullName.toLowerCase() !== repoForEvent.toLowerCase()
+    ) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: 'cross_fork_workflow_run',
+        detail: 'cross-fork or untrusted workflow_run head_repository is refused',
+        code: 'TASKPACK_SCOPE_VIOLATION',
+      });
+    }
+
+    const rawWrHeadSha = typeof wr['head_sha'] === 'string' ? wr['head_sha'].trim() : undefined;
+    const wrHeadSha = rawWrHeadSha !== undefined && COMMIT_SHA_PATTERN.test(rawWrHeadSha)
+      ? rawWrHeadSha.toLowerCase()
+      : undefined;
+
+    const domainSelection = filterRequestedDomains();
+    if (!domainSelection.ok) return domainSelection.result;
+    const candidateDomains = domainSelection.domains.filter(dom => (
+      dom.enabled && matchTaskpackTriggerEvent(dom.manifest.spec.triggers, {
+        eventName: 'workflow_run',
+        payload,
+        repositoryFullName: repoForEvent,
+      }).matched
+    ));
+    if (candidateDomains.length === 0) {
+      return buildResult({
+        disposition: 'deferred',
+        reason: 'no_matching_domains',
+        detail: 'no enabled domains matched workflow_run.completed event',
+      });
+    }
+    const cells: SuiteDomainResolution[] = [];
+    for (const dom of candidateDomains) {
+      cells.push(await evaluateDomainCell(dom, wrHeadSha));
+    }
+    const blockedCell = cells.find(c => c.disposition === 'blocked');
+    if (blockedCell !== undefined) {
+      return buildResult({
+        disposition: 'blocked',
+        reason: blockedCell.reason,
+        detail: blockedCell.detail,
+        code: blockedCell.code,
+        cells,
+      });
+    }
+    if (cells.some(c => c.disposition === 'eligible')) {
+      return buildResult({
+        disposition: 'eligible',
+        reason: 'ready',
+        cells,
+      });
+    }
+    return buildResult({
+      disposition: 'deferred',
+      reason: 'stage_not_ready',
+      detail: cells.find(c => c.detail !== undefined)?.detail,
+      cells,
+    });
+  }
+
+  // 1b. Pull-request comment events (`issue_comment`, `pull_request_review`, `pull_request_review_comment`)
   const isCommentEvent = (
     inferredEventName === 'issue_comment'
     || inferredEventName === 'pull_request_review'
