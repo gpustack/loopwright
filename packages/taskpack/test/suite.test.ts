@@ -7,6 +7,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { matchesScopePattern } from '@loopwright/core';
 import {
+  buildMemoryProtectedPaths,
   checkTaskpackSuite,
   compileDeclarativeTaskpack,
   computeFileDigest,
@@ -3541,6 +3542,107 @@ describe('TaskpackSuite spec.handoffs and declarative event resolution (pull_req
       });
       assert.equal(scriptHandoff.disposition, 'eligible');
       assert.deepEqual(scriptHandoff.handoffs?.[0]?.slices, [{ arch: 'amd64', target: 'vllm' }]);
+    });
+  });
+
+  it('exempts suite-injected control-root memory protection for domain memory publication while preserving explicit user protection', async () => {
+    await withTempDir(async repoRoot => {
+      await mkdir(join(repoRoot, '.auto-sync', 'proposals'), { recursive: true });
+      await mkdir(join(repoRoot, '.auto-sync', 'memory', 'alpha-sync'), { recursive: true });
+      await mkdir(join(repoRoot, '.auto-sync', 'memory', 'beta-sync'), { recursive: true });
+      await writeFile(join(repoRoot, '.auto-sync', 'proposals', 'alpha.json'), '{"schema_version":1,"summary":"ok"}\n', 'utf8');
+      await writeFile(join(repoRoot, '.auto-sync', 'proposals', 'beta.json'), '{"schema_version":1,"summary":"ok"}\n', 'utf8');
+      await writeFile(join(repoRoot, 'alpha.txt'), 'a\n', 'utf8');
+      await writeFile(join(repoRoot, 'beta.txt'), 'b\n', 'utf8');
+
+      const makeDomainYaml = (id: string, extraProtected: string[] = []): string => [
+        'apiVersion: loopwright.dev/v1alpha1',
+        'kind: Taskpack',
+        'metadata:',
+        `  name: ${id}-sync`,
+        'spec:',
+        '  goal:',
+        `    candidate: Sync ${id}`,
+        `    noChange: Confirm ${id}`,
+        '  scope:',
+        '    writable:',
+        `      - ${id}.txt`,
+        `      - .auto-sync/proposals/${id}.json`,
+        '    protected:',
+        '      - AGENTS.md',
+        ...extraProtected.map(p => `      - ${p}`),
+        '  upstreams:',
+        `    - id: ${id}-up`,
+        '      kind: github-release',
+        `      source: octocat/${id}`,
+        '      watchedPaths: []',
+        '  proposal:',
+        `    path: .auto-sync/proposals/${id}.json`,
+        '    requiredFields: [schema_version, summary]',
+        '    schemaVersion: 1',
+        '  verification:',
+        '    localChecks:',
+        '      - id: scope-guard',
+        '        implementation: scope.v1',
+        '    externalGates: []',
+        '  publication:',
+        '    mode: pull_request',
+        '    targetBranch: main',
+        `    headBranchPrefix: auto-sync-${id}/`,
+        `    titleTemplate: "chore(${id}): sync"`,
+        '  memory:',
+        `    directory: .auto-sync/memory/${id}-sync`,
+        '    apply: inline-with-candidate',
+        '    onNoModelBudget: deterministic-observations-only',
+        '  triggers:',
+        '    schedule: true',
+        '    workflowDispatch: true',
+        '    releasePublished: false',
+        '    commentCommands: [retry]',
+      ].join('\n') + '\n';
+
+      await writeFile(join(repoRoot, '.auto-sync', 'alpha-taskpack.yaml'), makeDomainYaml('alpha'), 'utf8');
+      await writeFile(join(repoRoot, '.auto-sync', 'beta-taskpack.yaml'), makeDomainYaml('beta', ['.auto-sync/memory/**']), 'utf8');
+      await writeFile(
+        join(repoRoot, '.auto-sync', 'suite.yaml'),
+        [
+          'apiVersion: loopwright.dev/v1alpha1',
+          'kind: TaskpackSuite',
+          'metadata:',
+          '  name: shared-control-root',
+          'spec:',
+          '  domains:',
+          '    - id: alpha',
+          '      taskpack: .auto-sync/alpha-taskpack.yaml',
+          '    - id: beta',
+          '      taskpack: .auto-sync/beta-taskpack.yaml',
+          '  stages: []',
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const loaded = await loadTaskpackSuite({
+        repositoryRoot: repoRoot,
+        suitePath: '.auto-sync/suite.yaml',
+        policyProfile: 'github',
+      });
+      const alpha = loaded.domains.find(d => d.id === 'alpha')!;
+      const beta = loaded.domains.find(d => d.id === 'beta')!;
+
+      // Candidate agent scope still protects .auto-sync/memory for both domains
+      assert.ok(alpha.manifest.spec.scope.protected.includes('.auto-sync/memory'));
+      assert.ok(beta.manifest.spec.scope.protected.includes('.auto-sync/memory/**'));
+
+      // Alpha (suite-injected only): memory publication exempts .auto-sync/memory/** while keeping peer proposals protected
+      const alphaMem = buildMemoryProtectedPaths(alpha.manifest, alpha.controlRoot, alpha.taskpackPath, { policyProfile: 'github' });
+      assert.equal(alphaMem.protectedPaths.includes('.auto-sync/memory/**'), false);
+      assert.equal(alphaMem.compilerAutoMemoryProtected.includes('.auto-sync/memory/**'), true);
+      assert.equal(alphaMem.protectedPaths.includes('.auto-sync/proposals/beta.json/**'), true);
+
+      // Beta (user explicitly protected .auto-sync/memory/**): stays strictly fail-closed
+      const betaMem = buildMemoryProtectedPaths(beta.manifest, beta.controlRoot, beta.taskpackPath, { policyProfile: 'github' });
+      assert.equal(betaMem.protectedPaths.includes('.auto-sync/memory/**'), true);
+      assert.equal(betaMem.compilerAutoMemoryProtected.includes('.auto-sync/memory/**'), false);
     });
   });
 });

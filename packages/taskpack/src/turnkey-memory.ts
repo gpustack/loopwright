@@ -115,8 +115,27 @@ export function buildMemoryProtectedPaths(
   const baseAutomationPaths = policyProfile === 'github'
     ? GITHUB_PROTECTED_AUTOMATION_PATHS
     : LOCAL_PROTECTED_AUTOMATION_PATHS;
-  const userProtectedPatterns = compileScopePatterns(manifest.spec.scope.protected, 'protected');
-  const userProtectedSet = new Set<string>(userProtectedPatterns);
+  const allManifestProtectedPatterns = compileScopePatterns(manifest.spec.scope.protected, 'protected');
+  const suiteInjectedCompiled = new Set<string>(
+    compileScopePatterns(manifest.suiteInjectedProtectedPaths ?? [], 'protected'),
+  );
+  const { memoryRoot, memoryDirectory } = resolveTaskpackMemoryLocation(manifest, manifestPath);
+  const compilerAutoMemoryCandidates = [
+    ...new Set([
+      `${controlRoot}/**`,
+      `${controlRoot}/memory/**`,
+      `${memoryRoot}/**`,
+      `${manifest.spec.memory.directory}/**`,
+      `${memoryDirectory}/**`,
+    ]),
+  ];
+  const compilerAutoMemoryCandidateSet = new Set<string>(compilerAutoMemoryCandidates);
+  const explicitUserProtectedSet = new Set<string>(
+    allManifestProtectedPatterns.filter(pattern => !suiteInjectedCompiled.has(pattern)),
+  );
+  const memoryProtectedManifestPatterns = allManifestProtectedPatterns.filter(
+    pattern => !(suiteInjectedCompiled.has(pattern) && compilerAutoMemoryCandidateSet.has(pattern)),
+  );
   const declaredCommandScripts = manifest.spec.verification.localChecks.flatMap(check =>
     check.implementation === 'command.v1' && typeof check.parameters?.['script'] === 'string' && check.parameters['script'].length > 0
       ? [check.parameters['script']]
@@ -146,14 +165,12 @@ export function buildMemoryProtectedPaths(
       ...allInstructions,
       ...allSkills,
       ...declaredCommandScripts,
-      ...userProtectedPatterns,
+      ...memoryProtectedManifestPatterns,
     ]),
   ];
-  const compilerAutoMemoryProtected = [
-    `${controlRoot}/**`,
-    `${controlRoot}/memory/**`,
-    `${manifest.spec.memory.directory}/**`,
-  ].filter(pattern => !userProtectedSet.has(pattern));
+  const compilerAutoMemoryProtected = compilerAutoMemoryCandidates.filter(
+    pattern => !explicitUserProtectedSet.has(pattern),
+  );
   return { protectedPaths, compilerAutoMemoryProtected };
 }
 

@@ -34,6 +34,7 @@ import {
 import { SecretScrubber } from './scrubber.js';
 import {
   authorizeRepositoryActor,
+  compileScopePatterns,
   validateCommentGuidance,
 } from './taskpack.js';
 import {
@@ -1014,9 +1015,16 @@ function cloneManifestWithAdditionalProtectedPaths(
   manifestPath: string,
 ): TaskpackManifest {
   const builtInSet = new Set<string>([...LOCAL_PROTECTED_AUTOMATION_PATHS, ...GITHUB_PROTECTED_AUTOMATION_PATHS]);
+  const userDeclaredCompiled = new Set<string>(compileScopePatterns(manifest.spec.scope.protected, 'protected'));
   const merged = new Set<string>(manifest.spec.scope.protected);
+  const suiteInjected: string[] = [];
   for (const entry of additionalProtected) {
-    if (!builtInSet.has(entry)) merged.add(entry);
+    if (builtInSet.has(entry)) continue;
+    merged.add(entry);
+    const compiled = compileScopePatterns([entry], 'protected');
+    if (compiled.some(pattern => !userDeclaredCompiled.has(pattern))) {
+      suiteInjected.push(entry);
+    }
   }
   const nextProtected = Object.freeze([...merged]);
   if (nextProtected.length > LIMITS.patterns) {
@@ -1037,6 +1045,12 @@ function cloneManifestWithAdditionalProtectedPaths(
   };
   Object.defineProperty(cloned, 'controlRoot', { value: controlRoot, enumerable: false });
   Object.defineProperty(cloned, 'manifestPath', { value: manifestPath, enumerable: false });
+  if (suiteInjected.length > 0) {
+    Object.defineProperty(cloned, 'suiteInjectedProtectedPaths', {
+      value: Object.freeze(suiteInjected),
+      enumerable: false,
+    });
+  }
   return Object.freeze(cloned);
 }
 
