@@ -2094,4 +2094,68 @@ describe('T8a: webhook event admission, base-revision rules, handoff-matrix, and
       await controlPlane.close();
     }
   });
+
+  it('surfaces scrubbed TaskpackError code, path, and message when manifest validation fails', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'lw-manifest-diag-'));
+    try {
+      const repoDir = join(tmp, 'repo');
+      const runRoot = join(tmp, 'runs');
+      await mkdir(join(repoDir, '.loopwright'), { recursive: true });
+      await writeFile(
+        join(repoDir, '.loopwright/taskpack.yaml'),
+        [
+          'apiVersion: loopwright.dev/v1alpha1',
+          'kind: Taskpack',
+          'metadata:',
+          '  name: bad-manifest',
+          'spec:',
+          '  goal:',
+          '    candidate: update',
+          '    noChange: none',
+          '  scope:',
+          '    writable: [README.md]',
+          '    protected: []',
+          '  upstreams:',
+          '    - id: u1',
+          '      kind: git-commit',
+          '      source: octocat/repo',
+          '      branch: main',
+          '      watchedPaths: []',
+          '  verification:',
+          '    localChecks: []',
+          '    externalGates: []',
+          '  publication:',
+          '    mode: disabled',
+          '  memory:',
+          '    directory: .loopwright/memory',
+          '    apply: disabled',
+          '    onNoModelBudget: skip',
+          '  triggers:',
+          '    schedule: false',
+          '    workflowDispatch: true',
+          '    releasePublished: false',
+          '    commentCommands: []',
+          '    commentPrefixes: []',
+        ].join('\n'),
+        'utf8',
+      );
+      const res = await runGitHubActionEntrypoint({
+        repositoryRoot: repoDir,
+        repositoryFullName: 'octocat/repo',
+        taskpackPath: '.loopwright/taskpack.yaml',
+        eventName: 'workflow_dispatch',
+        mode: 'auto',
+        baseRevision: '0'.repeat(40),
+        dryRun: true,
+        runRoot,
+        runId: 'manifest-diag-1',
+        env: {},
+      });
+      assert.equal(res.kind, 'blocked');
+      assert.equal(res.reason, 'target repository manifest failed validation');
+      assert.match(res.detail ?? '', /TASKPACK_MANIFEST_INVALID \(\/spec\/upstreams\/0\): unknown field "branch"/);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
 });
