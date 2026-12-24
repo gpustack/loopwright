@@ -137,6 +137,24 @@ const LEGACY_UPSTREAM_KINDS: ReadonlySet<string> = new Set<TaskpackLegacyUpstrea
   'github-release', 'git-tag', 'git-commit', 'http-json', 'custom-table',
 ]);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const SUITE_INJECTED_PROTECTED_PATHS = new WeakMap<TaskpackManifest, readonly string[]>();
+
+/**
+ * Internal suite-loader registry recording raw protected paths injected by `TaskpackSuite`
+ * (disjoint from user-declared compiled `spec.scope.protected` entries). Stored in a private
+ * `WeakMap` (never on the public manifest type) so untrusted/forged manifest JSON cannot spoof it.
+ */
+export function recordSuiteInjectedProtectedPaths(
+  manifest: TaskpackManifest,
+  paths: readonly string[],
+): void {
+  if (paths.length === 0) return;
+  SUITE_INJECTED_PROTECTED_PATHS.set(manifest, Object.freeze([...paths]));
+}
+
+export function getSuiteInjectedProtectedPaths(manifest: TaskpackManifest): readonly string[] {
+  return SUITE_INJECTED_PROTECTED_PATHS.get(manifest) ?? [];
+}
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u;
 const DOTTED_VERSION_RE = /^\d+(?:\.\d+)*$/;
 const METRIC_KEY_RE = /^[A-Za-z_][A-Za-z0-9._-]*$/;

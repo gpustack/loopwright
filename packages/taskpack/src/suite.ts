@@ -23,6 +23,7 @@ import {
   parseTaskpackDocument,
   pathCoveredBy,
   pathCoveredByCaseInsensitive,
+  recordSuiteInjectedProtectedPaths,
   SAFE_WORKFLOW_BASENAME_PATTERN,
   validateRfc6901JsonPointer,
   validateTaskpackV2Manifest,
@@ -1045,13 +1046,11 @@ function cloneManifestWithAdditionalProtectedPaths(
   };
   Object.defineProperty(cloned, 'controlRoot', { value: controlRoot, enumerable: false });
   Object.defineProperty(cloned, 'manifestPath', { value: manifestPath, enumerable: false });
+  const frozen = Object.freeze(cloned);
   if (suiteInjected.length > 0) {
-    Object.defineProperty(cloned, 'suiteInjectedProtectedPaths', {
-      value: Object.freeze(suiteInjected),
-      enumerable: false,
-    });
+    recordSuiteInjectedProtectedPaths(frozen, suiteInjected);
   }
-  return Object.freeze(cloned);
+  return frozen;
 }
 
 export interface LoadTaskpackSuiteOptions {

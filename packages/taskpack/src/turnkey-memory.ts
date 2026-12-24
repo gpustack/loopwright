@@ -20,7 +20,7 @@ import {
   type SeparateMemoryPullRequestSpec,
 } from '@loopwright/memory';
 import { sanitizeReportText } from './output-format.js';
-import { extractTaskpackResourcePaths, resolveManifestControlRoot } from './schema.js';
+import { extractTaskpackResourcePaths, getSuiteInjectedProtectedPaths, resolveManifestControlRoot } from './schema.js';
 import { SecretScrubber } from './scrubber.js';
 import {
   compileScopePatterns,
@@ -116,8 +116,14 @@ export function buildMemoryProtectedPaths(
     ? GITHUB_PROTECTED_AUTOMATION_PATHS
     : LOCAL_PROTECTED_AUTOMATION_PATHS;
   const allManifestProtectedPatterns = compileScopePatterns(manifest.spec.scope.protected, 'protected');
+  // Three-way scope contract for TaskpackSuite domains sharing a controlRoot:
+  // 1. User-declared patterns in `spec.scope.protected` are NEVER exempt from memory protection (fail-closed).
+  // 2. Suite-injected peer control-plane patterns (proposals, digests, scripts, instructions) stay strictly protected.
+  // 3. Suite-injected controlRoot/memory container patterns (tracked only in the private suite-loader WeakMap)
+  //    remain enforced against candidate agents via `manifest.spec.scope.protected`, but are excluded from
+  //    `protectedPaths` and exempted in `compilerAutoMemoryProtected` for this domain's own memory directory.
   const suiteInjectedCompiled = new Set<string>(
-    compileScopePatterns(manifest.suiteInjectedProtectedPaths ?? [], 'protected'),
+    compileScopePatterns(getSuiteInjectedProtectedPaths(manifest), 'protected'),
   );
   const { memoryRoot, memoryDirectory } = resolveTaskpackMemoryLocation(manifest, manifestPath);
   const compilerAutoMemoryCandidates = [

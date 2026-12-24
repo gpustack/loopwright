@@ -151,6 +151,10 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({
           const manifestSummary = formatWorkspaceResourcesManifest(res.workspaceResources, res.stagedDir, scrubber);
           assert.equal(manifestSummary.includes(`uri=cas://sha256/${expectedSha}`), true);
           assert.equal(manifestSummary.includes(`readOnlyPath=${join(res.stagedDir, 'vendor', 'archive.bin')}`), true);
+          assert.equal(manifestSummary.includes('inspect via `bash` using `readOnlyPath`'), true);
+          assert.equal(manifestSummary.includes('$TMPDIR'), true);
+          const pointerlessSummary = formatWorkspaceResourcesManifest(res.workspaceResources);
+          assert.equal(pointerlessSummary.includes('readOnlyPath='), false);
         } finally {
           await res.cleanup();
         }

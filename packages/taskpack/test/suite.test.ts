@@ -3643,6 +3643,33 @@ describe('TaskpackSuite spec.handoffs and declarative event resolution (pull_req
       const betaMem = buildMemoryProtectedPaths(beta.manifest, beta.controlRoot, beta.taskpackPath, { policyProfile: 'github' });
       assert.equal(betaMem.protectedPaths.includes('.auto-sync/memory/**'), true);
       assert.equal(betaMem.compilerAutoMemoryProtected.includes('.auto-sync/memory/**'), false);
+
+      // Forged property on a plain/cloned manifest MUST NOT bypass explicit user protection (WeakMap-backed internal marker)
+      const forgedBeta = {
+        ...beta.manifest,
+        suiteInjectedProtectedPaths: ['.auto-sync/memory', '.auto-sync/memory/**'],
+      } as unknown as typeof beta.manifest;
+      const forgedMem = buildMemoryProtectedPaths(forgedBeta, beta.controlRoot, beta.taskpackPath, { policyProfile: 'github' });
+      assert.equal(forgedMem.protectedPaths.includes('.auto-sync/memory/**'), true);
+      assert.equal(forgedMem.compilerAutoMemoryProtected.includes('.auto-sync/memory/**'), false);
+
+      // Full propagation path: compileDeclarativeTaskpack compiles alpha.manifest with .auto-sync/memory/**
+      // protected against candidate agents while the same alpha.manifest still passes buildMemoryProtectedPaths
+      const compiledAlpha = await compileDeclarativeTaskpack(alpha.manifest, {
+        mode: 'candidate',
+        executionMode: 'delegated',
+        hostPolicy: { policyProfile: 'github' },
+        repository: 'octocat/shared-control-root',
+        repositoryRoot: repoRoot,
+        taskpackPath: alpha.taskpackPath,
+        baseRevision: 'a'.repeat(40),
+        sourceRevision: 'a'.repeat(40),
+        budgets: DEFAULT_HOST_BUDGETS,
+      });
+      assert.ok(compiledAlpha.config.spec.task.spec.scope.protected.includes('.auto-sync/memory/**'));
+      const postCompileAlphaMem = buildMemoryProtectedPaths(alpha.manifest, alpha.controlRoot, alpha.taskpackPath, { policyProfile: 'github' });
+      assert.equal(postCompileAlphaMem.protectedPaths.includes('.auto-sync/memory/**'), false);
+      assert.equal(postCompileAlphaMem.compilerAutoMemoryProtected.includes('.auto-sync/memory/**'), true);
     });
   });
 });

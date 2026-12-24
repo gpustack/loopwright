@@ -702,7 +702,6 @@ export interface TaskpackV2Manifest {
   readonly metadata: { readonly name: string };
   readonly controlRoot?: string | undefined;
   readonly manifestPath?: string | undefined;
-  readonly suiteInjectedProtectedPaths?: readonly string[] | undefined;
   readonly spec: TaskpackManifestSpecBase<TaskpackV2CheckDeclaration> & {
     readonly proposal?: TaskpackProposalDeclaration | undefined;
   };
@@ -717,7 +716,6 @@ export interface TaskpackManifestWithProposal {
   readonly metadata: { readonly name: string };
   readonly controlRoot?: string | undefined;
   readonly manifestPath?: string | undefined;
-  readonly suiteInjectedProtectedPaths?: readonly string[] | undefined;
   readonly spec: TaskpackManifestSpecBase<TaskpackV2CheckDeclaration> & {
     readonly proposal: TaskpackProposalDeclaration;
   };
