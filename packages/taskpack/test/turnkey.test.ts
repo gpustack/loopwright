@@ -2643,4 +2643,243 @@ writeFileSync(process.env.LOOPWRIGHT_PREFLIGHT_OUT, JSON.stringify({
       await removeTreeForceTest(holder);
     }
   });
+
+  it('command.v1 failure populates scrubbed multiline verdict.detail fallback up to 8 KiB into implementation repair prompt when LOOPWRIGHT_CHECK_OUT is absent', async () => {
+    const holder = await realpath(await mkdtemp(join(tmpdir(), 'lw-cmd-detail-fallback-')));
+    try {
+      const repoDir = join(holder, 'repo');
+      const runRoot = join(holder, 'runs');
+      await mkdir(join(repoDir, '.loopwright', 'checks'), { recursive: true });
+      await writeFile(join(repoDir, 'README.md'), 'initial\n', 'utf8');
+      const secretPrefix = 'ghp_';
+      const secretSuffix = 'SecretTokenValueForDetailScrub123456';
+      const secretVal = `${secretPrefix}${secretSuffix}`;
+      await writeFile(
+        join(repoDir, '.loopwright', 'checks', 'fail-lint.sh'),
+        [
+          '#!/usr/bin/env bash',
+          'set -euo pipefail',
+          'if grep -q "fixed-by-repair" "${LOOPWRIGHT_CANDIDATE_DIR}/README.md"; then',
+          '  exit 0',
+          'fi',
+          'echo "pkg/api/v1/types.go:42:10: undefined: BrokenSymbol (lint error)" >&2',
+          'echo "pkg/controller/reconcile.go:99:2: unused var foo (lint error)" >&2',
+          `printf 'leaked-token=%s%s\\n' '${secretPrefix}' '${secretSuffix}' >&2`,
+          'for i in 1 2 3 4 5 6 7 8; do echo "trailing noise line $i padding padding padding padding" >&2; done',
+          'echo "[FATA] exiting with status 1" >&2',
+          'exit 2',
+        ].join('\n') + '\n',
+        { encoding: 'utf8', mode: 0o755 },
+      );
+      const manifestObj = {
+        apiVersion: 'loopwright.dev/v1alpha1',
+        kind: 'Taskpack',
+        metadata: { name: 'cmd-detail-fallback' },
+        spec: {
+          goal: {
+            candidate: 'Fix lint issue in README.md.',
+            noChange: 'Confirm no changes needed.',
+          },
+          scope: {
+            writable: ['README.md'],
+            protected: [],
+          },
+          models: [{ provider: 'local-oai', id: 'mock-model', thinking: 'off', apiKeyEnv: 'LOCAL_OAI_KEY' }],
+          upstreams: [],
+          verification: {
+            localChecks: [
+              {
+                id: 'lint-check',
+                implementation: 'command.v1',
+                parameters: {
+                  script: '.loopwright/checks/fail-lint.sh',
+                  timeoutSeconds: 30,
+                },
+              },
+            ],
+            externalGates: [],
+          },
+          publication: { mode: 'disabled' },
+          memory: { directory: '.loopwright/memory', apply: 'disabled', onNoModelBudget: 'skip' },
+        },
+      };
+      await writeFile(join(repoDir, '.loopwright', 'taskpack.yaml'), serializePrettyYaml(manifestObj), 'utf8');
+      const baseSha = initGitRepo(repoDir);
+      const manifest = validateTaskpackV2Manifest(manifestObj, { controlRoot: '.loopwright' });
+
+      const scrubber = new SecretScrubber();
+      scrubber.register(secretVal);
+
+      let llmTurn = 0;
+      let repairPromptText = '';
+      const sseTextChunk = (model: string, text: string): string => [
+        `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', created: 1, model, choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] })}`,
+        `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', created: 1, model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } })}`,
+        'data: [DONE]',
+        '',
+      ].join('\n\n');
+      const sseToolCallChunk = (model: string, id: string, name: string, args: Record<string, unknown>): string => [
+        `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', created: 1, model, choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: null }] })}`,
+        `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', created: 1, model, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } })}`,
+        'data: [DONE]',
+        '',
+      ].join('\n\n');
+      const httpServer = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        req.on('end', () => {
+          llmTurn += 1;
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          if (llmTurn === 1) {
+            res.end(sseToolCallChunk('mock-model', 'call-write-1', 'write', { path: 'README.md', content: 'attempt-1\n' }));
+            return;
+          }
+          if (llmTurn === 2) {
+            res.end(sseTextChunk('mock-model', JSON.stringify({
+              version: 1,
+              status: 'completed',
+              checks: [],
+              reason: 'attempt 1 done',
+            })));
+            return;
+          }
+          if (llmTurn === 3) {
+            repairPromptText = rawBody;
+            res.end(sseToolCallChunk('mock-model', 'call-write-2', 'write', { path: 'README.md', content: 'fixed-by-repair\n' }));
+            return;
+          }
+          res.end(sseTextChunk('mock-model', JSON.stringify({
+            version: 1,
+            status: 'completed',
+            checks: [],
+            reason: 'repaired lint failure',
+          })));
+        });
+      });
+      await new Promise<void>(resolveListen => httpServer.listen(0, '127.0.0.1', () => resolveListen()));
+      const sseServer = {
+        port: (httpServer.address() as { port: number }).port,
+        close: () => new Promise<void>(resolveClose => httpServer.close(() => resolveClose())),
+      };
+
+      try {
+        const modelsJsonPath = join(holder, 'models.json');
+        await writeFile(
+          modelsJsonPath,
+          JSON.stringify({
+            providers: {
+              'local-oai': {
+                baseUrl: `http://127.0.0.1:${sseServer.port}/v1`,
+                api: 'openai-completions',
+                apiKey: 'LOCAL_OAI_KEY',
+                models: [{ id: 'mock-model', contextWindow: 128_000, maxTokens: 4_096 }],
+              },
+            },
+          }),
+          'utf8',
+        );
+
+        const preCompiled = await compileDeclarativeTaskpack(manifest, {
+          mode: 'candidate',
+          repository: 'local/cmd-detail-fallback',
+          repositoryRoot: repoDir,
+          taskpackPath: '.loopwright/taskpack.yaml',
+          baseRevision: baseSha,
+          sourceRevision: baseSha,
+          budgets: DEFAULT_HOST_BUDGETS,
+          modelsJsonPath,
+          credentialEnvMap: { provider: 'LOCAL_OAI_KEY', localCommandGate: DEFAULT_LOCAL_COMMAND_GATE_ENV },
+          scrubber,
+        });
+        const gateServer = await startLocalCommandGateServer({
+          runRoot,
+          repositoryRoot: repoDir,
+          gates: preCompiled.localCommandGates ?? [],
+          scrubber,
+        });
+        try {
+          const compiled = await compileDeclarativeTaskpack(manifest, {
+            mode: 'candidate',
+            repository: 'local/cmd-detail-fallback',
+            repositoryRoot: repoDir,
+            taskpackPath: '.loopwright/taskpack.yaml',
+            baseRevision: baseSha,
+            sourceRevision: baseSha,
+            budgets: DEFAULT_HOST_BUDGETS,
+            modelsJsonPath,
+            gateEndpoints: [
+              {
+                id: 'loopwright-local-command',
+                url: gateServer.url,
+                signingCredentialRef: 'taskpack-local-command-signing',
+                authCredentialRef: null,
+                timeoutMs: 30_000,
+                maxPollMs: 30_000,
+                pollInitialMs: 100,
+                pollMaxMs: 500,
+                jitter: 0,
+              },
+            ],
+            credentialEnvMap: { provider: 'LOCAL_OAI_KEY', localCommandGate: DEFAULT_LOCAL_COMMAND_GATE_ENV },
+            scrubber,
+          });
+          await mkdir(runRoot, { recursive: true, mode: 0o700 });
+          await chmod(runRoot, 0o700);
+          const trustedDir = join(runRoot, 'trusted-detail');
+          await mkdir(join(trustedDir, 'registry'), { recursive: true, mode: 0o700 });
+          await mkdir(join(trustedDir, 'config'), { recursive: true, mode: 0o700 });
+          await chmod(trustedDir, 0o700);
+          const regPath = join(trustedDir, 'registry', 'registry.yaml');
+          const cfgPath = join(trustedDir, 'config', 'config.yaml');
+          const cfgBytes = Buffer.from(serializePrettyYaml(compiled.config), 'utf8');
+          await writeFile(regPath, compiled.registryBytes, { mode: 0o600 });
+          await writeFile(cfgPath, cfgBytes, { mode: 0o600 });
+          await stageCompiledInstructionResources(join(trustedDir, 'registry'), compiled.instructionResources);
+          const written: WrittenCompiledTaskpack = {
+            ...compiled,
+            configBytes: cfgBytes,
+            trustedDirectory: trustedDir,
+            registryPath: regPath,
+            configPath: cfgPath,
+          };
+
+          const logs: string[] = [];
+          const cycleSummary = await executeTurnkeyCycle({
+            runId: 'cmd-detail-fallback-1',
+            attemptSeq: 0,
+            repositoryRoot: repoDir,
+            taskpack: written,
+            runtimeEnv: {
+              LOCAL_OAI_KEY: 'sk-local-mock-1234567890',
+              PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+            },
+            ephemeralEnv: {
+              [DEFAULT_LOCAL_COMMAND_GATE_ENV]: gateServer.signingSecret,
+            },
+            scrubber,
+            policyProfile: 'local',
+            onLog: line => logs.push(line),
+          });
+
+          assert.equal(cycleSummary.ok, true, `${cycleSummary.detail}\nllmTurn=${llmTurn}\nlogs=${logs.join('\n')}`);
+          assert.equal(cycleSummary.status, 'completed');
+          assert.equal(llmTurn, 4);
+          assert.ok(
+            repairPromptText.includes('pkg/api/v1/types.go:42:10: undefined: BrokenSymbol'),
+            'implementation repair prompt must include full earlier lint error lines via verdict.detail fallback',
+          );
+          assert.ok(repairPromptText.includes('pkg/controller/reconcile.go:99:2: unused var foo'));
+          assert.equal(repairPromptText.includes(secretVal), false, 'secret must be scrubbed from verdict.detail');
+          assert.ok(repairPromptText.includes('[scrubbed]'));
+        } finally {
+          await gateServer.close();
+        }
+      } finally {
+        await sseServer.close();
+      }
+    } finally {
+      await removeTreeForceTest(holder);
+    }
+  });
 });

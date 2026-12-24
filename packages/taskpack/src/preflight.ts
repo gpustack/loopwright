@@ -1332,7 +1332,10 @@ export function formatWorkspaceResourcesManifest(
     ? resolve(stagedRootDir)
     : null;
   const scrub = scrubber !== undefined ? (text: string) => scrubber.scrub(text) : (text: string) => text;
-  return resources
+  const header = normalizedRoot !== null
+    ? 'Staged read-only host workspace resources (inspect via `bash` using `readOnlyPath`, not the repo-relative `read` tool; extract temporary files under `$TMPDIR` or `$PWD`, not `/tmp` or read-only `./candidate`):\n'
+    : '';
+  const body = resources
     .map(res => {
       const readOnlyPointer = normalizedRoot !== null
         ? ` readOnlyPath=${scrub(join(normalizedRoot, ...res.relativePath.split('/')))}`
@@ -1341,6 +1344,7 @@ export function formatWorkspaceResourcesManifest(
       return `- ${res.id} (${res.kind}): path=${scrub(res.relativePath)}${readOnlyPointer} uri=${uriVal} bytes=${res.byteLength} sha256=${res.sha256} exposeToChecks=${String(res.exposeToChecks)}`;
     })
     .join('\n');
+  return `${header}${body}`;
 }
 
 /**

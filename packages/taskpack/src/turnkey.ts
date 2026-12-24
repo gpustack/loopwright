@@ -200,6 +200,7 @@ const MAX_REQUEST_BODY_BYTES = 262_144;
 const MAX_SCRIPT_BYTES = 262_144;
 const MAX_STDIO_BYTES = 1_048_576;
 export const MAX_REASON_CODEPOINTS = 256;
+export const MAX_COMMAND_FAILURE_DETAIL_CODEPOINTS = 8_192;
 const DEFAULT_LOCAL_COMMAND_SYNC_WAIT_MS = 10_000;
 const MAX_LOCAL_COMMAND_SYNC_WAIT_MS = 60_000;
 const MAX_SETTLED_GATE_JOBS = 64;
@@ -2954,6 +2955,48 @@ function formatCommandFailureOutput(
   return `${stderrPart} | ${stdoutPart}${suffix}`;
 }
 
+function formatCommandFailureDetail(
+  stdoutText: string,
+  stderrText: string,
+  overflow: boolean,
+): string {
+  const stdoutClean = stdoutText.replace(/\r\n/g, '\n').trim();
+  const stderrClean = stderrText.replace(/\r\n/g, '\n').trim();
+  const suffix = overflow ? '\n[output truncated]' : '';
+  const budget = Math.max(256, MAX_COMMAND_FAILURE_DETAIL_CODEPOINTS - 128 - suffix.length);
+
+  if (stderrClean.length === 0 && stdoutClean.length === 0) {
+    return overflow ? '[output truncated]' : '';
+  }
+  if (stderrClean.length === 0) {
+    return `${tailCodePoints(stdoutClean, budget)}${suffix}`;
+  }
+  if (stdoutClean.length === 0) {
+    return `${tailCodePoints(stderrClean, budget)}${suffix}`;
+  }
+
+  const pairBudget = Math.max(128, budget - 24);
+  const stderrLen = Array.from(stderrClean).length;
+  const stdoutLen = Array.from(stdoutClean).length;
+  const stderrShare = Math.floor(pairBudget * 0.6);
+  const stdoutShare = pairBudget - stderrShare;
+  let stderrBudget: number;
+  let stdoutBudget: number;
+  if (stderrLen <= stderrShare) {
+    stderrBudget = stderrLen;
+    stdoutBudget = pairBudget - stderrBudget;
+  } else if (stdoutLen <= stdoutShare) {
+    stdoutBudget = stdoutLen;
+    stderrBudget = pairBudget - stdoutBudget;
+  } else {
+    stderrBudget = stderrShare;
+    stdoutBudget = stdoutShare;
+  }
+  const stderrPart = tailCodePoints(stderrClean, stderrBudget);
+  const stdoutPart = tailCodePoints(stdoutClean, stdoutBudget);
+  return `stderr:\n${stderrPart}\n\nstdout:\n${stdoutPart}${suffix}`;
+}
+
 const COMMAND_DENIED_HOME_SUBPATHS: readonly string[] = Object.freeze([
   ...DEFAULT_DENIED_HOME_SUBPATHS,
   '.gitconfig',
@@ -4682,12 +4725,13 @@ async function runCommandScript(
   env: Record<string, string>,
   timeoutMs: number,
   options: RunCommandScriptOptions,
-): Promise<{ readonly exitCode: number | null; readonly timedOut: boolean; readonly output: string }> {
+): Promise<{ readonly exitCode: number | null; readonly timedOut: boolean; readonly output: string; readonly detailOutput: string }> {
   if (options.signal?.aborted) {
     return {
       exitCode: null,
       timedOut: false,
       output: 'command aborted during server shutdown',
+      detailOutput: '',
     };
   }
   const effectiveNetworkMode: SandboxNetworkMode = options.networkMode
@@ -4771,14 +4815,14 @@ async function runCommandScript(
       if (settled) return;
       settled = true;
       cleanup();
+      const stdoutStr = stdoutBuffer.toString();
+      const stderrStr = stderrBuffer.toString();
+      const overflow = stdoutBuffer.overflow || stderrBuffer.overflow;
       resolvePromise({
         exitCode: code,
         timedOut,
-        output: formatCommandFailureOutput(
-          stdoutBuffer.toString(),
-          stderrBuffer.toString(),
-          stdoutBuffer.overflow || stderrBuffer.overflow,
-        ),
+        output: formatCommandFailureOutput(stdoutStr, stderrStr, overflow),
+        detailOutput: formatCommandFailureDetail(stdoutStr, stderrStr, overflow),
       });
     };
 
@@ -5911,8 +5955,27 @@ export async function startLocalCommandGateServer(
               : `command exited with status ${result.exitCode ?? 'signal'}`;
             const rawReason = result.output.length > 0 ? `${prefix}: ${result.output}` : prefix;
             const sanitizedReason = sanitizeFailureReason(rawReason);
+            let effectiveExtra = checkOutPayload;
+            if (
+              (effectiveExtra?.detail === undefined || effectiveExtra.detail === null || effectiveExtra.detail.length === 0)
+              && result.detailOutput.length > 0
+            ) {
+              const scrubbedDetail = sanitizeReportText(result.detailOutput, {
+                scrub: text => scrubber.scrub(text),
+                singleLine: false,
+              }).trim();
+              if (scrubbedDetail.length > 0) {
+                const fallbackDetail = truncateCodePoints(
+                  `${prefix}\n${scrubbedDetail}`,
+                  MAX_COMMAND_FAILURE_DETAIL_CODEPOINTS,
+                );
+                effectiveExtra = effectiveExtra !== null && effectiveExtra !== undefined
+                  ? { ...effectiveExtra, detail: fallbackDetail }
+                  : { detail: fallbackDetail };
+              }
+            }
             options.onLog?.(scrubber.scrub(`check ${gate.checkId}: failed (${formatDurationMs(cmdElapsed)}) — ${sanitizedReason}`));
-            recordSettled(newJob, 'denied', sanitizedReason, checkOutPayload);
+            recordSettled(newJob, 'denied', sanitizedReason, effectiveExtra);
           }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);

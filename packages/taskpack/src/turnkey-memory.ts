@@ -20,7 +20,7 @@ import {
   type SeparateMemoryPullRequestSpec,
 } from '@loopwright/memory';
 import { sanitizeReportText } from './output-format.js';
-import { extractTaskpackResourcePaths, resolveManifestControlRoot } from './schema.js';
+import { extractTaskpackResourcePaths, getSuiteInjectedProtectedPaths, resolveManifestControlRoot } from './schema.js';
 import { SecretScrubber } from './scrubber.js';
 import {
   compileScopePatterns,
@@ -115,8 +115,33 @@ export function buildMemoryProtectedPaths(
   const baseAutomationPaths = policyProfile === 'github'
     ? GITHUB_PROTECTED_AUTOMATION_PATHS
     : LOCAL_PROTECTED_AUTOMATION_PATHS;
-  const userProtectedPatterns = compileScopePatterns(manifest.spec.scope.protected, 'protected');
-  const userProtectedSet = new Set<string>(userProtectedPatterns);
+  const allManifestProtectedPatterns = compileScopePatterns(manifest.spec.scope.protected, 'protected');
+  // Three-way scope contract for TaskpackSuite domains sharing a controlRoot:
+  // 1. User-declared patterns in `spec.scope.protected` are NEVER exempt from memory protection (fail-closed).
+  // 2. Suite-injected peer control-plane patterns (proposals, digests, scripts, instructions) stay strictly protected.
+  // 3. Suite-injected controlRoot/memory container patterns (tracked only in the private suite-loader WeakMap)
+  //    remain enforced against candidate agents via `manifest.spec.scope.protected`, but are excluded from
+  //    `protectedPaths` and exempted in `compilerAutoMemoryProtected` for this domain's own memory directory.
+  const suiteInjectedCompiled = new Set<string>(
+    compileScopePatterns(getSuiteInjectedProtectedPaths(manifest), 'protected'),
+  );
+  const { memoryRoot, memoryDirectory } = resolveTaskpackMemoryLocation(manifest, manifestPath);
+  const compilerAutoMemoryCandidates = [
+    ...new Set([
+      `${controlRoot}/**`,
+      `${controlRoot}/memory/**`,
+      `${memoryRoot}/**`,
+      `${manifest.spec.memory.directory}/**`,
+      `${memoryDirectory}/**`,
+    ]),
+  ];
+  const compilerAutoMemoryCandidateSet = new Set<string>(compilerAutoMemoryCandidates);
+  const explicitUserProtectedSet = new Set<string>(
+    allManifestProtectedPatterns.filter(pattern => !suiteInjectedCompiled.has(pattern)),
+  );
+  const memoryProtectedManifestPatterns = allManifestProtectedPatterns.filter(
+    pattern => !(suiteInjectedCompiled.has(pattern) && compilerAutoMemoryCandidateSet.has(pattern)),
+  );
   const declaredCommandScripts = manifest.spec.verification.localChecks.flatMap(check =>
     check.implementation === 'command.v1' && typeof check.parameters?.['script'] === 'string' && check.parameters['script'].length > 0
       ? [check.parameters['script']]
@@ -146,14 +171,12 @@ export function buildMemoryProtectedPaths(
       ...allInstructions,
       ...allSkills,
       ...declaredCommandScripts,
-      ...userProtectedPatterns,
+      ...memoryProtectedManifestPatterns,
     ]),
   ];
-  const compilerAutoMemoryProtected = [
-    `${controlRoot}/**`,
-    `${controlRoot}/memory/**`,
-    `${manifest.spec.memory.directory}/**`,
-  ].filter(pattern => !userProtectedSet.has(pattern));
+  const compilerAutoMemoryProtected = compilerAutoMemoryCandidates.filter(
+    pattern => !explicitUserProtectedSet.has(pattern),
+  );
   return { protectedPaths, compilerAutoMemoryProtected };
 }
 
