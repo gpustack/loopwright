@@ -1,0 +1,157 @@
+# CLI
+
+The CLI validates trusted configuration, syncs taskpack digest lockfiles, and manages bounded local runs. Install `loopwright` first via [Installation](/loopwright/0.1/docs/getting-started/installation/index.md), then use it to prepare, run, inspect, reconcile, or audit capability closure.
+
+## Contents
+
+- [Step 1: Prepare and check](#step-1-prepare-and-check)
+- [Step 2: Execute runs](#step-2-execute-runs)
+- [Step 3: Inspect and recover](#step-3-inspect-and-recover)
+- [Step 4: Audit closure](#step-4-audit-closure)
+- [Delegated stepping](#delegated-stepping)
+- [Suites and App](#suites-and-app)
+- [Evolution campaigns](#evolution-campaigns)
+- [Exit codes](#exit-codes)
+
+## Step 1: Prepare and check
+
+Scaffold Managed Controller drafts outside the checkout (`controller.draft.yaml`, `registry.draft.yaml`, `README.draft.md`), pin `digests.lock.json` for `Taskpack`s, and compile statically:
+
+```sh
+loopwright init --directory ./loopwright-config
+loopwright digest sync --taskpack .loopwright/taskpack.yaml --repo . --check --json
+loopwright check --config CONFIG --registry REGISTRY --registry-sha256 DIGEST --json
+loopwright run --dry-run --taskpack .loopwright/taskpack.yaml --repo . --json
+```
+
+- **Drafts**: Replace `REVIEW_REQUIRED` placeholders and compute the approved `registry.yaml` SHA-256 before running `check`. For repository `Taskpack`s, use the [bootstrap prompt](/loopwright/0.1/docs/getting-started/installation/index.md#prompt-bootstrap).
+- **Digest lockfile**: `digest sync` hashes `preflight.script`, `command.v1` directories, instructions, and skills (`DIGEST_LOCKFILE_DRIFT`, exit `4` on drift).
+- **Static check**: `check` and `run --dry-run` perform zero preflight, model, or publication calls; managed `run --dry-run` refuses privilege flags.
+
+## Step 2: Execute runs
+
+Run a local `Taskpack`, launch a Managed Controller cycle, or resume an existing run under identical trusted bindings:
+
+```sh
+loopwright run --taskpack .loopwright/taskpack.yaml --repo REPO --run-root TRUSTED_ROOT --run-id demo
+loopwright run --config CONFIG --registry REGISTRY --registry-sha256 DIGEST --repo REPO --run-root TRUSTED_ROOT --run-id demo
+loopwright resume --config CONFIG --registry REGISTRY --registry-sha256 DIGEST --repo REPO --run-root TRUSTED_ROOT --run-id demo
+```
+
+- **Local taskpack mode**: `--taskpack` accepts `--mode`, `--baseline-alignment`, `--source-revision`, and `--role-model`. PR publication or PR memory fails closed locally (`TASKPACK_HOST_BINDING_INVALID`).
+- **Exec role plans**: `run` and `resume` admit all-`exec` plans (refusing mixed `exec` + `pi`/`delegated` plans with `CONFIG_SCHEMA`); `step` refuses `exec` plans (`CAPABILITY_UNSUPPORTED`).
+- **Dual-key privileges**: `run`, `resume`, `step next`, and `step submit` accept `--allow-privileged` and `--allow-workflow-writes`; `run`, `step next`, and `step submit` also accept `--allow-host-mounts <csv>` and `--allow-unisolated-web`.
+- **Diagnostics & decisions**: `--output-format` (`json`, `github-step-summary`, `markdown`, `text`) and `--step-summary-file` emit `RunEval`. Enabled `spec.decisions` wires live adapters with fallback.
+
+## Step 3: Inspect and recover
+
+![Recovery, receipt reconciliation, and closure audit](/loopwright/0.1/docs/assets/diagrams/reconcile-closure-flow.svg)
+
+<!-- flowchart LR
+  Inspect["01 Inspect state"] -> Reconcile["02 Reconcile receipt"] -> Closed["03 Verify closed_local"] -> External["04 Report external gaps"]
+-->
+
+```sh
+loopwright status --run-root TRUSTED_ROOT --run-id demo --json
+loopwright inspect --run-root TRUSTED_ROOT --run-id demo --output INSPECTION_DIR --json
+loopwright reconcile --config CONFIG --registry REGISTRY --registry-sha256 DIGEST --repo REPO --run-root TRUSTED_ROOT --run-id demo --receipt RECEIPT --json
+```
+
+Inspect state, `verifier-receipts.json`, `usage.json`, and `run-eval.json` offline before recovery. Settle any `unknown` external outcome with its matching authenticated receipt via `reconcile`; never silently retry uncertain remote effects.
+
+## Step 4: Audit closure
+
+```sh
+loopwright closure --verify-failures --json
+```
+
+Closure audits the 25-capability matrix and 14-case failure suite, exiting `0` when valid, `3` on unsupported/falsified capability, `4` on failure-matrix failure, and `8` on integrity failure.
+
+| Disposition | Evidence scope | Meaning |
+| --- | --- | --- |
+| `closed_local` | Recorded local evidence | Local criterion and failure matrix passed |
+| `blocked_external` | Unprovisioned external service | Live provider, host, or hardware remains external |
+| `deferred_owned` | Deferred owned capability | Recorded prerequisite remains unimplemented |
+
+## Delegated stepping
+
+Hand delegated roles to host coding agents (see [Coding Agents](/loopwright/0.1/docs/operations/coding-agents/index.md) for the full coroutine loop and overlay application):
+
+```sh
+loopwright step next --taskpack .loopwright/taskpack.yaml --repo REPO --run-root TRUSTED_ROOT --run-id demo --json
+loopwright step submit --run-root TRUSTED_ROOT --run-id demo --lease TOKEN --status completed --json
+loopwright step cancel --run-root TRUSTED_ROOT --run-id demo --json
+```
+
+- **Leases & recovery**: Submit each single-use `--lease` token once (`--status completed|no_change|failed|blocked`, optional `--submission-file` or `--reason`). Pass `--reissue-lease` to rotate a lost lease on a parked run.
+- **Model overrides**: `check`, `run`, `resume`, and `step next` accept up to `8` repeatable `--role-model ROLE=PROVIDER/MODEL[:THINKING]` entries (`argv <= 64`).
+
+## Suites and App
+
+### Suite commands
+
+Validate multi-domain `TaskpackSuite` manifests and resolve GitHub Actions matrices or comment commands offline:
+
+```sh
+loopwright suite check --suite .loopwright/suite.yaml --repo . --verify-digests --json
+loopwright suite resolve --suite .loopwright/suite.yaml --repo . --event schedule --schedule nightly --json
+loopwright suite resolve --suite .loopwright/suite.yaml --repo . --event pull_request --event-path event.json --changed-files a.ts,b.ts --json
+```
+
+`suite resolve` emits `{ include: [...] }` in `--json` mode (and evaluates `outputs.slices` and `handoffs` when `--event-path` and `--changed-files` are supplied), exiting `0` for `eligible`/`deferred`/`ignored`, `2` for schema or unknown `--domain` errors, and `3` for blocked probes or branch mismatches.
+
+### App daemon
+
+```sh
+loopwright app-serve --config github-app.yaml --repo . --json
+```
+
+Requires `spec.listen.enabled: true` (exit `2` when disabled or invalid; `130`/`143` on `SIGINT`/`SIGTERM`). See [GitHub App](/loopwright/0.1/docs/operations/github-app/index.md).
+
+## Evolution campaigns
+
+```sh
+loopwright evolve check --campaign campaign.yaml --repo . --json
+loopwright evolve run --campaign campaign.yaml --state ../campaign-state --repo . --json
+loopwright evolve status --campaign ../campaign-state --json
+loopwright evolve inspect --campaign ../campaign-state --island 0 --json
+loopwright evolve summary --campaign ../campaign-state --out ../summary.md --json
+loopwright evolve resume --campaign ../campaign-state --repo . --json
+loopwright evolve export --campaign ../campaign-state --out ../bundle --format oci-layout --json
+loopwright evolve export --campaign ../campaign-state --snapshot --out ../snapshot --receipt-secret-env RECEIPT_HMAC --json
+loopwright evolve check --bundle ../snapshot --receipt-secret-env RECEIPT_HMAC --json
+loopwright evolve import --bundle ../snapshot --state ../fresh-state --receipt-secret-env RECEIPT_HMAC --json
+```
+
+Keep `--state` strictly outside `--repo` (`EVOLUTION_SCHEMA_INVALID`, exit `2` otherwise). Default `evaluationMode: host-execution` leaves `targetCellId` optional; `benchmark-gate` is opt-in (replacing the removed `loopwright runner relay|worker` commands). After `REPAIR_CHAIN_EXHAUSTED`, maintainers can inspect `breakout-request.v1.json` and run `loopwright evolve run` manually.
+
+Bundle and snapshot commands verify signed HMAC receipts fail-closed (`EXPORT_UNVERIFIED_FORBIDDEN`, exit `3`), refusing `synthetic_fixture` without `--allow-synthetic-probe` and `host_attested` without `--allow-host-attested`.
+
+`evolve export --snapshot`, `evolve check --bundle`, and `evolve import` treat `--receipt-secret-env NAME` as optional when no individual carries a signed receipt and fail closed when any receipt exists or `NAME` is unset. See [Campaign Snapshots](/loopwright/0.1/docs/configuration/campaign-snapshots/index.md) and [Managed Controller in Isolated Host](/loopwright/0.1/docs/walkthroughs/managed-controller-in-isolated-host/index.md).
+
+| Environment variable | Purpose |
+| --- | --- |
+| `LOOPWRIGHT_BENCHMARK_GATE_URL` | Fallback HTTPS or loopback `benchmark-gate.v1` endpoint URL when `evaluationMode: benchmark-gate` |
+| `LOOPWRIGHT_GATE_SIGNING_SECRET` | Required HMAC secret for `benchmark-gate.v1` submission and fail-closed `evolve export` |
+| `LOOPWRIGHT_GATE_AUTH_TOKEN` | Optional bearer token bound to `authCredentialRef` on remote `benchmark-gate.v1` endpoints |
+| `LOOPWRIGHT_MODELS_JSON` | Optional Pi `models.json` path for custom providers and endpoints |
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Completed, no change, successful static command, or `suite` `eligible`/`deferred`/`ignored` |
+| `2` | Usage, configuration, unknown `--domain`, or manifest rejected |
+| `3` | Unsupported capability, blocked work, `TEAM_ENVELOPE_VIOLATION`, or `EXPORT_UNVERIFIED_FORBIDDEN` |
+| `4` | Execution, acceptance, `DIGEST_LOCKFILE_DRIFT`, or artifact validation failed |
+| `5` | Allowance or campaign budget exhausted |
+| `6` | Deadline expired |
+| `7` | Reconciliation, `EVOLUTION_CONFLICT`, lease fenced (`QUEUE_LEASE_FENCED`), or clock drift |
+| `8` | Authoritative result unavailable, incident, store corruption, or runner teardown failure |
+| `130` / `143` | Cancellation, pause, or accounted `SIGINT` / `SIGTERM` (subject to uncertainty precedence) |
+
+---
+
+**See also** — [Coding Agents](/loopwright/0.1/docs/operations/coding-agents/index.md) (zero-secret `loopwright step` loops) · [Installation](/loopwright/0.1/docs/getting-started/installation/index.md) (CLI install and bootstrap prompts) · [Controller and Registry](/loopwright/0.1/docs/configuration/controller-and-registry/index.md) (trusted execution bindings)
+
+**Next** → [Managed Controller](/loopwright/0.1/docs/walkthroughs/managed-controller/index.md) — populate `registry.yaml` and `controller.yaml` end to end.

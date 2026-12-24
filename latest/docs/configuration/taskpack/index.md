@@ -177,11 +177,12 @@ spec:
 
 `spec.execution` enforces dual-key host authority. Under `mode: strict`, enabling privileged capabilities (`allowHostEnv`, `allowHostPath`, `mountReadOnlyGit`, `allowCheckNetwork`, `allowAgentNetwork`) requires `allow-privileged-execution: 'true'` (`--allow-privileged`).
 
-- **Workflow & mount unlocks**: `allowWorkflowWrites` requires `--allow-workflow-writes`; `command.v1` `mounts[]` requires privileged authority plus `--allow-host-mounts`.
+- **Workflow & web unlocks**: `allowWorkflowWrites` requires `--allow-workflow-writes`; `allowUnisolatedWeb` requires `--allow-privileged` plus `--allow-unisolated-web` (`allow-unisolated-web: 'true'`); `command.v1` `mounts[]` requires privileged authority plus `--allow-host-mounts`.
 - **Static interpolation (`spec.vars`)**: Replaces `${VAR}` in allowlisted fields only; undeclared or secret `${...}` expressions fail (`TASKPACK_UNTRUSTED_INTERPOLATION`).
 - **Explicit path globs**: Write `dir/**` for recursive directories and exact paths or `*`/`?` globs for files; `protected` always wins over `writable`.
+- **Observed snapshots**: Host-owned `git-file` and `http-page` token snapshots live under protected `<controlRoot>/observed/<id>.json`.
 - **Conditional instructions**: `instructions` and `skills` accept `{ path, when }` predicates (see [Task Contract](/loopwright/latest/docs/configuration/task-contract/index.md#conditional-activation-rules)) pre-hashed under `discovery: 'disabled'`.
-- **Policy profiles**: Local runs protect `.git`, `<controlRoot>`, and `digests.lock.json`; GitHub runs also protect `.github`.
+- **Policy profiles**: Local runs protect `.git`, `<controlRoot>`, `<controlRoot>/observed`, and `digests.lock.json`; GitHub runs also protect `.github`.
 
 ## Preflight and upstreams
 
@@ -194,8 +195,26 @@ spec:
 | --- | --- | --- |
 | `github-release` | GitHub Releases | `allowPrerelease` defaults `false` |
 | `git-tag` / `git-commit` | Tags or watched repo paths | `watchedPaths` (`0..64`) feeds intake context |
+| `git-file` | Repository file via GitHub Contents API | Requires `filePath`; optional `ref` and `extract`; rejects symlinks and submodules |
 | `http-json` | JSON catalogs and registries | `versionPath` + `monotonicSemver` (default `true`) |
+| `http-page` | HTTPS web page or feed | Mandatory `extract`; `monotonicSemver` forbidden; connection-time DNS pinning |
 | `custom-table` | Repository version matrix | Keep source table outside `scope.writable` |
+
+### Upstream extraction
+
+`git-file` (optional) and `http-page` (mandatory) accept a reusable `extract` block that normalizes content into `<= 64` sorted tokens (`<= 256` bytes each) and a `sha256` fingerprint stored in protected `<controlRoot>/observed/<id>.json`.
+
+- **Modes**: `raw`, `section` (`heading`, `includeSubheadings`), `markdown-table`, `html-text`, `html-table` (`afterHeading`, `headerContains`, `columns`), `rss-atom`, and `regex-all` (safe-subset regex run in a timed worker thread).
+- **HTML & SSRF safety**: `html-table` strips scripts, styles, SVGs, nav, footers, comments, and volatile attributes, and promotes row-0 `<td>` cells when `<thead>`/`<th>` are absent; `http-page` pins DNS at connection time (`https.request` `lookup`) against private, loopback, CGNAT, and metadata CIDRs.
+
+### Web tools
+
+Optional `spec.web` (disabled by default) exposes the reserved in-process MCP server `web` (`mcp__web__fetch` and `mcp__web__search`):
+
+- **`spec.web.fetch`**: Requires ASCII DNS `allowedDomains` (subdomains `*.example.com` or exact hosts; rejects `*`, `*.com`, and IP literals) plus optional `maxBytes`, `maxCallsPerRun`, and `timeoutSeconds`.
+- **`spec.web.search`**: Uses `provider: custom-http` with `endpointUrl`, `resultPointer` (RFC 6901), `method`, `queryParam` or `bodyTemplate`, `authHeader`, `apiKeyEnv`, and optional `allowedDomains`.
+- **Security boundaries**: Declaring server ID `web` in `spec.mcp.servers` fails; `purpose: review` excludes `web` by default; `apiKeyEnv` blocks reserved, provider, decision, and host credential names; responses scrub secrets and wrap text in random-nonce delimiters.
+- **Sandbox posture**: Enabling `spec.web` requires `networkIsolation` (`macos-seatbelt`, `linux-bwrap`, `linux-landlock`, or `docker`) unless dual-key `allowUnisolatedWeb` is unlocked (see [Sandbox Backends](/loopwright/latest/docs/configuration/sandbox-backends/index.md#web-and-repair-posture)).
 
 ## Roles and steps
 
@@ -226,6 +245,12 @@ Precedence is Action `with:` inputs > `spec.limits` > `LOOPWRIGHT_*` environment
 
 - **Local vs GitHub defaults**: Local CLI runs can omit `publication`, `memory`, and `triggers`. GitHub runs enforce `triggers` pre-preflight and support all four `memory.apply` modes.
 - **Isolation & triage**: Configure `spec.sandbox` ([Sandbox Backends](/loopwright/latest/docs/configuration/sandbox-backends/index.md)) and `spec.decisions` ([Decision Routing](/loopwright/latest/docs/configuration/decision-routing/index.md)).
+
+### Triggers, slices, and repair
+
+- **`spec.triggers.events[]`**: Composable matchers for `pull_request.merged` (same-repo PRs, `merge_commit_sha`, `<= 3000` changed files), `tag.pushed` (`refs/tags/*`, ignoring `deleted: true`), and `workflow_run.completed` (exact `.github/workflows/*.yml|yaml` `workflowPaths`, same-repo `head_repository`, default non-fork events).
+- **`spec.outputs.slices`**: Emits deterministic matrix slices (`<= 256` deduplicated entries, `^[a-z0-9][a-z0-9._-]{0,63}$`) via `kind: path-map` rules or a protected, `digests.lock.json`-pinned `kind: script` running with zero tokens in `env`.
+- **`spec.repairChain`**: Enables bounded `workflow_run` failure repair (`maxRepairIterations <= 5`, `maxRepairPrsPer24h <= 20`, `branchPrefix`, `requireDisplayTitleChain`, `emitBreakoutArtifact`). Host derives `<branchPrefix><chainId>/<attempt>` and `Loopwright-*` trailers, rejects agent-written chain fields in `proposal.json`, supersedes open PRs on rerun success, and emits `breakout-request.v1.json` on exhaustion. Requires `networkIsolation` unless dual-key `allowUnisolatedWeb` is unlocked.
 
 ## TaskpackSuite
 
@@ -264,6 +289,7 @@ spec:
 - **Suite protection**: Action (`suite-path`) and App (`suitePath`) enforce the suite-wide protected union across peer control paths (`<= 128` patterns).
 - **Disjoint branches**: Domains sharing a `targetBranch` require pairwise prefix-disjoint `headBranchPrefix` values (`TASKPACK_MANIFEST_INVALID`).
 - **Stateless readiness**: Stage probes read `versionFrom` blobs (`<= 1 MiB`) from `baseRevision` and emit `eligible` or `deferred`.
+- **Post-merge handoffs (`spec.handoffs[]`)**: On `pull_request.merged`, routes matching domain `outputs.slices` to `mode: matrix-output` (`handoff-matrix` Action output) or `mode: workflow-dispatch` (`workflow`, `ref`, `staticInputs`, `chainInputName` defaulting to `loopwright_chain`).
 
 ---
 

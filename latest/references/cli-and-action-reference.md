@@ -2,7 +2,7 @@
 
 Evidence: contract.
 
-Complete parameter, flag, output, exit-code, and configuration dictionary for Loopwright's reusable GitHub Action (`action.yml`), local `@gpustack/loopwright` CLI (`23` subcommand actions), and `GitHubAppConfig` webhook listener.
+Complete parameter, flag, output, exit-code, and configuration dictionary for Loopwright's reusable GitHub Action (`action.yml`, `46` inputs and `7` outputs), local `@gpustack/loopwright` CLI (`21` subcommand actions), and `GitHubAppConfig` webhook listener.
 
 ## Contents
 
@@ -14,7 +14,7 @@ Complete parameter, flag, output, exit-code, and configuration dictionary for Lo
 
 ## GitHub Action inputs
 
-All 45 `action.yml` inputs are optional. Precedence order is `Action with:` inputs > `taskpack.yaml` `spec.limits` > `LOOPWRIGHT_*` environment variables > compiler defaults. Explicit `github-token` overrides App credentials, which override ambient `GITHUB_TOKEN` (`GH_TOKEN` is not the Action fallback).
+All 46 `action.yml` inputs are optional. Precedence order is `Action with:` inputs > `taskpack.yaml` `spec.limits` > `LOOPWRIGHT_*` environment variables > compiler defaults. Explicit `github-token` overrides App credentials, which override ambient `GITHUB_TOKEN` (`GH_TOKEN` is not the Action fallback).
 
 On trigger events (`schedule`, `workflow_dispatch`, `repository_dispatch`, `release`), intake checks that workspace `HEAD` matches resolved `base-revision` (or `source-revision`) before GitHub API, preflight, or model calls. Mismatches fail fast with `TARGET_MISMATCH`; workflows adopting `base-revision` can drop local stale-event guards.
 
@@ -28,8 +28,9 @@ On trigger events (`schedule`, `workflow_dispatch`, `repository_dispatch`, `rele
 | `mode` | `candidate` | `auto` (preflight-driven candidate or check-only `no-change`), `candidate`, or `no-change` |
 | `allow-privileged-execution` | `false` | Dual-key host unlock for `spec.execution.mode: privileged` or privileged capabilities |
 | `allow-workflow-writes` | `false` | Dual-key host unlock allowing `allowWorkflowWrites: true` manifests to edit `.github/workflows/**` |
+| `allow-unisolated-web` | `false` | Dual-key unlock allowing `allowUnisolatedWeb: true` manifests to enable `spec.web` or `repairChain` on sandboxes without `networkIsolation` |
 | `allow-host-mounts` | Unset | Dual-key comma/newline allowlist of absolute host paths or sockets for `command.v1` `parameters.mounts` |
-| `event-name` | `workflow_dispatch` | GitHub event name; pass `github.event_name` for other triggers |
+| `event-name` | `workflow_dispatch` | GitHub event name (`schedule`, `workflow_dispatch`, `repository_dispatch`, `release`, `pull_request`, `push`, `workflow_run`, `issue_comment`, `pull_request_review`) |
 | `event-path` | Unset | Event payload path; pass `github.event_path` for comment and review events |
 | `run-root` | `RUNNER_TEMP` or `../.loopwright-runs` | Trusted artifact root outside the checkout |
 | `run-id` | `GITHUB_RUN_ID` or `local` | Stable run identifier |
@@ -50,7 +51,7 @@ On trigger events (`schedule`, `workflow_dispatch`, `repository_dispatch`, `rele
 | `github-app-installation-id` | Auto-discovered | Optional installation ID; discovered from `owner/repo` when omitted |
 | `git-author-name` | Dynamic or `github-actions[bot]` | Optional commit author, committer, and DCO `Signed-off-by` name override |
 | `git-author-email` | Dynamic noreply email | Optional commit author, committer, and DCO `Signed-off-by` email override |
-| `upstream-records` | Unset | JSON array of precomputed upstream records (`github-release`, `git-tag`, `git-commit`, `http-json`, `custom-table`) |
+| `upstream-records` | Unset | JSON array of precomputed upstream records (`github-release`, `git-tag`, `git-commit`, `http-json`, `custom-table`, `git-file`, `http-page`) |
 | `base-revision` | `GITHUB_SHA` | Git commit SHA or ref overriding `GITHUB_SHA` as target base revision (for replayed events) |
 | `source-revision` | `base-revision` or `GITHUB_SHA` | Git commit SHA or ref materialized as candidate source tree while keeping base revision |
 | `mcp-servers` | Taskpack `spec.mcp.servers` | JSON or YAML MCP server declarations merged by `id` (`LOOPWRIGHT_MCP_SERVERS` fallback) |
@@ -73,13 +74,16 @@ On trigger events (`schedule`, `workflow_dispatch`, `repository_dispatch`, `rele
 | `total-tokens` | Exact integer token subtotal, or `0` when usage is unavailable |
 | `cost-usd` | Six-decimal USD known subtotal when cost provenance is `reported` or `estimated`; otherwise omitted |
 | `matrix` | Deterministic JSON matrix (`{ include: [...] }`) emitted when `suite-path` resolves |
+| `handoff-matrix` | Deterministic JSON post-merge handoff matrix (`{ include: [...] }`) for matching `matrix-output` Suite handoffs |
 
 - **Output formats**: `json` (stdout and `GITHUB_OUTPUT`), `github-step-summary` (`GITHUB_STEP_SUMMARY`), `markdown` (stderr), and `text` (stderr). Each emits a sanitized `Run Health` (`RunEval`) section with `toolRepeats`, `pingPong`, `repairConvergence`, per-role/per-step breakdowns, and `autoApplied: false` hints.
 - **Native CAS publication**: Opens each verified CAS blob once (`O_RDONLY | O_NOFOLLOW`, `nlink === 1`), streams `1 MiB` chunks into `git hash-object -w --stdin`, commits via temporary `GIT_INDEX_FILE` with DCO sign-off and `--force-with-lease`, and leaves uncertain remote effects `unknown`.
 
 ## CLI subcommands
 
-CLI limits total `argv` to `64` entries and repeatable `--role-model ROLE=PROVIDER/MODEL[:THINKING]` to `8` unique roles. `run`, `resume`, `step next`, and `step submit` accept `--allow-privileged` and `--allow-workflow-writes`; `run`, `step next`, and `step submit` also accept `--allow-host-mounts <csv>`; `reconcile` accepts `--allow-workflow-writes` only; managed `run --dry-run` (`--config`) and `runner` refuse all privilege flags.
+CLI limits total `argv` to `64` entries and repeatable `--role-model ROLE=PROVIDER/MODEL[:THINKING]` to `8` unique roles. `run`, `resume`, `step next`, and `step submit` accept `--allow-privileged` and `--allow-workflow-writes`.
+
+`run`, `step next`, and `step submit` also accept `--allow-host-mounts <csv>` and `--allow-unisolated-web`; `reconcile` accepts `--allow-workflow-writes` only; managed `run --dry-run` (`--config`) refuses all privilege flags. The pre-1.0 `loopwright runner relay|worker` subcommands and `hardwareRunnerExitCode` export are removed.
 
 | Subcommand | Required flags | Optional flags | Purpose |
 | --- | --- | --- | --- |
@@ -87,7 +91,7 @@ CLI limits total `argv` to `64` entries and repeatable `--role-model ROLE=PROVID
 | `check` | `--config`, `--registry`, `--registry-sha256` | `--role-model`, `--output`, `--json` | Compile and verify configuration and registry digest statically |
 | `digest sync` | `--taskpack` | `--repo`, `--check`, `--json` | Write or verify `digests.lock.json` SHA-256 digests (`DIGEST_LOCKFILE_DRIFT` exit `4`) |
 | `suite check` | `--suite` | `--repo`, `--verify-digests`, `--json` | Validate `TaskpackSuite`, protected union, and prefix disjointness |
-| `suite resolve` | `--suite` | `--repo`, `--event`, `--schedule`, `--comment-body`, `--pr-head-ref`, `--pr-base-ref`, `--domain`, `--json` | Resolve domain matrix, PR comments, and stage readiness |
+| `suite resolve` | `--suite` | `--repo`, `--event`, `--event-path`, `--changed-files`, `--schedule`, `--comment-body`, `--pr-head-ref`, `--pr-base-ref`, `--domain`, `--json` | Resolve domain matrix, PR comments, event triggers, slices, and handoffs |
 | `run` | `--taskpack` or `--config`+`--registry`+`--registry-sha256`, `--repo`, `--run-root`, `--run-id` | `--mode`, `--baseline-alignment`, `--source-revision`, `--role-model`, privilege flags, `--json`, `--output-format`, `--step-summary-file` | Execute a local taskpack or managed controller run |
 | `run --dry-run` | `--dry-run` with `--taskpack`+`--repo` or `--config`+`--registry`+`--registry-sha256` | `--mode`, `--baseline-alignment`, `--source-revision`, `--role-model`, `--output`, `--json` | Compile plan statically without preflight, memory, or publication |
 | `resume` | `--config`, `--registry`, `--registry-sha256`, `--repo`, `--run-root`, `--run-id` | `--role-model`, `--allow-privileged`, `--allow-workflow-writes`, `--json`, `--output-format`, `--step-summary-file` | Resume an existing run under identical trusted bindings |
@@ -95,25 +99,24 @@ CLI limits total `argv` to `64` entries and repeatable `--role-model ROLE=PROVID
 | `status` | `--run-root`, `--run-id` | `--json` | Read current run stage, lease state, and checkpoint summary |
 | `inspect` | `--run-root`, `--run-id` | `--output`, `--json` | Export redacted receipts, `verifier-receipts.json`, `usage.json`, `candidate.files.json`, and `run-eval.json` |
 | `reconcile` | `--config`, `--registry`, `--registry-sha256`, `--repo`, `--run-root`, `--run-id`, `--receipt` | `--allow-workflow-writes`, `--output`, `--json`, `--output-format`, `--step-summary-file` | Settle an unknown external outcome with an authenticated receipt |
-| `closure` | None | `--repo`, `--output`, `--verify-failures`, `--json` | Audit the 26-capability closure matrix and 14-case failure suite |
+| `closure` | None | `--repo`, `--output`, `--verify-failures`, `--json` | Audit the 25-capability closure matrix and 14-case failure suite |
 | `app-serve` | `--config` | `--repo`, `--json` | Start the opt-in GitHub App HTTP webhook and token listener |
-| `runner relay` | `--config` | `--json` | Start the outbound-pull benchmark relay and CAS server |
-| `runner worker` | `--config` | `--once`, `--json` | Poll relay leases and execute two-stage hardware benchmarks |
 | `evolve check` | `--campaign` or `--bundle` | `--repo` (with `--campaign`), `--receipt-secret-env`, `--allow-synthetic-probe`, `--allow-host-attested`, `--json` | Validate an `EvolutionCampaign` manifest or offline `campaign-snapshot.v1` directory |
 | `evolve run` | `--campaign`, `--state` | `--repo`, `--out`, `--format`, `--allow-synthetic-probe`, `--json` | Run an evolutionary campaign over isolated child runs |
 | `evolve resume` | `--campaign` (or `--root`) | `--repo`, `--out`, `--format`, `--allow-synthetic-probe`, `--json` | Resume a paused or preempted campaign from `campaign.sqlite` |
 | `evolve status` | `--campaign` (or `--root`) | `--json` | Read campaign stage, generation, evaluations, and island state |
 | `evolve inspect` | `--campaign` (or `--root`) | `--island`, `--individual`, `--json` | Inspect Pareto frontier, niches, teams, and lineage edges |
+| `evolve summary` | `--campaign` (or `--root`), `--out` | `--overwrite`, `--json` | Export a Markdown summary of campaign results |
 | `evolve export` | `--campaign` (or `--root`), `--out` | `--snapshot`, `--format`, `--receipt-secret-env`, `--allow-synthetic-probe`, `--allow-host-attested`, `--overwrite`, `--json` | Export a verified `evolution-bundle.v1` package or `campaign-snapshot.v1` directory |
 | `evolve import` | `--bundle`, `--state` | `--receipt-secret-env`, `--allow-synthetic-probe`, `--allow-host-attested`, `--json` | Verify a `campaign-snapshot.v1` directory and initialize a fresh `campaign.sqlite` authority |
 
-### Runner and evolve environment
+### Evolution environment
 
 | Environment variable | Purpose |
 | --- | --- |
-| `LOOPWRIGHT_BENCHMARK_GATE_URL` | Fallback HTTPS or loopback `benchmark-gate.v1` submission URL for `runner relay` |
-| `LOOPWRIGHT_GATE_SIGNING_SECRET` | Required HMAC secret for benchmark submission and fail-closed `evolve export` (`BENCH_SIGNING_SECRET` fallback) |
-| `LOOPWRIGHT_GATE_AUTH_TOKEN` | Optional bearer token bound to `authCredentialRef` on remote `runner relay` endpoints |
+| `LOOPWRIGHT_BENCHMARK_GATE_URL` | Fallback HTTPS or loopback `benchmark-gate.v1` submission URL when `evaluationMode: benchmark-gate` |
+| `LOOPWRIGHT_GATE_SIGNING_SECRET` | Required HMAC secret for `benchmark-gate.v1` submission and fail-closed `evolve export` (`BENCH_SIGNING_SECRET` fallback) |
+| `LOOPWRIGHT_GATE_AUTH_TOKEN` | Optional bearer token bound to `authCredentialRef` on remote `benchmark-gate.v1` endpoints |
 | `LOOPWRIGHT_MODELS_JSON` | Optional Pi `models.json` path for custom providers and local model endpoints |
 
 ## CLI exit codes
@@ -122,12 +125,12 @@ CLI limits total `argv` to `64` entries and repeatable `--role-model ROLE=PROVID
 | --- | --- |
 | `0` | Completed, no change, successful static command, or `suite` `eligible`/`deferred`/`ignored` |
 | `2` | Usage, configuration, unknown `--domain`, or `TaskpackSuite`/`EvolutionCampaign` manifest rejected |
-| `3` | Unsupported capability, blocked work, `TEAM_ENVELOPE_VIOLATION`, `EXPORT_UNVERIFIED_FORBIDDEN`, `WORKER_DEVICE_QUARANTINED`, or `baseline_merge_conflict` |
+| `3` | Unsupported capability, blocked work, `TEAM_ENVELOPE_VIOLATION`, `EXPORT_UNVERIFIED_FORBIDDEN`, or `baseline_merge_conflict` |
 | `4` | Execution, acceptance, `DIGEST_LOCKFILE_DRIFT`, or artifact validation failed |
 | `5` | Allowance or campaign budget exhausted |
 | `6` | Deadline expired |
-| `7` | Reconciliation, `EVOLUTION_CONFLICT`, `EVOLUTION_LEASE_FENCED`, `EVOLUTION_CLOCK_DRIFT`, or fenced runner lease (`QUEUE_LEASE_FENCED`) |
-| `8` | Authoritative result unavailable, incident, store corruption, `RUNNER_TEARDOWN_FAILED`, or `RUNNER_TRANSPORT_ERROR` |
+| `7` | Reconciliation, `EVOLUTION_CONFLICT`, `EVOLUTION_LEASE_FENCED`, or `EVOLUTION_CLOCK_DRIFT` |
+| `8` | Authoritative result unavailable, incident, or store corruption |
 | `130` | Step cancellation, paused evolution campaign, or accounted `SIGINT` (subject to uncertainty precedence) |
 | `143` | Accounted `SIGTERM` (subject to uncertainty or fenced preemption precedence) |
 

@@ -38,11 +38,13 @@ Flat machine-readable reference hub for Loopwright schemas, CLI flags, Action in
 | `GitHubAppConfig` | Resource kind | [CLI and Action Reference](cli-and-action-reference.md#githubappconfig) |
 | `action.yml` | GitHub Action | [CLI and Action Reference](cli-and-action-reference.md#github-action-inputs) |
 | `loopwright init\|check\|run\|resume` | CLI commands | [CLI and Action Reference](cli-and-action-reference.md#cli-subcommands) |
-| `loopwright suite\|digest\|runner\|evolve` | CLI commands | [CLI and Action Reference](cli-and-action-reference.md#cli-subcommands) |
+| `loopwright suite\|digest\|evolve` | CLI commands | [CLI and Action Reference](cli-and-action-reference.md#cli-subcommands) |
 | `loopwright step next\|submit\|cancel` | CLI coroutine | [Coding Agent Protocol Reference](coding-agent-protocol.md#stepyield-schema) |
 | `StepYield` | JSON envelope | [Coding Agent Protocol Reference](coding-agent-protocol.md#stepyield-schema) |
 | `candidate.files.json` | Inspect bundle | [Coding Agent Protocol Reference](coding-agent-protocol.md#overlay-apply-script) |
 | `command.v1` / `benchmark-gate.v1` | Check handlers | [Taskpack Ref](taskpack-and-contract-schema.md#verifiers-and-mounts) · [Controller Ref](controller-and-registry-schema.md#registry-and-handlers) |
+| `spec.web` / `mcp__web__*` | Web tools | [Taskpack Ref](taskpack-and-contract-schema.md#web-and-extraction) |
+| `spec.repairChain` / `spec.handoffs` | Pipeline factory | [Taskpack Ref](taskpack-and-contract-schema.md#triggers-slices-and-repair) |
 | `environmentBindings` | Env allowlist | [Controller and Registry Reference](controller-and-registry-schema.md#credentials-and-interpolation) |
 | `DECISION_FORBIDDEN_AUTHORITY_INTENTS` | Guard list | [Controller and Registry Reference](controller-and-registry-schema.md#advisory-port-hooks) |
 

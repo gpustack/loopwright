@@ -106,6 +106,12 @@ Configure `spec.sandbox.preferredBackends[]` in priority order:
 | `processTreeCleanup` | Terminates all descendant processes on step exit | All five backends |
 | `syscallFiltering` | Applies seccomp or container syscall filter profile | Bubblewrap and Docker |
 
+### Web and repair posture
+
+- **`spec.web` requirement**: Enabling `spec.web` requires a sandbox backend declaring `networkIsolation` (`macos-seatbelt`, `linux-bwrap`, `linux-landlock`, or `docker`).
+- **`workflow_run` repair requirement**: Running `spec.repairChain` on `workflow_run` requires `networkIsolation` with `networkMode != allow-outbound` so untrusted CI logs cannot drive exfiltration.
+- **`direct-dedicated` unlock**: Under `direct-dedicated`, both `spec.web` and `workflow_run` repair fail closed (`SANDBOX_CAPABILITY_INSUFFICIENT`) unless `spec.execution.capabilities.allowUnisolatedWeb: true` is paired with host `allow-privileged-execution` and `allow-unisolated-web` (`--allow-privileged` and `--allow-unisolated-web`).
+
 ## Host qualification
 
 ### Live observations

@@ -45,16 +45,16 @@
       
   
   <details class="picker version-picker" id="version-picker"
-    data-root="https://docs.gpustack.ai/loopwright/" data-version="0.0"
+    data-root="https://docs.gpustack.ai/loopwright/" data-version="0.1"
     data-release-kind="stable"
     data-home="/loopwright/latest/" data-page="/loopwright/latest/docs/configuration/sandbox-backends/">
     <summary>
       <svg class="picker-icon" aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Zm-6 0a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Zm8.25-.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z"/></svg>
-      <span class="visually-hidden">Documentation version: </span><span class="picker-value">0.0</span>
+      <span class="visually-hidden">Documentation version: </span><span class="picker-value">0.1</span>
       <svg class="picker-caret" aria-hidden="true" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z"/></svg>
     </summary>
     <div class="picker-panel">
-      <span class="picker-row is-current" aria-current="true">0.0</span>
+      <span class="picker-row is-current" aria-current="true">0.1</span>
       <p class="picker-note">Enable JavaScript to list other versions.</p>
     </div>
   </details>
@@ -609,6 +609,12 @@ Self-hosted Actions runners (where <code>RUNNER_ENVIRONMENT</code> is not <code>
 			</tr>
 	</tbody>
 </table>
+<h3 id="web-and-repair-posture">Web and repair posture</h3>
+<ul>
+<li><strong><code>spec.web</code> requirement</strong>: Enabling <code>spec.web</code> requires a sandbox backend declaring <code>networkIsolation</code> (<code>macos-seatbelt</code>, <code>linux-bwrap</code>, <code>linux-landlock</code>, or <code>docker</code>).</li>
+<li><strong><code>workflow_run</code> repair requirement</strong>: Running <code>spec.repairChain</code> on <code>workflow_run</code> requires <code>networkIsolation</code> with <code>networkMode != allow-outbound</code> so untrusted CI logs cannot drive exfiltration.</li>
+<li><strong><code>direct-dedicated</code> unlock</strong>: Under <code>direct-dedicated</code>, both <code>spec.web</code> and <code>workflow_run</code> repair fail closed (<code>SANDBOX_CAPABILITY_INSUFFICIENT</code>) unless <code>spec.execution.capabilities.allowUnisolatedWeb: true</code> is paired with host <code>allow-privileged-execution</code> and <code>allow-unisolated-web</code> (<code>--allow-privileged</code> and <code>--allow-unisolated-web</code>).</li>
+</ul>
 <h2 id="host-qualification">Host qualification</h2>
 <h3 id="live-observations">Live observations</h3>
 <p>Local fixture checks do not qualify a production host. Before relying on a backend in CI or production, verify the host OS/architecture (<code>darwin/arm64</code>, <code>linux/arm64</code>, <code>linux/x64</code>), installed sandbox binaries, and kernel user-namespace or Landlock support.</p>
@@ -641,6 +647,7 @@ Self-hosted Actions runners (where <code>RUNNER_ENVIRONMENT</code> is not <code>
       <ul>
         <li><a href="#network-modes">Network modes</a></li>
         <li><a href="#sandbox-capabilities">Sandbox capabilities</a></li>
+        <li><a href="#web-and-repair-posture">Web and repair posture</a></li>
       </ul>
     </li>
     <li><a href="#host-qualification">Host qualification</a>

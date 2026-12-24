@@ -10,7 +10,7 @@ The CLI validates trusted configuration, syncs taskpack digest lockfiles, and ma
 - [Step 4: Audit closure](#step-4-audit-closure)
 - [Delegated stepping](#delegated-stepping)
 - [Suites and App](#suites-and-app)
-- [Runner and evolution](#runner-and-evolution)
+- [Evolution campaigns](#evolution-campaigns)
 - [Exit codes](#exit-codes)
 
 ## Step 1: Prepare and check
@@ -40,7 +40,7 @@ loopwright resume --config CONFIG --registry REGISTRY --registry-sha256 DIGEST -
 
 - **Local taskpack mode**: `--taskpack` accepts `--mode`, `--baseline-alignment`, `--source-revision`, and `--role-model`. PR publication or PR memory fails closed locally (`TASKPACK_HOST_BINDING_INVALID`).
 - **Exec role plans**: `run` and `resume` admit all-`exec` plans (refusing mixed `exec` + `pi`/`delegated` plans with `CONFIG_SCHEMA`); `step` refuses `exec` plans (`CAPABILITY_UNSUPPORTED`).
-- **Dual-key privileges**: `run`, `resume`, `step next`, and `step submit` accept `--allow-privileged` and `--allow-workflow-writes`; `run` and `step` also accept `--allow-host-mounts <csv>`.
+- **Dual-key privileges**: `run`, `resume`, `step next`, and `step submit` accept `--allow-privileged` and `--allow-workflow-writes`; `run`, `step next`, and `step submit` also accept `--allow-host-mounts <csv>` and `--allow-unisolated-web`.
 - **Diagnostics & decisions**: `--output-format` (`json`, `github-step-summary`, `markdown`, `text`) and `--step-summary-file` emit `RunEval`. Enabled `spec.decisions` wires live adapters with fallback.
 
 ## Step 3: Inspect and recover
@@ -65,7 +65,7 @@ Inspect state, `verifier-receipts.json`, `usage.json`, and `run-eval.json` offli
 loopwright closure --verify-failures --json
 ```
 
-Closure audits the 26-capability matrix and 14-case failure suite, exiting `0` when valid, `3` on unsupported/falsified capability, `4` on failure-matrix failure, and `8` on integrity failure.
+Closure audits the 25-capability matrix and 14-case failure suite, exiting `0` when valid, `3` on unsupported/falsified capability, `4` on failure-matrix failure, and `8` on integrity failure.
 
 | Disposition | Evidence scope | Meaning |
 | --- | --- | --- |
@@ -95,9 +95,10 @@ Validate multi-domain `TaskpackSuite` manifests and resolve GitHub Actions matri
 ```sh
 loopwright suite check --suite .loopwright/suite.yaml --repo . --verify-digests --json
 loopwright suite resolve --suite .loopwright/suite.yaml --repo . --event schedule --schedule nightly --json
+loopwright suite resolve --suite .loopwright/suite.yaml --repo . --event pull_request --event-path event.json --changed-files a.ts,b.ts --json
 ```
 
-`suite resolve` emits `{ include: [...] }` in `--json` mode, exiting `0` for `eligible`/`deferred`/`ignored`, `2` for schema or unknown `--domain` errors, and `3` for blocked probes or branch mismatches.
+`suite resolve` emits `{ include: [...] }` in `--json` mode (and evaluates `outputs.slices` and `handoffs` when `--event-path` and `--changed-files` are supplied), exiting `0` for `eligible`/`deferred`/`ignored`, `2` for schema or unknown `--domain` errors, and `3` for blocked probes or branch mismatches.
 
 ### App daemon
 
@@ -107,34 +108,14 @@ loopwright app-serve --config github-app.yaml --repo . --json
 
 Requires `spec.listen.enabled: true` (exit `2` when disabled or invalid; `130`/`143` on `SIGINT`/`SIGTERM`). See [GitHub App](/loopwright/latest/docs/operations/github-app/index.md).
 
-## Runner and evolution
-
-### Hardware runner
-
-![Hardware relay and outbound worker topology](/loopwright/latest/docs/assets/diagrams/hardware-relay-flow.svg)
-
-<!-- flowchart LR
-  Control["Zone 1: Control Plane (CLI or GitHub Actions, Outbound HTTPS)"] -> DMZ["Zone 2: Relay DMZ (HTTPS Gate, HMAC Auth, Lease Fence, CAS)"] -> Firewall["Cluster Firewall (Zero Inbound Ports)"] -> Worker["Zone 3: Private GPU Cluster (Outbound Pull)"] -> Sandbox["Offline Zero-Network Docker (Stage A Build + Stage B Bench)"] -> Receipt["Signed Verdict Receipt"]
--->
-
-```sh
-loopwright runner relay --config relay.yaml --json
-loopwright runner worker --config worker.yaml --once --json
-```
-
-`runner relay` isolates controller HMAC secrets from worker tokens, enforces `leaseEpoch` fencing, and streams `1 MiB` CAS artifacts so private GPU workers open zero inbound ports. Workers compile Stage A without `held_out_workloads` and execute Stage B read-only with `networkMode: none`.
-
-`loopwright runner inline` and `deviceOwnership: host` are not implemented in this version. The Pod Security Admission `restricted` feasibility probe recorded `namespaces_blocked` because `RuntimeDefault` seccomp denies `clone(CLONE_NEWUSER)`.
-
-Single-host isolated Pod runs use Managed Controller `command.v1` (`direct`) and `adapter: exec` instead; see [Managed Controller in Isolated Host](/loopwright/latest/docs/walkthroughs/managed-controller-in-isolated-host/index.md).
-
-### Evolution campaigns
+## Evolution campaigns
 
 ```sh
 loopwright evolve check --campaign campaign.yaml --repo . --json
 loopwright evolve run --campaign campaign.yaml --state ../campaign-state --repo . --json
 loopwright evolve status --campaign ../campaign-state --json
 loopwright evolve inspect --campaign ../campaign-state --island 0 --json
+loopwright evolve summary --campaign ../campaign-state --out ../summary.md --json
 loopwright evolve resume --campaign ../campaign-state --repo . --json
 loopwright evolve export --campaign ../campaign-state --out ../bundle --format oci-layout --json
 loopwright evolve export --campaign ../campaign-state --snapshot --out ../snapshot --receipt-secret-env RECEIPT_HMAC --json
@@ -142,15 +123,17 @@ loopwright evolve check --bundle ../snapshot --receipt-secret-env RECEIPT_HMAC -
 loopwright evolve import --bundle ../snapshot --state ../fresh-state --receipt-secret-env RECEIPT_HMAC --json
 ```
 
-Keep `--state` strictly outside `--repo` (`EVOLUTION_SCHEMA_INVALID`, exit `2` otherwise). Bundle and snapshot commands verify signed HMAC receipts fail-closed (`EXPORT_UNVERIFIED_FORBIDDEN`, exit `3`), refusing `synthetic_fixture` without `--allow-synthetic-probe` and `host_attested` without `--allow-host-attested`.
+Keep `--state` strictly outside `--repo` (`EVOLUTION_SCHEMA_INVALID`, exit `2` otherwise). Default `evaluationMode: host-execution` leaves `targetCellId` optional; `benchmark-gate` is opt-in (replacing the removed `loopwright runner relay|worker` commands). After `REPAIR_CHAIN_EXHAUSTED`, maintainers can inspect `breakout-request.v1.json` and run `loopwright evolve run` manually.
 
-`evolve export --snapshot`, `evolve check --bundle`, and `evolve import` treat `--receipt-secret-env NAME` as optional when no individual carries a signed receipt and fail closed when any receipt exists or `NAME` is unset. See [Campaign Snapshots](/loopwright/latest/docs/configuration/campaign-snapshots/index.md).
+Bundle and snapshot commands verify signed HMAC receipts fail-closed (`EXPORT_UNVERIFIED_FORBIDDEN`, exit `3`), refusing `synthetic_fixture` without `--allow-synthetic-probe` and `host_attested` without `--allow-host-attested`.
+
+`evolve export --snapshot`, `evolve check --bundle`, and `evolve import` treat `--receipt-secret-env NAME` as optional when no individual carries a signed receipt and fail closed when any receipt exists or `NAME` is unset. See [Campaign Snapshots](/loopwright/latest/docs/configuration/campaign-snapshots/index.md) and [Managed Controller in Isolated Host](/loopwright/latest/docs/walkthroughs/managed-controller-in-isolated-host/index.md).
 
 | Environment variable | Purpose |
 | --- | --- |
-| `LOOPWRIGHT_BENCHMARK_GATE_URL` | Fallback HTTPS or loopback `benchmark-gate.v1` URL for `runner relay` |
-| `LOOPWRIGHT_GATE_SIGNING_SECRET` | Required HMAC secret for benchmark submission and fail-closed `evolve export` |
-| `LOOPWRIGHT_GATE_AUTH_TOKEN` | Optional bearer token bound to `authCredentialRef` on remote relays |
+| `LOOPWRIGHT_BENCHMARK_GATE_URL` | Fallback HTTPS or loopback `benchmark-gate.v1` endpoint URL when `evaluationMode: benchmark-gate` |
+| `LOOPWRIGHT_GATE_SIGNING_SECRET` | Required HMAC secret for `benchmark-gate.v1` submission and fail-closed `evolve export` |
+| `LOOPWRIGHT_GATE_AUTH_TOKEN` | Optional bearer token bound to `authCredentialRef` on remote `benchmark-gate.v1` endpoints |
 | `LOOPWRIGHT_MODELS_JSON` | Optional Pi `models.json` path for custom providers and endpoints |
 
 ## Exit codes

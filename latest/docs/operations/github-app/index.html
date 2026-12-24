@@ -45,16 +45,16 @@
       
   
   <details class="picker version-picker" id="version-picker"
-    data-root="https://docs.gpustack.ai/loopwright/" data-version="0.0"
+    data-root="https://docs.gpustack.ai/loopwright/" data-version="0.1"
     data-release-kind="stable"
     data-home="/loopwright/latest/" data-page="/loopwright/latest/docs/operations/github-app/">
     <summary>
       <svg class="picker-icon" aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Zm-6 0a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Zm8.25-.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z"/></svg>
-      <span class="visually-hidden">Documentation version: </span><span class="picker-value">0.0</span>
+      <span class="visually-hidden">Documentation version: </span><span class="picker-value">0.1</span>
       <svg class="picker-caret" aria-hidden="true" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z"/></svg>
     </summary>
     <div class="picker-panel">
-      <span class="picker-row is-current" aria-current="true">0.0</span>
+      <span class="picker-row is-current" aria-current="true">0.1</span>
       <p class="picker-note">Enable JavaScript to list other versions.</p>
     </div>
   </details>
@@ -434,6 +434,10 @@
 					<td>Read and write</td>
 			</tr>
 			<tr>
+					<td>Actions</td>
+					<td>Read-only (<code>read_actions</code>) or Read and write (<code>dispatch_workflow</code> handoffs)</td>
+			</tr>
+			<tr>
 					<td>Metadata</td>
 					<td>Read-only</td>
 			</tr>
@@ -443,7 +447,7 @@
 			</tr>
 			<tr>
 					<td>Events</td>
-					<td>For <code>app-serve</code>: Issue comment, Pull request review, Release</td>
+					<td>For <code>app-serve</code>: Issue comment, Pull request, Push, Workflow run, Release</td>
 			</tr>
 			<tr>
 					<td>App secrets</td>
@@ -457,13 +461,20 @@
 </table>
 <p>Use <code>actions/create-github-app-token@v1</code> with <code>gpustack/loopwright@main</code> in the <a href="/loopwright/latest/docs/operations/github-action/">consumer workflow</a>
 . Supply the App webhook secret and private key in the trusted daemon environment when <code>app-serve</code> is enabled.</p>
+<h3 id="app-permission-migration">App permission migration</h3>
+<p>Adding <code>Actions: Read-only</code> (required for <code>workflow_run</code> log staging via <code>read_actions</code>) or <code>Actions: Read and write</code> (required for <code>workflow-dispatch</code> suite handoffs via <code>dispatch_workflow</code>) to an existing GitHub App requires an organization or repository owner to review and approve the permission update on every existing installation before tokens gain <code>actions</code> scope.</p>
 <h2 id="admission-and-permissions">Admission and permissions</h2>
 <p><span class="diagram-scroll"><img src="/loopwright/latest/docs/assets/diagrams/slash-command-flow.svg" alt="Authenticated webhook and slash-command intake" decoding="async"></span></p>
 <!-- flowchart LR
   Comment["01 Verify HMAC"] -> Authorize["02 Authorize actor"] -> Enqueue["03 Fence tenant queue"] -> Broker["04 Broker repo token"]
 -->
 <p>Subscribe only to the event types used by your taskpack. Comment commands require authorized actors. The receiver verifies <code>X-Hub-Signature-256</code> over raw request bytes with HMAC-SHA256 and fails closed on mismatches or conflicting delivery IDs.</p>
-<p>Installation tokens are restricted to one repository. The <code>read_only</code> profile grants contents and metadata read; <code>publish_pull_request</code> grants contents and pull requests write plus metadata read.</p>
+<p>Installation tokens are restricted to one repository across four fixed broker profiles:</p>
+<ul>
+<li><strong><code>read_only</code> / <code>publish_pull_request</code></strong>: <code>read_only</code> grants <code>contents: read</code> and <code>metadata: read</code>; <code>publish_pull_request</code> grants <code>contents: write</code>, <code>pull_requests: write</code>, and <code>metadata: read</code>.</li>
+<li><strong><code>read_actions</code> / <code>dispatch_workflow</code></strong>: <code>read_actions</code> grants <code>actions: read</code> and <code>metadata: read</code>; <code>dispatch_workflow</code> grants <code>actions: write</code> and <code>metadata: read</code>.</li>
+<li><strong>Profile isolation</strong>: <code>InstallationTokenBroker</code> rejects combining <code>actions: write</code> with <code>contents: write</code> or <code>pull_requests: write</code> in the same token (<code>TOKEN_SCOPE_VIOLATION</code>).</li>
+</ul>
 <h2 id="githubappconfig">GitHubAppConfig</h2>
 <p>Save the daemon configuration as <code>github-app.yaml</code> (<code>&lt;= 64 KiB</code>):</p>
 <div class="code-block">
@@ -515,6 +526,21 @@
 					<td><code>release</code></td>
 					<td>Published upstream release</td>
 					<td>Enabled via <code>spec.triggers.releasePublished</code></td>
+			</tr>
+			<tr>
+					<td><code>pull_request</code></td>
+					<td>Merged same-repo pull request</td>
+					<td>Matches <code>pull_request.merged</code> in <code>spec.triggers.events</code></td>
+			</tr>
+			<tr>
+					<td><code>push</code></td>
+					<td>Created or updated Git tag</td>
+					<td>Matches <code>tag.pushed</code> (<code>refs/tags/*</code>, ignores <code>deleted: true</code>)</td>
+			</tr>
+			<tr>
+					<td><code>workflow_run</code></td>
+					<td>Completed CI workflow run</td>
+					<td>Matches <code>workflow_run.completed</code> with exact <code>workflowPaths</code></td>
 			</tr>
 			<tr>
 					<td><code>issue_comment</code></td>
@@ -595,7 +621,11 @@
           <nav id="TableOfContents">
   <ul>
     <li><a href="#contents">Contents</a></li>
-    <li><a href="#app-registration">App registration</a></li>
+    <li><a href="#app-registration">App registration</a>
+      <ul>
+        <li><a href="#app-permission-migration">App permission migration</a></li>
+      </ul>
+    </li>
     <li><a href="#admission-and-permissions">Admission and permissions</a></li>
     <li><a href="#githubappconfig">GitHubAppConfig</a></li>
     <li><a href="#control-plane">Control plane</a>

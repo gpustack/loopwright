@@ -45,16 +45,16 @@
       
   
   <details class="picker version-picker" id="version-picker"
-    data-root="https://docs.gpustack.ai/loopwright/" data-version="0.0"
+    data-root="https://docs.gpustack.ai/loopwright/" data-version="0.1"
     data-release-kind="stable"
     data-home="/loopwright/latest/" data-page="/loopwright/latest/docs/configuration/evolution-campaign/">
     <summary>
       <svg class="picker-icon" aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Zm-6 0a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Zm8.25-.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z"/></svg>
-      <span class="visually-hidden">Documentation version: </span><span class="picker-value">0.0</span>
+      <span class="visually-hidden">Documentation version: </span><span class="picker-value">0.1</span>
       <svg class="picker-caret" aria-hidden="true" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z"/></svg>
     </summary>
     <div class="picker-panel">
-      <span class="picker-row is-current" aria-current="true">0.0</span>
+      <span class="picker-row is-current" aria-current="true">0.1</span>
       <p class="picker-note">Enable JavaScript to list other versions.</p>
     </div>
   </details>
@@ -395,7 +395,7 @@
       <article>
         
   <h1 id="evolution-campaign">Evolution Campaign</h1>
-<p><code>EvolutionCampaign</code> (<code>&lt;= 64 KiB</code>) defines a bounded multi-generation search over a repository <code>Taskpack</code>, an isolated <code>campaign.sqlite</code> Pareto archive, and signed <code>evolution-bundle.v1</code> exports. Loopwright binds each candidate to an isolated child <code>LocalRunStore</code> and never lets models self-certify hardware results.</p>
+<p><code>EvolutionCampaign</code> (<code>&lt;= 64 KiB</code>) defines a bounded multi-generation search over a repository <code>Taskpack</code>, an isolated <code>campaign.sqlite</code> Pareto archive, and signed <code>evolution-bundle.v1</code> exports. Loopwright binds each candidate to an isolated child <code>LocalRunStore</code>, defaults <code>evaluationMode</code> to <code>host-execution</code>, and never lets models self-certify results.</p>
 <p>For an end-to-end setup walkthrough, follow <a href="/loopwright/latest/docs/walkthroughs/evolutionary-campaign/">Evolutionary Campaign</a>
 . For <code>TaskContract</code> hardware target cells and threshold rules, see <a href="/loopwright/latest/docs/configuration/task-contract/#hardware-target-cells">Task Contract</a>
 .</p>
@@ -421,6 +421,7 @@
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">flash-decode-sm90a</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">taskpack</span><span class="p">:</span><span class="w"> </span><span class="l">.loopwright/taskpack.yaml</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">evaluationMode</span><span class="p">:</span><span class="w"> </span><span class="l">benchmark-gate</span><span class="w"> </span><span class="c"># Optional</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">targetCellId</span><span class="p">:</span><span class="w"> </span><span class="l">cuda-h100-whole</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">tracks</span><span class="p">:</span><span class="w"> </span><span class="c"># Optional</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="l">triton</span><span class="w">
@@ -494,7 +495,7 @@
 <h2 id="stages-and-population">Stages and population</h2>
 <p>Campaigns optimize either one target workload (<code>single-target</code>) or bucket-specialized kernels merged into a verified dispatcher (<code>specialist-then-portfolio</code>):</p>
 <ul>
-<li><strong>Taskpack &amp; cell binding</strong>: <code>spec.taskpack</code> must point to a repository taskpack whose <code>target.matrix</code> declares <code>spec.targetCellId</code>.</li>
+<li><strong>Taskpack &amp; evaluation mode</strong>: <code>spec.taskpack</code> points to a repository taskpack. Default <code>evaluationMode: host-execution</code> evaluates candidates locally with <code>spec.targetCellId</code> optional, whereas opt-in <code>evaluationMode: benchmark-gate</code> requires a hardware <code>spec.targetCellId</code> and <code>benchmark-gate.v1</code> externalGate (replacing the removed pre-1.0 <code>@loopwright/hardware-runner</code> and <code>loopwright runner relay|worker</code> commands).</li>
 <li><strong>Holdout isolation</strong>: In <code>specialist-then-portfolio</code>, <code>portfolioHeldOutWorkloadId</code> must differ from every specialist <code>heldOutWorkloadId</code> and never enters specialist prompts.</li>
 <li><strong>Ring-topology islands</strong>: <code>1..16</code> islands maintain independent MAP-Elites archives and migrate rank-1 elites clockwise every <code>migrationIntervalGenerations</code>.</li>
 <li><strong>Niche projection</strong>: <code>1..4</code> <code>nicheAxes[]</code> (<code>enum</code> or <code>numeric_bins</code>) map observed metrics or hardware diagnostics into discrete cells.</li>
@@ -557,11 +558,11 @@
       <ul class="related-pages"><li><a href="/loopwright/latest/docs/walkthroughs/evolutionary-campaign/">Evolutionary Campaign</a>
  (end-to-end setup and <code>loopwright evolve</code> walkthrough)</li><li><a href="/loopwright/latest/docs/configuration/task-contract/#hardware-target-cells">Task Contract</a>
  (hardware target cells, thresholds, and provenance)</li><li><a href="/loopwright/latest/docs/operations/cli/#evolution-campaigns">CLI</a>
- (<code>runner</code> and <code>evolve</code> subcommands)</li></ul>
+ (<code>evolve</code> subcommands and exit codes)</li></ul>
     </section><section class="next-page">
         <h2>Next</h2>
         <div><a href="/loopwright/latest/docs/walkthroughs/evolutionary-campaign/">Evolutionary Campaign</a>
- — mark <code>EVOLVE-BLOCK</code> spans, run a hardware relay, and export signed bundles.</div>
+ — mark <code>EVOLVE-BLOCK</code> spans, configure an evaluator, and export signed bundles.</div>
       </section></nav>
 
       </article>

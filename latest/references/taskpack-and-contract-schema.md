@@ -7,6 +7,8 @@ Machine-readable field, bound, enum, and schema dictionary for `Taskpack`, `Task
 ## Contents
 
 - [Taskpack bounds](#taskpack-bounds)
+- [Web and extraction](#web-and-extraction)
+- [Triggers, slices, and repair](#triggers-slices-and-repair)
 - [Verifiers and mounts](#verifiers-and-mounts)
 - [TaskpackSuite bounds](#taskpacksuite-bounds)
 - [TaskContract bounds](#taskcontract-bounds)
@@ -20,7 +22,7 @@ Machine-readable field, bound, enum, and schema dictionary for `Taskpack`, `Task
 
 `spec.execution` enforces dual-key host authority. Under `mode: strict`, enabling any privileged capability requires `allow-privileged-execution: 'true'` (`--allow-privileged`).
 
-`allowWorkflowWrites: true` independently requires `allow-workflow-writes: 'true'` (`--allow-workflow-writes`), and `command.v1` `parameters.mounts[]` requires privileged authority plus an explicit `allow-host-mounts` entry per `source`. Multi-tenant webhook runs refuse self-granted privileges (`TASKPACK_HOST_BINDING_INVALID` / `TASKPACK_SCOPE_VIOLATION`).
+`allowWorkflowWrites: true` independently requires `allow-workflow-writes: 'true'` (`--allow-workflow-writes`), `allowUnisolatedWeb: true` requires both `allow-privileged-execution: 'true'` (`--allow-privileged`) and `allow-unisolated-web: 'true'` (`--allow-unisolated-web`), and `command.v1` `parameters.mounts[]` requires privileged authority plus an explicit `allow-host-mounts` entry per `source`. Multi-tenant webhook runs refuse self-granted privileges (`TASKPACK_HOST_BINDING_INVALID` / `TASKPACK_SCOPE_VIOLATION`).
 
 | Field path | Strict / privileged | Runtime scope |
 | --- | --- | --- |
@@ -31,6 +33,7 @@ Machine-readable field, bound, enum, and schema dictionary for `Taskpack`, `Task
 | `capabilities.allowCheckNetwork` | `false` / `true` | Grants outbound network for `command.v1` checks; avoids nested macOS Seatbelt `EPERM` |
 | `capabilities.allowWorkflowWrites` | `false` / `false` | Dual-key unlock permitting agent edits under `.github/workflows/**` on GitHub policy runs |
 | `capabilities.allowAgentNetwork` | `false` / `false` | Governs `resolveEffectiveTaskpackSandboxPolicy`; turnkey `agent-pi` `bash` stays offline-isolated |
+| `capabilities.allowUnisolatedWeb` | `false` / `false` | Dual-key unlock for `spec.web` or `workflow_run` repair on sandboxes lacking `networkIsolation` |
 | `digests.pinDigests` / `lockfile` | `false` / `<controlRoot>/digests.lock.json` | Runtime SHA-256 digests freeze runs when `false`; `true` enforces lockfile parity |
 
 ### Manifest fields and limits
@@ -44,20 +47,22 @@ Machine-readable field, bound, enum, and schema dictionary for `Taskpack`, `Task
 | `spec.preflight` | No | `{ script, timeoutSeconds: 1..3600, env? }` | Runs post-auth, pre-compilation; writes JSON to `$LOOPWRIGHT_PREFLIGHT_OUT`, uses `$LOOPWRIGHT_STAGING_DIR` |
 | `spec.scope.writable` / `protected` | No | `1..128` / `0..128` patterns | Explicit `dir/**`, exact paths, or single-segment `*`/`?` globs; protected overrides writable |
 | `spec.instructions` / `skills` | No | `1..16` paths or `{ path, when }` (`<= 256 KiB` total) | Pre-hashed at compile time under `discovery: 'disabled'`; conflicting `when` fails `TASKPACK_MANIFEST_INVALID` |
-| `spec.upstreams[]` | No | `github-release`, `git-tag`, `git-commit`, `http-json`, `custom-table` | `watchedPaths` (`0..64`), `allowPrerelease`, `http-json` `versionPath` + `monotonicSemver` (default `true`) |
+| `spec.upstreams[]` | No | `0..32` discriminated items | `github-release`, `git-tag`, `git-commit`, `http-json`, `custom-table`, `git-file`, `http-page` |
 | `spec.upstreamGroups[]` | No | `{ id, policy: 'lockstep' \| 'independent', members }` | `lockstep` marks whole group `'held_back'` atomically on mismatch or unavailability |
 | `spec.proposal` / `submission` | No | `.yaml`/`.yml`/`.json` / `.json` writable paths | `proposal`: `{ path, requiredFields, schemaVersion }`; `submission`: `{ path, required? }` |
 | `spec.roles[]` | No | `1..16` roles (`task \| review`) | `tools`: `read \| write \| edit \| bash \| delete`; review defaults `tools: ['read']`, `mcpServers: []` |
 | `spec.steps[]` | No | `1..16` acyclic nodes (`agent \| check \| compact`) | Supports `dependsOn`, `handoffs` (`1..16`), `onRework: { rejectTo, maxReworks: 1..8 }` |
 | `spec.models[]` | No | `1..8` items (default `zai` / `glm-5.3` / `high`) | `provider` (`1..64`), `id` (`1..128`), `thinking` (`off..max`), `api`, `apiKeyEnv`, `baseUrl`, `cost`, `compat` |
-| `spec.mcp.servers[]` | No | `0..16` (`stdio` or `http`, `timeoutSeconds: 1..600`) | `stdio`: `command`, `args`, `env`, `envFrom`, `readOnly`; `http`: `url`, `headers`, `headersFrom`, `bearerTokenEnv`, `includeTools` |
+| `spec.mcp.servers[]` | No | `0..16` (`stdio` or `http`, `timeoutSeconds: 1..600`) | Rejects reserved IDs `'workspace'` and `'web'`; `stdio` (`command`, `envFrom`), `http` (`url`, `bearerTokenEnv`) |
+| `spec.web` | No | `{ fetch?, search? }` | Opt-in reserved `'web'` in-process MCP server (`mcp__web__fetch` and `mcp__web__search`) |
 | `spec.limits` | No | Action `with:` > `spec.limits` > `LOOPWRIGHT_*` | `wallTimeSeconds: 60..21600`, `totalTokens: 1000..1e9`, `maxOutputTokens: 256..262144`, `maxModelCalls: 1..1024`, `maxAttempts: 1..16` |
 | `spec.limits.overlay` | No | `maxFiles: 1..16384`, `maxBytes: 1024..17179869184` | Default `128` files / `4 MiB`, up to `16,384` files / `16 GiB` via `1 MiB` CAS streaming |
 | `spec.limits.maxTurns` / `maxRepairTurns` | No | Integer (`1..1024`) | Per-dispatch turn caps; `LOOPWRIGHT_MAX_TURNS` / `LOOPWRIGHT_MAX_REPAIR_TURNS` override at runtime |
 | `spec.baselineAlignment` | No | `{ policy, maxConflictFiles: 1..64, maxConflictBytes: 1024..262144 }` | `policy`: `'off' \| 'fail-fast' \| 'extract-context'`; defaults `16` files / `65536` bytes |
 | `spec.memory` | No | `directory`, `apply`, `onNoModelBudget`, GC fields | `ttlDays: 15`, `maxEntries: 128`, `maxPromptEntries: 32`, `checkCodeFingerprint: false`, `checkUpstreamVersions: false`, `publishOnFailure: false`, `skipCi: true` |
-| `spec.output` | No | `{ formats?: ('json'\|'github-step-summary'\|'markdown'\|'text')[] }` | Default output formats emitted by GitHub Action and local CLI runs |
-| `spec.publication` / `triggers` | No | Optional in local mode; enforced on GitHub | `mode: 'pull_request' \| 'disabled'`; `commentCommands: ['retry', 'revise', 'status']`, `commentPrefixes: ['/loopwright']` |
+| `spec.output` / `spec.outputs` | No | `{ formats? }` / `{ slices? }` | Output formats plus deterministic `outputs.slices` (`path-map` or protected `script`) |
+| `spec.publication` / `triggers` | No | Optional in local mode; enforced on GitHub | `mode: 'pull_request' \| 'disabled'`; `triggers.events[]` plus `commentCommands` / `commentPrefixes` |
+| `spec.repairChain` | No | `{ enabled, maxRepairIterations, ... }` | Host-derived bounded `workflow_run` repair (`maxRepairIterations: 1..5`, `maxRepairPrsPer24h: 1..20`) |
 
 ### Preflight staged resources
 
@@ -65,6 +70,120 @@ Machine-readable field, bound, enum, and schema dictionary for `Taskpack`, `Task
 - **Workspace mount (`mount: 'workspace'`)**: Default for `document` (`<= 128 MiB` per file, `<= 256 MiB` total); projects read-only files via single-descriptor `1 MiB` streaming (`O_NOFOLLOW`, `nlink === 1`) into workspace and `exposeToChecks: true` (`$LOOPWRIGHT_STAGED_DIR`) trees without prompt decoding.
 - **Single-link files**: Pack directories such as `npm-cache` into a `.tgz` archive; multi-link files and symlinks fail closed.
 - **Allowlisted `spec.vars` targets**: `${VAR}` expands in `goal.*`, `publication.titleTemplate`/`bodyTemplate`, `roles[].prompt`, `preflight.env[]`, and `localChecks[].parameters` (`args[]`, `env`, `startMarker`, `endMarker`, `allowedPointers[]`).
+
+## Web and extraction
+
+### Document and web upstreams
+
+`git-file` and `http-page` store host-owned canonical token snapshots under protected `<controlRoot>/observed/<id>.json` (`<controlRoot>/observed` is always protected):
+
+| Kind | Fields | Guardrails |
+| --- | --- | --- |
+| `git-file` | `source` (`owner/repo`), `ref?`, `filePath` (`<= 512`), `extract?` | Rejects `symlink`/`submodule`; records commit + blob SHA; single-repo token scope |
+| `http-page` | `source` (`https://...`), `extract` (required) | Rejects `monotonicSemver`, `versionPath`, `ref`, `filePath`; SSRF DNS pinning |
+
+### Reusable extract contract
+
+`extract` normalizes content into `<= 64` sorted unique tokens (`<= 256` UTF-8 bytes/item; configurable via `maxTokens: 1..64` and `maxTokenBytes: 16..256`) plus `sha256:<64hex>`. `extract.selector` is rejected; use `afterHeading`, `headerContains`, and `columns` (`1..32` names or `0..127` indices).
+
+| Extract mode | Parameters | Behavior |
+| --- | --- | --- |
+| `raw` / `html-text` | `maxTokens?`, `maxTokenBytes?` | Normalizes plain lines or strips HTML chrome (`script`, `style`, `svg`, `nav`, `footer`) |
+| `section` | `heading`, `includeSubheadings?` | Fence-aware Markdown or HTML heading section extraction |
+| `markdown-table` / `html-table` | `afterHeading?`, `headerContains?`, `columns?` | `html-table` strips noise before parsing and promotes row-0 `<td>` when `<thead>`/`<th>` absent |
+| `regex-all` | `pattern`, `flags?`, `group?` (`0..16`), `timeoutMs?` (`10..2000`) | Rejects nested quantifiers, backreferences, and lookarounds; runs in `worker_threads` (`250 ms` default) |
+| `rss-atom` | `maxTokens?`, `maxTokenBytes?` | Extracts `<= 256` RSS `<item>` or Atom `<entry>` title, ID, and alternate link |
+
+### SSRF connection pinning
+
+`fetchGuardedHttps` (`@loopwright/agent-pi/web`) pins resolved IPs inside `node:https.request({ lookup })` across every hop (`<= 3` manual redirects, `<= 2 MiB` wire and `zlib` decompressed limit, UTF-8/GBK/GB2312 `TextDecoder` only, `HTTP(S)_PROXY` + `NODE_USE_ENV_PROXY` fail-closed), stripping `Authorization` on cross-origin redirects.
+
+- **Blocked IPv4 CIDRs**: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4`, `255.255.255.255/32`.
+- **Blocked IPv6 CIDRs**: `::/128`, `::1/128`, `::ffff:0:0/96`, `64:ff9b::/96`, `64:ff9b:1::/48`, `2001::/32`, `2002::/16`, `fc00::/7`, `fe80::/10`, `ff00::/8`.
+
+### Web tools (`spec.web`)
+
+Enabling `spec.web` registers the reserved in-process MCP server `'web'` (`mcp__web__fetch` and `mcp__web__search`). Declaring `'web'` in `spec.mcp.servers` fails; `purpose: review` excludes `'web'` unless listed in `role.mcpServers`; disabled calls fail closed with `TOOL_DENIED`; `maxCallsPerRun` persists across resume receipts; outputs scrub secrets, strip `GUIDANCE_SENTINEL`, and wrap bodies in per-call random-nonce `<untrusted_web_content>` tags.
+
+| Field path | Bounds and defaults | Rules |
+| --- | --- | --- |
+| `web.fetch.enabled` | Boolean (`false` default) | Requires `networkIsolation` backend unless dual-key `allowUnisolatedWeb` unlocked |
+| `web.fetch.allowedDomains` | Non-empty ASCII DNS or `*.domain` list | Normalizes punycode; `*.example.com` matches subdomains only; rejects `*`, `*.com`, IP literals |
+| `web.fetch.maxBytes` / `maxCallsPerRun` | `1024..2097152` (`262144`) / `1..128` (`16`) | Enforced per run across resume and recovery receipts; `timeoutSeconds: 1..60` (`15`) |
+| `web.search.provider` / `endpointUrl` | `'custom-http'` / credential-free `https://` | Generic HTTP contract without vendor wire enums |
+| `web.search.method` / `queryParam` | `'GET' \| 'POST'` (`'GET'`) / `'q'` | `bodyTemplate` supports `{{query}}` and `{{maxResults}}` placeholders (`<= 32` keys) |
+| `web.search.resultPointer` / `authHeader` | RFC 6901 pointer / `'Authorization'` | Blocks hop-by-hop headers (`host`, `content-length`, `connection`, etc.) |
+| `web.search.apiKeyEnv` | `[A-Z][A-Z0-9_]*` (`<= 64` chars) | Blocks `GH_TOKEN`, `GITHUB_TOKEN`, `AWS_*`, `LOOPWRIGHT_*`, `INPUT_*`, `GITHUB_APP_*`, `ACTIONS_*`, `RUNNER_*`, `GIT_*`, `LD_*`, `DYLD_*`, Pi/decision/gate envs |
+| `web.search.allowedDomains` / `maxResults` | Domain list / `1..20` (`5`) | `maxCallsPerRun: 1..64` (`8`); `timeoutSeconds: 1..60` (`15`) |
+
+Search preset examples using `provider: custom-http` (`TAVILY_API_KEY`, `BRAVE_SEARCH_API_KEY`, or `EXA_API_KEY`):
+
+```yaml
+apiVersion: loopwright.dev/v1alpha1
+kind: Taskpack
+metadata:
+  name: web-search-presets
+spec:
+  goal:
+    candidate: Verify release notes via opt-in fetch and search tools.
+    noChange: Confirm no upstream change and settle cleanly.
+  upstreams: []
+  verification:
+    localChecks: []
+    externalGates: []
+  web:
+    fetch:
+      enabled: true
+      allowedDomains:
+        - docs.example.com
+        - "*.github.io"
+    search:
+      enabled: true
+      provider: custom-http
+      endpointUrl: https://api.tavily.com/search
+      method: POST
+      apiKeyEnv: TAVILY_API_KEY
+      authHeader: Authorization
+      bodyTemplate:
+        query: "{{query}}"
+        max_results: "{{maxResults}}"
+      resultPointer: /results
+      maxResults: 5
+```
+
+- **Brave preset**: Set `endpointUrl: https://api.search.brave.com/res/v1/web/search`, `method: GET`, `queryParam: q`, `apiKeyEnv: BRAVE_SEARCH_API_KEY`, `authHeader: X-Subscription-Token`, and `resultPointer: /web/results`.
+- **Exa preset**: Set `endpointUrl: https://api.exa.ai/search`, `method: POST`, `apiKeyEnv: EXA_API_KEY`, `authHeader: x-api-key`, `bodyTemplate` with `query` and `numResults`, and `resultPointer: /results`.
+
+## Triggers, slices, and repair
+
+### Event triggers
+
+`spec.triggers.events[]` (`0..16` matchers, `1..32` items per filter) composes with legacy boolean trigger flags:
+
+| Matcher `on` | Matcher filters | Admission rules |
+| --- | --- | --- |
+| `pull_request.merged` | Optional (`baseBranches`, `headBranchPrefixes`, `titlePrefixes`, `labels`, `paths`) | Requires `merged: true` and same-repo head; uses `merge_commit_sha`; fails closed if changed files `> 3000` |
+| `tag.pushed` | `tagPrefixes` (`1..32`) | Matches `refs/tags/*` on `push`; ignores `deleted: true` |
+| `workflow_run.completed` | `workflowPaths` (`1..32` `.github/workflows/*.yml\|yaml`) | Requires `action: completed`, same-repo `head_repository`, `events` (default `push`, `workflow_dispatch`, `schedule`), `conclusions` (default `failure`) |
+
+### Slice outputs
+
+- **`kind: path-map`**: Evaluates `1..64` ordered `{ match, slice }` rules against changed files (`1..32` patterns/rule).
+- **`kind: script`**: Runs a `scope.protected` and `digests.lock.json`-pinned script (`timeoutSeconds: 1..300`, default `30`) with zero tokens in `env` and `<= 64 KiB` stdout JSON (`[...]` or `{ slices: [...] }`).
+- **Slice invariants**: Keys (`1..16`/entry) and values must match `^[a-z0-9][a-z0-9._-]{0,63}$`, deduplicated to `<= 256` entries.
+
+### Host-derived repair
+
+| Field path | Default and bounds | Behavior |
+| --- | --- | --- |
+| `repairChain.enabled` | Required boolean | Activates bounded `workflow_run.completed` repair intake |
+| `repairChain.maxRepairIterations` | `3` (`1..5` ceiling) | Maximum repair attempts per chain before `REPAIR_CHAIN_EXHAUSTED` |
+| `repairChain.maxRepairPrsPer24h` | `6` (`1..20` ceiling) | Rolling 24h repository/workflow cap checked against GitHub PR history |
+| `repairChain.branchPrefix` | `'loopwright/repair/'` | Slash-terminated branch prefix (`2..64` chars) for host branch `<prefix><chainId>/<attempt>` |
+| `repairChain.requireDisplayTitleChain` | `true` | Requires downstream `run-name` / `display_title` to match chain identity |
+| `repairChain.emitBreakoutArtifact` | `true` | Emits read-only `breakout-request.v1.json` outside repo on `REPAIR_CHAIN_EXHAUSTED` |
+
+- **Tamper-proof chain authority**: Host computes `chainId = sha256(repository + '\0' + rootMergeCommitSha + '\0' + workflowPath).slice(0, 16)`, walks PRs and verified `Loopwright-*` commit trailers, rejects agent-written chain fields in `proposal.json`, supersedes open repair PRs on rerun success, and requires `networkIsolation` (`networkMode != allow-outbound`) unless dual-key `allowUnisolatedWeb` is unlocked.
 
 ## Verifiers and mounts
 
@@ -95,8 +214,10 @@ Machine-readable field, bound, enum, and schema dictionary for `Taskpack`, `Task
 | `spec.domains[]` | Yes | `1..32` items | `{ id, taskpack, enabled?, schedules?, stage?, matrix? }` |
 | `spec.stages[]` | No | `0..16` acyclic nodes | `{ id, dependsOn?, readiness? }` |
 | `readiness[]` | No | `github-release`, `http-json`, `git-tag`, `git-commit` | Optional `versionFrom: { domain, path, jsonPointer }` reading `<= 1 MiB` blobs from `baseRevision` |
+| `spec.handoffs[]` | No | `0..16` items (`on: pull_request.merged`) | `{ id, on, domain, mode, workflow?, ref?, staticInputs?, chainInputName? }` |
 
 - **Suite protection & prefix disjointness**: Action (`suite-path`) and App (`suitePath`) runs enforce the suite-wide protected union across `.loopwright/suite.yaml` and peer control paths (`<= 128` patterns). Domains targeting the same `targetBranch` require pairwise prefix-disjoint `headBranchPrefix` values (`TASKPACK_MANIFEST_INVALID` on collision).
+- **Post-merge handoffs**: `matrix-output` emits `handoff-matrix` (`{ include: [...] }`); `workflow-dispatch` mints a `dispatch_workflow` token (`actions: write`, `metadata: read`, never combined with `contents: write`), passes `chainInputName` (`loopwright_chain` default) paired with downstream `run-name` / `display_title`, and preserves `unknown` on timeout/5xx without silent retry.
 
 ## TaskContract bounds
 
@@ -149,7 +270,9 @@ Strict `contractSchema` validation (`<= 1 MiB` input) requires `apiVersion`, `ki
 
 | Field path | Required | Bounds and defaults | Behavior |
 | --- | --- | --- | --- |
-| `spec.taskpack` / `spec.targetCellId` | Yes | Repo path / ID (`1..64`) | Taskpack and matching `target.matrix` hardware cell |
+| `spec.taskpack` | Yes | Repo path (`1..512` chars) | Target repository `Taskpack` manifest |
+| `spec.evaluationMode` | No | `'host-execution'` \| `'benchmark-gate'` | Defaults to `host-execution`; `benchmark-gate` requires hardware `targetCellId` (pre-1.0 `@loopwright/hardware-runner` and `loopwright runner relay\|worker` removed) |
+| `spec.targetCellId` | Conditional | Slug (`1..64` chars) | Optional under `host-execution`; required under `benchmark-gate` matching `target.matrix` |
 | `spec.heldOutWorkloadId` / `spec.tracks` | No | ID (`1..64`) / `1..32` unique IDs | Single-target workload override and implementation tracks |
 | `spec.stages.mode` | No | `single-target` (default) \| `specialist-then-portfolio` | Requires `specialistBuckets` (`1..64`) + distinct `portfolioHeldOutWorkloadId` in portfolio mode |
 | `spec.population.*` | Yes | `islands: 1..16`, `migrationIntervalGenerations: 1..1024`, `maxMigrationElites: 0..16`, `nicheAxes: 1..4` | `enum` (`1..32` values) or `numeric_bins` (`2..32` sorted edges), optional `field` |

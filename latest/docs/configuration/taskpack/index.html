@@ -45,16 +45,16 @@
       
   
   <details class="picker version-picker" id="version-picker"
-    data-root="https://docs.gpustack.ai/loopwright/" data-version="0.0"
+    data-root="https://docs.gpustack.ai/loopwright/" data-version="0.1"
     data-release-kind="stable"
     data-home="/loopwright/latest/" data-page="/loopwright/latest/docs/configuration/taskpack/">
     <summary>
       <svg class="picker-icon" aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Zm-6 0a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Zm8.25-.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z"/></svg>
-      <span class="visually-hidden">Documentation version: </span><span class="picker-value">0.0</span>
+      <span class="visually-hidden">Documentation version: </span><span class="picker-value">0.1</span>
       <svg class="picker-caret" aria-hidden="true" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z"/></svg>
     </summary>
     <div class="picker-panel">
-      <span class="picker-row is-current" aria-current="true">0.0</span>
+      <span class="picker-row is-current" aria-current="true">0.1</span>
       <p class="picker-note">Enable JavaScript to list other versions.</p>
     </div>
   </details>
@@ -597,12 +597,13 @@
 <h2 id="execution-and-scope">Execution and scope</h2>
 <p><code>spec.execution</code> enforces dual-key host authority. Under <code>mode: strict</code>, enabling privileged capabilities (<code>allowHostEnv</code>, <code>allowHostPath</code>, <code>mountReadOnlyGit</code>, <code>allowCheckNetwork</code>, <code>allowAgentNetwork</code>) requires <code>allow-privileged-execution: 'true'</code> (<code>--allow-privileged</code>).</p>
 <ul>
-<li><strong>Workflow &amp; mount unlocks</strong>: <code>allowWorkflowWrites</code> requires <code>--allow-workflow-writes</code>; <code>command.v1</code> <code>mounts[]</code> requires privileged authority plus <code>--allow-host-mounts</code>.</li>
+<li><strong>Workflow &amp; web unlocks</strong>: <code>allowWorkflowWrites</code> requires <code>--allow-workflow-writes</code>; <code>allowUnisolatedWeb</code> requires <code>--allow-privileged</code> plus <code>--allow-unisolated-web</code> (<code>allow-unisolated-web: 'true'</code>); <code>command.v1</code> <code>mounts[]</code> requires privileged authority plus <code>--allow-host-mounts</code>.</li>
 <li><strong>Static interpolation (<code>spec.vars</code>)</strong>: Replaces <code>${VAR}</code> in allowlisted fields only; undeclared or secret <code>${...}</code> expressions fail (<code>TASKPACK_UNTRUSTED_INTERPOLATION</code>).</li>
 <li><strong>Explicit path globs</strong>: Write <code>dir/**</code> for recursive directories and exact paths or <code>*</code>/<code>?</code> globs for files; <code>protected</code> always wins over <code>writable</code>.</li>
+<li><strong>Observed snapshots</strong>: Host-owned <code>git-file</code> and <code>http-page</code> token snapshots live under protected <code>&lt;controlRoot&gt;/observed/&lt;id&gt;.json</code>.</li>
 <li><strong>Conditional instructions</strong>: <code>instructions</code> and <code>skills</code> accept <code>{ path, when }</code> predicates (see <a href="/loopwright/latest/docs/configuration/task-contract/#conditional-activation-rules">Task Contract</a>
 ) pre-hashed under <code>discovery: 'disabled'</code>.</li>
-<li><strong>Policy profiles</strong>: Local runs protect <code>.git</code>, <code>&lt;controlRoot&gt;</code>, and <code>digests.lock.json</code>; GitHub runs also protect <code>.github</code>.</li>
+<li><strong>Policy profiles</strong>: Local runs protect <code>.git</code>, <code>&lt;controlRoot&gt;</code>, <code>&lt;controlRoot&gt;/observed</code>, and <code>digests.lock.json</code>; GitHub runs also protect <code>.github</code>.</li>
 </ul>
 <h2 id="preflight-and-upstreams">Preflight and upstreams</h2>
 <p><code>spec.preflight</code> runs once on the host after actor authorization and <code>SecretScrubber</code> setup, writing <code>{ disposition, upstreams, stagedResources }</code> JSON to <code>$LOOPWRIGHT_PREFLIGHT_OUT</code>.</p>
@@ -630,9 +631,19 @@
 					<td><code>watchedPaths</code> (<code>0..64</code>) feeds intake context</td>
 			</tr>
 			<tr>
+					<td><code>git-file</code></td>
+					<td>Repository file via GitHub Contents API</td>
+					<td>Requires <code>filePath</code>; optional <code>ref</code> and <code>extract</code>; rejects symlinks and submodules</td>
+			</tr>
+			<tr>
 					<td><code>http-json</code></td>
 					<td>JSON catalogs and registries</td>
 					<td><code>versionPath</code> + <code>monotonicSemver</code> (default <code>true</code>)</td>
+			</tr>
+			<tr>
+					<td><code>http-page</code></td>
+					<td>HTTPS web page or feed</td>
+					<td>Mandatory <code>extract</code>; <code>monotonicSemver</code> forbidden; connection-time DNS pinning</td>
 			</tr>
 			<tr>
 					<td><code>custom-table</code></td>
@@ -641,6 +652,21 @@
 			</tr>
 	</tbody>
 </table>
+<h3 id="upstream-extraction">Upstream extraction</h3>
+<p><code>git-file</code> (optional) and <code>http-page</code> (mandatory) accept a reusable <code>extract</code> block that normalizes content into <code>&lt;= 64</code> sorted tokens (<code>&lt;= 256</code> bytes each) and a <code>sha256</code> fingerprint stored in protected <code>&lt;controlRoot&gt;/observed/&lt;id&gt;.json</code>.</p>
+<ul>
+<li><strong>Modes</strong>: <code>raw</code>, <code>section</code> (<code>heading</code>, <code>includeSubheadings</code>), <code>markdown-table</code>, <code>html-text</code>, <code>html-table</code> (<code>afterHeading</code>, <code>headerContains</code>, <code>columns</code>), <code>rss-atom</code>, and <code>regex-all</code> (safe-subset regex run in a timed worker thread).</li>
+<li><strong>HTML &amp; SSRF safety</strong>: <code>html-table</code> strips scripts, styles, SVGs, nav, footers, comments, and volatile attributes, and promotes row-0 <code>&lt;td&gt;</code> cells when <code>&lt;thead&gt;</code>/<code>&lt;th&gt;</code> are absent; <code>http-page</code> pins DNS at connection time (<code>https.request</code> <code>lookup</code>) against private, loopback, CGNAT, and metadata CIDRs.</li>
+</ul>
+<h3 id="web-tools">Web tools</h3>
+<p>Optional <code>spec.web</code> (disabled by default) exposes the reserved in-process MCP server <code>web</code> (<code>mcp__web__fetch</code> and <code>mcp__web__search</code>):</p>
+<ul>
+<li><strong><code>spec.web.fetch</code></strong>: Requires ASCII DNS <code>allowedDomains</code> (subdomains <code>*.example.com</code> or exact hosts; rejects <code>*</code>, <code>*.com</code>, and IP literals) plus optional <code>maxBytes</code>, <code>maxCallsPerRun</code>, and <code>timeoutSeconds</code>.</li>
+<li><strong><code>spec.web.search</code></strong>: Uses <code>provider: custom-http</code> with <code>endpointUrl</code>, <code>resultPointer</code> (RFC 6901), <code>method</code>, <code>queryParam</code> or <code>bodyTemplate</code>, <code>authHeader</code>, <code>apiKeyEnv</code>, and optional <code>allowedDomains</code>.</li>
+<li><strong>Security boundaries</strong>: Declaring server ID <code>web</code> in <code>spec.mcp.servers</code> fails; <code>purpose: review</code> excludes <code>web</code> by default; <code>apiKeyEnv</code> blocks reserved, provider, decision, and host credential names; responses scrub secrets and wrap text in random-nonce delimiters.</li>
+<li><strong>Sandbox posture</strong>: Enabling <code>spec.web</code> requires <code>networkIsolation</code> (<code>macos-seatbelt</code>, <code>linux-bwrap</code>, <code>linux-landlock</code>, or <code>docker</code>) unless dual-key <code>allowUnisolatedWeb</code> is unlocked (see <a href="/loopwright/latest/docs/configuration/sandbox-backends/#web-and-repair-posture">Sandbox Backends</a>
+).</li>
+</ul>
 <h2 id="roles-and-steps">Roles and steps</h2>
 <ul>
 <li><strong><code>spec.roles[]</code></strong>: Declares <code>1..16</code> roles (<code>task</code> or <code>review</code>) with <code>provider</code>, <code>model</code>, <code>tools</code>, <code>instructions</code>, <code>skills</code>, <code>mcpServers</code>, and fallback <code>models</code>. Review roles default <code>tools</code> to <code>['read']</code> and <code>mcpServers</code> to <code>[]</code>.</li>
@@ -697,6 +723,12 @@
 ) and <code>spec.decisions</code> (<a href="/loopwright/latest/docs/configuration/decision-routing/">Decision Routing</a>
 ).</li>
 </ul>
+<h3 id="triggers-slices-and-repair">Triggers, slices, and repair</h3>
+<ul>
+<li><strong><code>spec.triggers.events[]</code></strong>: Composable matchers for <code>pull_request.merged</code> (same-repo PRs, <code>merge_commit_sha</code>, <code>&lt;= 3000</code> changed files), <code>tag.pushed</code> (<code>refs/tags/*</code>, ignoring <code>deleted: true</code>), and <code>workflow_run.completed</code> (exact <code>.github/workflows/*.yml|yaml</code> <code>workflowPaths</code>, same-repo <code>head_repository</code>, default non-fork events).</li>
+<li><strong><code>spec.outputs.slices</code></strong>: Emits deterministic matrix slices (<code>&lt;= 256</code> deduplicated entries, <code>^[a-z0-9][a-z0-9._-]{0,63}$</code>) via <code>kind: path-map</code> rules or a protected, <code>digests.lock.json</code>-pinned <code>kind: script</code> running with zero tokens in <code>env</code>.</li>
+<li><strong><code>spec.repairChain</code></strong>: Enables bounded <code>workflow_run</code> failure repair (<code>maxRepairIterations &lt;= 5</code>, <code>maxRepairPrsPer24h &lt;= 20</code>, <code>branchPrefix</code>, <code>requireDisplayTitleChain</code>, <code>emitBreakoutArtifact</code>). Host derives <code>&lt;branchPrefix&gt;&lt;chainId&gt;/&lt;attempt&gt;</code> and <code>Loopwright-*</code> trailers, rejects agent-written chain fields in <code>proposal.json</code>, supersedes open PRs on rerun success, and emits <code>breakout-request.v1.json</code> on exhaustion. Requires <code>networkIsolation</code> unless dual-key <code>allowUnisolatedWeb</code> is unlocked.</li>
+</ul>
 <h2 id="taskpacksuite">TaskpackSuite</h2>
 <p><code>TaskpackSuite</code> (default <code>.loopwright/suite.yaml</code>, <code>&lt;= 64 KiB</code>) coordinates <code>1..32</code> domain <code>Taskpack</code>s and <code>0..16</code> acyclic promotion stages with zero suite state in Git:</p>
 <div class="code-block">
@@ -733,6 +765,7 @@
 <li><strong>Suite protection</strong>: Action (<code>suite-path</code>) and App (<code>suitePath</code>) enforce the suite-wide protected union across peer control paths (<code>&lt;= 128</code> patterns).</li>
 <li><strong>Disjoint branches</strong>: Domains sharing a <code>targetBranch</code> require pairwise prefix-disjoint <code>headBranchPrefix</code> values (<code>TASKPACK_MANIFEST_INVALID</code>).</li>
 <li><strong>Stateless readiness</strong>: Stage probes read <code>versionFrom</code> blobs (<code>&lt;= 1 MiB</code>) from <code>baseRevision</code> and emit <code>eligible</code> or <code>deferred</code>.</li>
+<li><strong>Post-merge handoffs (<code>spec.handoffs[]</code>)</strong>: On <code>pull_request.merged</code>, routes matching domain <code>outputs.slices</code> to <code>mode: matrix-output</code> (<code>handoff-matrix</code> Action output) or <code>mode: workflow-dispatch</code> (<code>workflow</code>, <code>ref</code>, <code>staticInputs</code>, <code>chainInputName</code> defaulting to <code>loopwright_chain</code>).</li>
 </ul>
 <nav class="reading-footer" aria-label="Further reading">
     <section>
@@ -758,14 +791,23 @@
     <li><a href="#compilation-model">Compilation model</a></li>
     <li><a href="#taskpack-1">Taskpack</a></li>
     <li><a href="#execution-and-scope">Execution and scope</a></li>
-    <li><a href="#preflight-and-upstreams">Preflight and upstreams</a></li>
+    <li><a href="#preflight-and-upstreams">Preflight and upstreams</a>
+      <ul>
+        <li><a href="#upstream-extraction">Upstream extraction</a></li>
+        <li><a href="#web-tools">Web tools</a></li>
+      </ul>
+    </li>
     <li><a href="#roles-and-steps">Roles and steps</a></li>
     <li><a href="#model-configuration">Model configuration</a>
       <ul>
         <li><a href="#execution-limits">Execution limits</a></li>
       </ul>
     </li>
-    <li><a href="#verification-and-publication">Verification and publication</a></li>
+    <li><a href="#verification-and-publication">Verification and publication</a>
+      <ul>
+        <li><a href="#triggers-slices-and-repair">Triggers, slices, and repair</a></li>
+      </ul>
+    </li>
     <li><a href="#taskpacksuite">TaskpackSuite</a></li>
   </ul>
 </nav>
