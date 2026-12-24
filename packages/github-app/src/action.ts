@@ -1413,15 +1413,20 @@ export async function runGitHubActionEntrypoint(
       });
     } catch (error) {
       if (error instanceof GitHubAppError) {
+        const scrubbedMessage = turnkeyScrubber.scrub(error.message);
         if (
           error.code === 'PROVIDER_OAUTH_UNSUPPORTED'
           || error.code === 'MCP_OAUTH_UNSUPPORTED'
           || error.code === 'TASKPACK_HOST_BINDING_INVALID'
           || (error.code === 'TASKPACK_SCOPE_VIOLATION' && error.path?.startsWith('/spec/execution') === true)
         ) {
-          return { kind: 'refused', code: error.code, reason: error.message };
+          return { kind: 'refused', code: error.code, reason: scrubbedMessage };
         }
-        return blocked('target repository manifest failed validation', 'loadDeclarativeTaskpack refused the manifest');
+        const pathSuffix = error.path !== undefined && error.path !== null && error.path.length > 0 ? ` (${error.path})` : '';
+        return blocked(
+          'target repository manifest failed validation',
+          `${error.code}${pathSuffix}: ${scrubbedMessage}`,
+        );
       }
       throw error;
     }
