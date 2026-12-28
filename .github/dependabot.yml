@@ -13,3 +13,17 @@ updates:
         applies-to: security-updates
         patterns:
           - "*"
+  # Unlike npm (security-only), action version updates stay open so
+  # workflow runtimes keep advancing and deprecation annotations stay away.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    groups:
+      version-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
