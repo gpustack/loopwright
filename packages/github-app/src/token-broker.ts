@@ -214,13 +214,17 @@ export class InstallationTokenBroker {
     if (typeof response.token !== 'string' || response.token.length === 0) {
       throw new GitHubAppError('TOKEN_SCOPE_VIOLATION', 'transport returned an empty installation token');
     }
-    const ttlMs = response.expiresAtMs - nowMs;
-    if (!Number.isSafeInteger(response.expiresAtMs) || ttlMs <= 0 || ttlMs > INSTALLATION_TOKEN_TTL_LIMIT_MS) {
-      throw new GitHubAppError('TOKEN_TTL_EXCEEDED', `installation token TTL ${ttlMs}ms must be positive and at most ${INSTALLATION_TOKEN_TTL_LIMIT_MS}ms`);
+    const completedNowMs = this.#nowSeconds() * 1000;
+    const ttlMs = response.expiresAtMs - completedNowMs;
+    const maxAcceptedTtlMs = INSTALLATION_TOKEN_TTL_LIMIT_MS + INSTALLATION_TOKEN_CLOCK_SKEW_TOLERANCE_MS;
+    if (!Number.isSafeInteger(response.expiresAtMs) || ttlMs <= 0 || ttlMs > maxAcceptedTtlMs) {
+      throw new GitHubAppError(
+        'TOKEN_TTL_EXCEEDED',
+        `installation token TTL ${ttlMs}ms must be positive and at most ${maxAcceptedTtlMs}ms`,
+      );
     }
-    const effectiveExpiresAtMs = this.#maxTtlMs === undefined
-      ? response.expiresAtMs
-      : Math.min(response.expiresAtMs, nowMs + this.#maxTtlMs);
+    const maxLocalExpiresAtMs = completedNowMs + (this.#maxTtlMs ?? INSTALLATION_TOKEN_TTL_LIMIT_MS);
+    const effectiveExpiresAtMs = Math.min(response.expiresAtMs, maxLocalExpiresAtMs);
     this.#scrubber.register(response.token);
     this.#cache.set(cacheKey, { token: response.token, expiresAtMs: effectiveExpiresAtMs, profile, repositoryId: tenant.repositoryId });
     return { token: response.token, expiresAtMs: effectiveExpiresAtMs, profile, installationId: tenant.installationId, repositoryId: tenant.repositoryId };
@@ -270,6 +274,7 @@ export class InstallationTokenBroker {
   }
 }
 
+const INSTALLATION_TOKEN_CLOCK_SKEW_TOLERANCE_MS = 60_000;
 const MAX_TOKEN_ERROR_BODY_BYTES = 4_096;
 const MAX_TOKEN_ERROR_DETAIL_CHARS = 512;
 

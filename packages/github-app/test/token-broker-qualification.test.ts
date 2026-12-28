@@ -111,12 +111,46 @@ describe('InstallationTokenBroker (AC-4)', () => {
     await constrained.mint(TENANT, 'read_only');
   });
 
-  it('refuses TTLs above 3600 seconds with TOKEN_TTL_EXCEEDED', async () => {
-    const broker = new InstallationTokenBroker({
+  it('refuses TTLs above 3600 seconds plus clock-skew tolerance with TOKEN_TTL_EXCEEDED', async () => {
+    const farFuture = new InstallationTokenBroker({
       appId: 1234, privateKeyPem: PRIVATE_KEY_PEM, nowSeconds: () => NOW,
       transport: { createInstallationToken: async () => ({ token: 'ghs_' + 'e'.repeat(24), expiresAtMs: (NOW + 7_200) * 1000 }) },
     });
-    await assert.rejects(broker.mint(TENANT, 'read_only'), (error: GitHubAppError) => error.code === 'TOKEN_TTL_EXCEEDED');
+    await assert.rejects(farFuture.mint(TENANT, 'read_only'), (error: GitHubAppError) => error.code === 'TOKEN_TTL_EXCEEDED');
+
+    const justOverTolerance = new InstallationTokenBroker({
+      appId: 1234, privateKeyPem: PRIVATE_KEY_PEM, nowSeconds: () => NOW,
+      transport: { createInstallationToken: async () => ({ token: 'ghs_' + 'e'.repeat(24), expiresAtMs: (NOW + 3_661) * 1000 }) },
+    });
+    await assert.rejects(justOverTolerance.mint(TENANT, 'read_only'), (error: GitHubAppError) => error.code === 'TOKEN_TTL_EXCEEDED');
+  });
+
+  it('tolerates second-boundary crossings and small upstream clock skew while clamping cached TTL to 3600s', async () => {
+    let tick = NOW;
+    const crossingBroker = new InstallationTokenBroker({
+      appId: 1234,
+      privateKeyPem: PRIVATE_KEY_PEM,
+      nowSeconds: () => tick,
+      transport: {
+        createInstallationToken: async () => {
+          tick = NOW + 1;
+          return { token: 'ghs_' + 'g'.repeat(24), expiresAtMs: (NOW + 3_601) * 1000 };
+        },
+      },
+    });
+    const crossingGrant = await crossingBroker.mint(TENANT, 'read_only');
+    assert.equal(crossingGrant.expiresAtMs, (NOW + 3_601) * 1000);
+
+    const skewedBroker = new InstallationTokenBroker({
+      appId: 1234,
+      privateKeyPem: PRIVATE_KEY_PEM,
+      nowSeconds: () => NOW,
+      transport: {
+        createInstallationToken: async () => ({ token: 'ghs_' + 'h'.repeat(24), expiresAtMs: (NOW + 3_605) * 1000 }),
+      },
+    });
+    const skewedGrant = await skewedBroker.mint(TENANT, 'read_only');
+    assert.equal(skewedGrant.expiresAtMs, (NOW + 3_600) * 1000);
   });
 
   it('evicts cached tokens on revokeInstallationTokens', async () => {
