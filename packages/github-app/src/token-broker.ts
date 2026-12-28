@@ -376,8 +376,6 @@ export function createGitHubRestTokenTransport(options: GitHubRestTokenTransport
         privateKeyPem: options.privateKeyPem,
         nowSeconds: nowSeconds(),
       });
-      localScrubber.register(jwt);
-      options.scrubber?.register(jwt);
       let response: Response;
       try {
         response = await fetchFn(`${baseUrl}/app/installations/${request.installationId}/access_tokens`, {
@@ -401,7 +399,12 @@ export function createGitHubRestTokenTransport(options: GitHubRestTokenTransport
         const requestedPermissions = formatRequestedPermissions(request.permissions);
         const permissionsSuffix = requestedPermissions.length > 0 ? ` (permissions: ${requestedPermissions})` : '';
         const rawDetail = await readBoundedTokenErrorDetail(response);
-        const detail = rawDetail.length > 0 ? boundAndScrubTokenErrorDetail(rawDetail, scrubText) : '';
+        let detail = '';
+        if (rawDetail.length > 0) {
+          const jwtScrubber = new SecretScrubber();
+          jwtScrubber.register(jwt);
+          detail = boundAndScrubTokenErrorDetail(rawDetail, (value) => jwtScrubber.scrub(scrubText(value)));
+        }
         const detailSuffix = detail.length > 0 ? `: ${detail}` : '';
         throw new GitHubAppError(
           'TOKEN_BROKER_CONFIG_INVALID',

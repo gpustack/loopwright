@@ -189,6 +189,7 @@ describe('INSTALLATION_TOKEN_PROFILES actions profiles (T8b)', () => {
         nowSeconds: () => NOW,
         scrubber,
       });
+      const registeredBefore = [...scrubber.secretValues];
 
       await assert.rejects(
         broker.mint(TENANT, 'dispatch_workflow'),
@@ -203,6 +204,11 @@ describe('INSTALLATION_TOKEN_PROFILES actions profiles (T8b)', () => {
           assert.equal(error.message.includes(leakedToken), false, 'must scrub registered token from error message');
           return true;
         },
+      );
+      assert.deepEqual(
+        [...scrubber.secretValues],
+        registeredBefore,
+        'must not accumulate per-request App JWTs in caller scrubber',
       );
     } finally {
       await closeServer(server);
