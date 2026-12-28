@@ -214,13 +214,17 @@ export class InstallationTokenBroker {
     if (typeof response.token !== 'string' || response.token.length === 0) {
       throw new GitHubAppError('TOKEN_SCOPE_VIOLATION', 'transport returned an empty installation token');
     }
-    const ttlMs = response.expiresAtMs - nowMs;
-    if (!Number.isSafeInteger(response.expiresAtMs) || ttlMs <= 0 || ttlMs > INSTALLATION_TOKEN_TTL_LIMIT_MS) {
-      throw new GitHubAppError('TOKEN_TTL_EXCEEDED', `installation token TTL ${ttlMs}ms must be positive and at most ${INSTALLATION_TOKEN_TTL_LIMIT_MS}ms`);
+    const completedNowMs = this.#nowSeconds() * 1000;
+    const ttlMs = response.expiresAtMs - completedNowMs;
+    const maxAcceptedTtlMs = INSTALLATION_TOKEN_TTL_LIMIT_MS + INSTALLATION_TOKEN_CLOCK_SKEW_TOLERANCE_MS;
+    if (!Number.isSafeInteger(response.expiresAtMs) || ttlMs <= 0 || ttlMs > maxAcceptedTtlMs) {
+      throw new GitHubAppError(
+        'TOKEN_TTL_EXCEEDED',
+        `installation token TTL ${ttlMs}ms must be positive and at most ${maxAcceptedTtlMs}ms`,
+      );
     }
-    const effectiveExpiresAtMs = this.#maxTtlMs === undefined
-      ? response.expiresAtMs
-      : Math.min(response.expiresAtMs, nowMs + this.#maxTtlMs);
+    const maxLocalExpiresAtMs = completedNowMs + (this.#maxTtlMs ?? INSTALLATION_TOKEN_TTL_LIMIT_MS);
+    const effectiveExpiresAtMs = Math.min(response.expiresAtMs, maxLocalExpiresAtMs);
     this.#scrubber.register(response.token);
     this.#cache.set(cacheKey, { token: response.token, expiresAtMs: effectiveExpiresAtMs, profile, repositoryId: tenant.repositoryId });
     return { token: response.token, expiresAtMs: effectiveExpiresAtMs, profile, installationId: tenant.installationId, repositoryId: tenant.repositoryId };
@@ -270,12 +274,70 @@ export class InstallationTokenBroker {
   }
 }
 
+const INSTALLATION_TOKEN_CLOCK_SKEW_TOLERANCE_MS = 60_000;
+const MAX_TOKEN_ERROR_BODY_BYTES = 4_096;
+const MAX_TOKEN_ERROR_DETAIL_CHARS = 512;
+
 export interface GitHubRestTokenTransportOptions {
   readonly appId: number;
   readonly privateKeyPem: string;
   readonly apiBaseUrl?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly nowSeconds?: (() => number) | undefined;
+  readonly scrubber?: SecretScrubber | undefined;
+}
+
+function formatRequestedPermissions(permissions: InstallationTokenPermissions): string {
+  return Object.entries(permissions)
+    .filter(([, value]) => typeof value === 'string' && value.length > 0)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, value]) => `${key}=${String(value)}`)
+    .join(', ');
+}
+
+async function readBoundedTokenErrorDetail(response: Response): Promise<string> {
+  const body = response.body;
+  if (body === null) return '';
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (totalBytes < MAX_TOKEN_ERROR_BODY_BYTES) {
+      const next = await reader.read();
+      if (next.done) break;
+      const chunk = next.value;
+      const remaining = MAX_TOKEN_ERROR_BODY_BYTES - totalBytes;
+      if (chunk.byteLength > remaining) {
+        chunks.push(chunk.subarray(0, remaining));
+        totalBytes += remaining;
+        break;
+      }
+      chunks.push(chunk);
+      totalBytes += chunk.byteLength;
+    }
+  } catch {
+    // Ignore body read error after status was already received.
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  if (totalBytes === 0) return '';
+  const text = Buffer.concat(chunks, totalBytes).toString('utf8').trim();
+  if (text.length === 0) return '';
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (isPlainOrNullProtoRecord(parsed) && typeof parsed['message'] === 'string') {
+      return parsed['message'].replace(/\s+/g, ' ').trim();
+    }
+  } catch {
+    // Fall back to compact text.
+  }
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function boundAndScrubTokenErrorDetail(text: string, scrub: (value: string) => string): string {
+  const scrubbed = scrub(text).replace(/\s+/g, ' ').trim();
+  if (scrubbed.length <= MAX_TOKEN_ERROR_DETAIL_CHARS) return scrubbed;
+  return `${scrubbed.slice(0, MAX_TOKEN_ERROR_DETAIL_CHARS - 3)}...`;
 }
 
 /**
@@ -304,6 +366,13 @@ export function createGitHubRestTokenTransport(options: GitHubRestTokenTransport
   const baseUrl = rawBaseUrl.replace(/\/+$/, '');
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
   const nowSeconds = options.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
+  const localScrubber = new SecretScrubber();
+  localScrubber.register(options.privateKeyPem.split('\n')[0] ?? '');
+  localScrubber.register(options.privateKeyPem);
+  const scrubText = (value: string): string => {
+    const locallyScrubbed = localScrubber.scrub(value);
+    return options.scrubber !== undefined ? options.scrubber.scrub(locallyScrubbed) : locallyScrubbed;
+  };
 
   return {
     async createInstallationToken(request: InstallationTokenRequest) {
@@ -332,7 +401,20 @@ export function createGitHubRestTokenTransport(options: GitHubRestTokenTransport
         throw new GitHubAppError('TOKEN_BROKER_CONFIG_INVALID', `failed to reach GitHub installation token endpoint for installation ${request.installationId}`);
       }
       if (!response.ok) {
-        throw new GitHubAppError('TOKEN_BROKER_CONFIG_INVALID', `GitHub installation token endpoint returned HTTP ${response.status} for installation ${request.installationId}`);
+        const requestedPermissions = formatRequestedPermissions(request.permissions);
+        const permissionsSuffix = requestedPermissions.length > 0 ? ` (permissions: ${requestedPermissions})` : '';
+        const rawDetail = await readBoundedTokenErrorDetail(response);
+        let detail = '';
+        if (rawDetail.length > 0) {
+          const jwtScrubber = new SecretScrubber();
+          jwtScrubber.register(jwt);
+          detail = boundAndScrubTokenErrorDetail(rawDetail, (value) => jwtScrubber.scrub(scrubText(value)));
+        }
+        const detailSuffix = detail.length > 0 ? `: ${detail}` : '';
+        throw new GitHubAppError(
+          'TOKEN_BROKER_CONFIG_INVALID',
+          `GitHub installation token endpoint returned HTTP ${response.status} for installation ${request.installationId}${permissionsSuffix}${detailSuffix}`,
+        );
       }
       let parsed: unknown;
       try {

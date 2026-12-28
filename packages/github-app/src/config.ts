@@ -279,6 +279,7 @@ export async function startConfiguredGitHubApp(
     privateKeyPem,
     apiBaseUrl: loaded.document.spec.apiBaseUrl,
     fetchImpl: options?.fetchImpl,
+    scrubber,
   });
   const refreshMarginMs = loaded.document.spec.tokenTtlSeconds === undefined
     ? DEFAULT_TOKEN_REFRESH_MARGIN_MS

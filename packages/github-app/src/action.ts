@@ -3673,6 +3673,7 @@ async function discoverGitHubAppBrokerContext(options: {
       privateKeyPem: effectiveAppKey,
       apiBaseUrl,
       fetchImpl: options.input.probeFetch,
+      scrubber: options.scrubber,
     });
     const broker = new InstallationTokenBroker({
       appId: parsedAppId,
