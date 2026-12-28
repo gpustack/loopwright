@@ -8,6 +8,7 @@ import {
   createGitHubRestTokenTransport,
   INSTALLATION_TOKEN_PROFILES,
   InstallationTokenBroker,
+  SecretScrubber,
 } from '../src/token-broker.js';
 import {
   GitHubAppError,
@@ -153,6 +154,91 @@ describe('INSTALLATION_TOKEN_PROFILES actions profiles (T8b)', () => {
         repository_ids: [TENANT.repositoryId],
         permissions: { actions: 'write', metadata: 'read' },
       });
+    } finally {
+      await closeServer(server);
+    }
+  });
+
+  it('surfaces scrubbed HTTP 422 detail and requested permissions without leaking JWTs or tokens', async () => {
+    let capturedAuthHeader = '';
+    const leakedToken = `ghs_${'z'.repeat(28)}`;
+
+    const { server, baseUrl } = await startServer((req, res) => {
+      capturedAuthHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+      const jwtValue = capturedAuthHeader.replace(/^Bearer\s+/i, '');
+      res.writeHead(422, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        message: `The permissions requested are not granted to this installation. echo=${jwtValue} tok=${leakedToken}`,
+      }));
+    });
+
+    try {
+      const scrubber = new SecretScrubber();
+      scrubber.register(leakedToken);
+      const transport = createGitHubRestTokenTransport({
+        appId: 1234,
+        privateKeyPem: PRIVATE_KEY_PEM,
+        apiBaseUrl: baseUrl,
+        nowSeconds: () => NOW,
+        scrubber,
+      });
+      const broker = new InstallationTokenBroker({
+        appId: 1234,
+        privateKeyPem: PRIVATE_KEY_PEM,
+        transport,
+        nowSeconds: () => NOW,
+        scrubber,
+      });
+
+      await assert.rejects(
+        broker.mint(TENANT, 'dispatch_workflow'),
+        (error: GitHubAppError) => {
+          assert.equal(error.code, 'TOKEN_BROKER_CONFIG_INVALID');
+          assert.match(error.message, /HTTP 422 for installation 42/);
+          assert.match(error.message, /permissions: actions=write, metadata=read/);
+          assert.match(error.message, /The permissions requested are not granted to this installation\./);
+          const jwtValue = capturedAuthHeader.replace(/^Bearer\s+/i, '');
+          assert.ok(jwtValue.length > 20, 'expected captured App JWT');
+          assert.equal(error.message.includes(jwtValue), false, 'must scrub App JWT from error message');
+          assert.equal(error.message.includes(leakedToken), false, 'must scrub registered token from error message');
+          return true;
+        },
+      );
+    } finally {
+      await closeServer(server);
+    }
+  });
+
+  it('bounds oversized non-JSON HTTP error bodies when token minting fails', async () => {
+    const oversizedBody = 'E'.repeat(10_000);
+    const { server, baseUrl } = await startServer((_req, res) => {
+      res.writeHead(502, { 'Content-Type': 'text/plain' });
+      res.end(oversizedBody);
+    });
+
+    try {
+      const transport = createGitHubRestTokenTransport({
+        appId: 1234,
+        privateKeyPem: PRIVATE_KEY_PEM,
+        apiBaseUrl: baseUrl,
+        nowSeconds: () => NOW,
+      });
+      const broker = new InstallationTokenBroker({
+        appId: 1234,
+        privateKeyPem: PRIVATE_KEY_PEM,
+        transport,
+        nowSeconds: () => NOW,
+      });
+
+      await assert.rejects(
+        broker.mint(TENANT, 'read_actions'),
+        (error: GitHubAppError) => {
+          assert.equal(error.code, 'TOKEN_BROKER_CONFIG_INVALID');
+          assert.match(error.message, /HTTP 502 for installation 42 \(permissions: actions=read, metadata=read\): E+\.\.\.$/);
+          assert.ok(error.message.length < 700, `expected bounded error message, got ${error.message.length} chars`);
+          return true;
+        },
+      );
     } finally {
       await closeServer(server);
     }
