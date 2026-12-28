@@ -35,7 +35,7 @@ jobs:
       pages: read
     steps:
       - name: Checkout source ref
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.ref }}
       - name: Checkout gh-pages archive branch
@@ -51,9 +51,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Configure Pages
         id: pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '26'
           cache: 'npm'
@@ -116,9 +116,11 @@ jobs:
         env:
           REQUESTED_REF: ${{ inputs.ref || github.ref_name }}
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: ${{ runner.temp }}/gh-pages
+          # v4+ drops hidden files by default; keep the v3 behavior so the .nojekyll marker ships.
+          include-hidden-files: true
 
   deploy:
     needs: build
@@ -133,4 +135,4 @@ jobs:
     steps:
       - name: Deploy Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
