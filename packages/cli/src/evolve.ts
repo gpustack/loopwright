@@ -7,8 +7,10 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 import {
+  ProviderTokenPoolRegistry,
   SecretScrubber as CoreSecretScrubber,
   type Digest,
+  type ProviderTokenPool,
 } from '@loopwright/core';
 import {
   inspectRun,
@@ -638,16 +640,56 @@ function buildEffectiveEnv(
   return effectiveEnv;
 }
 
+function syncEvolutionCandidateTokenPool(
+  candidates: readonly ResolvedModelCandidate[],
+  activeCandidate: ResolvedModelCandidate | undefined,
+  registry: ProviderTokenPoolRegistry,
+  registerSecret: (value: string) => void,
+): { readonly pool: ProviderTokenPool | undefined; readonly activeToken: string | undefined } {
+  if (activeCandidate === undefined) {
+    return { pool: undefined, activeToken: undefined };
+  }
+  const sourceKey = activeCandidate.sourceTokenEnvName ?? activeCandidate.providerEnvName;
+  const siblingTokens = candidates
+    .filter(
+      candidate =>
+        candidate.manifestIndex === activeCandidate.manifestIndex
+        && candidate.selection.provider === activeCandidate.selection.provider
+        && candidate.selection.model === activeCandidate.selection.model
+        && (candidate.sourceTokenEnvName ?? candidate.providerEnvName) === sourceKey
+        && typeof candidate.token === 'string'
+        && candidate.token.length > 0,
+    )
+    .map(candidate => candidate.token!);
+  if (siblingTokens.length === 0) {
+    return { pool: undefined, activeToken: activeCandidate.token };
+  }
+  for (const token of siblingTokens) {
+    registerSecret(token);
+  }
+  const poolKey = `${activeCandidate.selection.provider}::${activeCandidate.selection.model}::${sourceKey}`;
+  const pool = registry.sync(poolKey, siblingTokens);
+  const activeToken = pool.getActiveToken().token;
+  registerSecret(activeToken);
+  return { pool, activeToken };
+}
+
 function createEvolutionOpenAdapter(options: {
   readonly writtenTaskpack: WrittenCompiledTaskpack;
-  readonly effectiveEnv: Readonly<Record<string, string | undefined>>;
+  readonly effectiveEnv: Record<string, string | undefined>;
   readonly scrubber: TaskpackSecretScrubber;
   readonly openPiHostSessionAdapterV2: OpenPiHostSessionAdapterV2Fn;
   readonly mcpRegistry?: HostMcpRegistry | undefined;
+  readonly tokenPool?: ProviderTokenPool | undefined;
+  readonly triedTokens?: ReadonlySet<string> | undefined;
+  readonly onTokenRotated?: ((nextToken: string) => void) | undefined;
   readonly onAfterExecute?: ((candidateDir: string, stepId: string, roleId: string) => Promise<void> | void) | undefined;
   readonly onAfterCapture?: ((artifactsDirectory: string, sessionArtifactName: string) => Promise<void> | void) | undefined;
 }): NonNullable<ControllerPorts['openAdapter']> {
-  const { writtenTaskpack, effectiveEnv, scrubber, openPiHostSessionAdapterV2, mcpRegistry, onAfterExecute, onAfterCapture } = options;
+  const {
+    writtenTaskpack, effectiveEnv, scrubber, openPiHostSessionAdapterV2, mcpRegistry,
+    tokenPool, triedTokens, onTokenRotated, onAfterExecute, onAfterCapture,
+  } = options;
 
   return async (host, adapterInput) => {
     const wrappedHost = {
@@ -656,7 +698,17 @@ function createEvolutionOpenAdapter(options: {
         let originalError: unknown;
         try {
           const bound = await host.resolveCredential(binding);
-          if (bound.bearerToken.length > 0) return bound;
+          if (bound.bearerToken.length > 0) {
+            if (
+              tokenPool !== undefined
+              && tokenPool.size > 0
+              && binding.provider === tokenPool.provider
+              && tokenPool.tokens.includes(bound.bearerToken)
+            ) {
+              return { bearerToken: tokenPool.getActiveToken().token };
+            }
+            return bound;
+          }
         } catch (err: unknown) {
           // Fall through to active candidate token only for taskpack provider bindings.
           originalError = err;
@@ -690,6 +742,9 @@ function createEvolutionOpenAdapter(options: {
           && (entry.id === 'taskpack-provider-token' || entry.environmentNames.includes(LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV)),
         );
         if ((hasExplicitMeta && matchesExplicitMeta) || (!hasExplicitMeta && matchesRegistryProviderBinding)) {
+          if (tokenPool !== undefined && tokenPool.size > 0 && binding.provider === tokenPool.provider) {
+            return { bearerToken: tokenPool.getActiveToken().token };
+          }
           const active = effectiveEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV];
           if (typeof active === 'string' && active.length > 0) {
             return { bearerToken: active };
@@ -700,6 +755,27 @@ function createEvolutionOpenAdapter(options: {
           originalError !== undefined ? { cause: originalError } : undefined,
         );
       },
+      ...(tokenPool !== undefined && tokenPool.size > 1
+        ? {
+            reportCredentialFailure: (report: Parameters<NonNullable<typeof host.reportCredentialFailure>>[0]) => {
+              const rot = tokenPool.rotate(report.failedToken, {
+                exhausted: report.classification.exhausted,
+                severity: report.classification.severity,
+                reason: report.classification.reasonCode,
+                retryAfterMs: report.classification.retryAfterMs,
+                excludeTokens: triedTokens,
+              });
+              if (rot.rotated && rot.nextToken !== null && triedTokens?.has(rot.nextToken) !== true) {
+                if (Object.hasOwn(effectiveEnv, LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV)) {
+                  effectiveEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = rot.nextToken;
+                }
+                scrubber.register(rot.nextToken);
+                onTokenRotated?.(rot.nextToken);
+              }
+              return { rotated: rot.rotated, retryInPlace: false };
+            },
+          }
+        : {}),
     };
 
     mcpRegistry?.bindRunStore(host.store);
@@ -805,6 +881,7 @@ export function createCliEvolutionEvaluator(options: {
   readonly repositoryRoot: string;
   readonly coreScrubber: CoreSecretScrubber;
   readonly taskpackScrubber: TaskpackSecretScrubber;
+  readonly tokenPoolRegistry?: ProviderTokenPoolRegistry | undefined;
   readonly allowUnisolatedWeb?: boolean | undefined;
   readonly hostPolicy?: ExecutionHostPolicy | undefined;
   readonly seedContext?: BreakoutSeedContext | undefined;
@@ -814,6 +891,7 @@ export function createCliEvolutionEvaluator(options: {
   const resolvedBaseRepo = resolve(options.repositoryRoot);
   const coreScrubber = options.coreScrubber;
   const taskpackScrubber = options.taskpackScrubber;
+  const tokenPoolRegistry = options.tokenPoolRegistry ?? new ProviderTokenPoolRegistry({ scrubber: taskpackScrubber });
   const seedContext = options.seedContext;
   const registerSecret = (val: string): void => {
     if (val.length > 0) {
@@ -1087,10 +1165,16 @@ export function createCliEvolutionEvaluator(options: {
           : undefined)
         ?? candidates[0];
 
+      const { pool: candidateTokenPool, activeToken: stickyActiveToken } = syncEvolutionCandidateTokenPool(
+        candidates,
+        activeCandidate,
+        tokenPoolRegistry,
+        registerSecret,
+      );
       const ephemeralEnv: Record<string, string> = {};
-      if (activeCandidate !== undefined && activeCandidate.usesActiveTokenEnv && activeCandidate.token !== undefined) {
-        ephemeralEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = activeCandidate.token;
-        registerSecret(activeCandidate.token);
+      if (activeCandidate !== undefined && activeCandidate.usesActiveTokenEnv && stickyActiveToken !== undefined) {
+        ephemeralEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = stickyActiveToken;
+        registerSecret(stickyActiveToken);
       }
 
       let compiled = await compileDeclarativeTaskpack(scopedTaskpack, buildBindings(activeCandidate));
@@ -1154,20 +1238,6 @@ export function createCliEvolutionEvaluator(options: {
       await mkdir(runRoot, { recursive: true, mode: 0o700 });
       await chmod(runRoot, 0o700).catch(() => undefined);
 
-      const loaded = await loadTrustedConfiguration({
-        configPath: writtenTaskpack.configPath,
-        registryPath: writtenTaskpack.registryPath,
-        registrySha256: writtenTaskpack.registrySha256,
-        untrustedRoots: [childRepoDir],
-        environment: name => (Object.hasOwn(effectiveEnv, name) ? effectiveEnv[name] : undefined),
-      });
-      if (!loaded.ok) {
-        throw new evolution.EvolutionError(
-          'EVOLUTION_STORE_ERROR',
-          `child loadTrustedConfiguration failed: ${loaded.error.code} (${loaded.error.path})`,
-        );
-      }
-
       const cycleAbort = new AbortController();
       const onExternalAbort = (): void => {
         cycleAbort.abort();
@@ -1193,94 +1263,154 @@ export function createCliEvolutionEvaluator(options: {
         transport: srv.transport,
         toolNames: srv.toolNames,
       }));
-      const ports: ControllerPorts = {
-        policyProfile: 'local',
-        allowWorkflowWrites: false,
-        ...(writtenTaskpack.roleMcpServers !== undefined ? { roleMcpServers: writtenTaskpack.roleMcpServers } : {}),
-        ...(stepMcpMetadata !== undefined ? { mcpServers: stepMcpMetadata } : {}),
-        ...(mcpRegistry !== undefined ? { mcpRegistry } : {}),
-        ...(writtenTaskpack.watchedPaths !== undefined && writtenTaskpack.watchedPaths.length > 0
-          ? { watchedPaths: writtenTaskpack.watchedPaths }
-          : {}),
-        ...(decisionPort !== undefined ? { decisions: decisionPort } : {}),
-        openAdapter: createEvolutionOpenAdapter({
-          writtenTaskpack,
-          effectiveEnv,
-          scrubber: taskpackScrubber,
-          openPiHostSessionAdapterV2,
-          mcpRegistry,
-          onAfterExecute: async candidateDir => {
-            latestCandidateSlice = await extractSliceFromWorkspaceDir(
-              candidateDir,
-              childRepoDir,
-              guardedFiles,
-              proposal.individualId,
-              evolution,
-            );
-          },
-        }),
-        afterCheckpoint: async (phase, head) => {
-          if (
-            noveltyScreened
-            || !phase.startsWith('role.')
-            || !phase.endsWith('.post')
-            || proposal.stagePhase === 'portfolio'
-            || proposal.proposedCodeSlice !== undefined
-            || (proposal.noveltyGate === undefined && (proposal.islandHistorySlices?.length ?? 0) === 0)
-          ) {
-            return;
-          }
-          const allAgentsCompleted = allAgentStepIds.length > 0
-            && allAgentStepIds.every(stepId => head.progress.nodes.some(n => n.id === stepId && n.state === 'completed'));
-          if (!allAgentsCompleted) {
-            return;
-          }
-          noveltyScreened = true;
-          const candidateSlice = latestCandidateSlice
-            ?? await extractCandidateGuardedCodeSlice(
-              runRoot,
-              attemptRunId,
-              childRepoDir,
-              guardedFiles,
-              proposal.individualId,
-              evolution,
-            );
-          latestCandidateSlice = candidateSlice;
-          const noveltyOutcome = proposal.noveltyGate !== undefined
-            ? await proposal.noveltyGate(candidateSlice)
-            : await evolution.screenCandidateNoveltyBeforeDispatch({
-              candidateId: proposal.individualId,
-              candidateSlice,
-              historySlices: proposal.islandHistorySlices ?? [],
-              scrubber: coreScrubber,
-            });
-          noveltyDecisionOut = noveltyOutcome.decision;
-          if (noveltyOutcome.rejected) {
-            noveltyRejectedOutcome = {
-              slice: candidateSlice,
-              decision: noveltyOutcome.decision,
-            };
-            cycleAbort.abort();
-          }
-        },
-      };
+      const triedTokens = new Set<string>();
+      const maxTokenHops = candidateTokenPool !== undefined && candidateTokenPool.size > 1 ? candidateTokenPool.size : 1;
+      let nextHopToken: string | null = candidateTokenPool !== undefined && candidateTokenPool.size > 0
+        ? candidateTokenPool.getActiveToken().token
+        : null;
+      let activeAttemptRunId = attemptRunId;
+      let cycleResult: Awaited<ReturnType<typeof runCycleWithPorts>> | undefined;
 
-      const childRunRelPath = `runs/${proposal.individualId}/controller/${attemptRunId}`;
-      let cycleResult: Awaited<ReturnType<typeof runCycleWithPorts>>;
       try {
-        cycleResult = await runCycleWithPorts(
-          {
-            configuration: loaded.value,
-            repository: childRepoDir,
-            runRoot,
-            runId: attemptRunId,
-            signal: cycleAbort.signal,
-          },
-          ports,
-        );
+        for (let tokenHop = 0; tokenHop < maxTokenHops; tokenHop += 1) {
+          if (nextHopToken !== null) {
+            if (triedTokens.has(nextHopToken)) {
+              break;
+            }
+            triedTokens.add(nextHopToken);
+            if (activeCandidate?.usesActiveTokenEnv) {
+              effectiveEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = nextHopToken;
+            }
+          }
+          activeAttemptRunId = makeAttemptRunId(runId, tokenHop);
+          // Re-load per hop so CredentialVault binds the rotated effectiveEnv token into the fresh fenced run.
+          const loaded = await loadTrustedConfiguration({
+            configPath: writtenTaskpack.configPath,
+            registryPath: writtenTaskpack.registryPath,
+            registrySha256: writtenTaskpack.registrySha256,
+            untrustedRoots: [childRepoDir],
+            environment: name => (Object.hasOwn(effectiveEnv, name) ? effectiveEnv[name] : undefined),
+          });
+          if (!loaded.ok) {
+            throw new evolution.EvolutionError(
+              'EVOLUTION_STORE_ERROR',
+              `child loadTrustedConfiguration failed: ${loaded.error.code} (${loaded.error.path})`,
+            );
+          }
+
+          let rotatedNextToken: string | null = null;
+          const ports: ControllerPorts = {
+            policyProfile: 'local',
+            allowWorkflowWrites: false,
+            ...(writtenTaskpack.roleMcpServers !== undefined ? { roleMcpServers: writtenTaskpack.roleMcpServers } : {}),
+            ...(stepMcpMetadata !== undefined ? { mcpServers: stepMcpMetadata } : {}),
+            ...(mcpRegistry !== undefined ? { mcpRegistry } : {}),
+            ...(writtenTaskpack.watchedPaths !== undefined && writtenTaskpack.watchedPaths.length > 0
+              ? { watchedPaths: writtenTaskpack.watchedPaths }
+              : {}),
+            ...(decisionPort !== undefined ? { decisions: decisionPort } : {}),
+            openAdapter: createEvolutionOpenAdapter({
+              writtenTaskpack,
+              effectiveEnv,
+              scrubber: taskpackScrubber,
+              openPiHostSessionAdapterV2,
+              mcpRegistry,
+              ...(candidateTokenPool !== undefined ? { tokenPool: candidateTokenPool } : {}),
+              triedTokens,
+              onTokenRotated: token => { rotatedNextToken = token; },
+              onAfterExecute: async candidateDir => {
+                latestCandidateSlice = await extractSliceFromWorkspaceDir(
+                  candidateDir,
+                  childRepoDir,
+                  guardedFiles,
+                  proposal.individualId,
+                  evolution,
+                );
+              },
+            }),
+            afterCheckpoint: async (phase, head) => {
+              if (
+                noveltyScreened
+                || !phase.startsWith('role.')
+                || !phase.endsWith('.post')
+                || proposal.stagePhase === 'portfolio'
+                || proposal.proposedCodeSlice !== undefined
+                || (proposal.noveltyGate === undefined && (proposal.islandHistorySlices?.length ?? 0) === 0)
+              ) {
+                return;
+              }
+              const allAgentsCompleted = allAgentStepIds.length > 0
+                && allAgentStepIds.every(stepId => head.progress.nodes.some(n => n.id === stepId && n.state === 'completed'));
+              if (!allAgentsCompleted) {
+                return;
+              }
+              noveltyScreened = true;
+              const candidateSlice = latestCandidateSlice
+                ?? await extractCandidateGuardedCodeSlice(
+                  runRoot,
+                  activeAttemptRunId,
+                  childRepoDir,
+                  guardedFiles,
+                  proposal.individualId,
+                  evolution,
+                );
+              latestCandidateSlice = candidateSlice;
+              const noveltyOutcome = proposal.noveltyGate !== undefined
+                ? await proposal.noveltyGate(candidateSlice)
+                : await evolution.screenCandidateNoveltyBeforeDispatch({
+                  candidateId: proposal.individualId,
+                  candidateSlice,
+                  historySlices: proposal.islandHistorySlices ?? [],
+                  scrubber: coreScrubber,
+                });
+              noveltyDecisionOut = noveltyOutcome.decision;
+              if (noveltyOutcome.rejected) {
+                noveltyRejectedOutcome = {
+                  slice: candidateSlice,
+                  decision: noveltyOutcome.decision,
+                };
+                cycleAbort.abort();
+              }
+            },
+          };
+
+          cycleResult = await runCycleWithPorts(
+            {
+              configuration: loaded.value,
+              repository: childRepoDir,
+              runRoot,
+              runId: activeAttemptRunId,
+              signal: cycleAbort.signal,
+            },
+            ports,
+          );
+          const succeeded = cycleResult.ok
+            && cycleResult.value.kind === 'result'
+            && (cycleResult.value.result.spec.status === 'completed' || cycleResult.value.result.spec.status === 'no_change');
+          if (
+            succeeded
+            || rotatedNextToken === null
+            || triedTokens.has(rotatedNextToken)
+            || noveltyRejectedOutcome !== null
+            || cycleAbort.signal.aborted
+            || tokenHop + 1 >= maxTokenHops
+          ) {
+            break;
+          }
+          nextHopToken = rotatedNextToken;
+          latestCandidateSlice = undefined;
+          noveltyScreened = false;
+          noveltyDecisionOut = undefined;
+        }
       } finally {
         proposal.signal?.removeEventListener('abort', onExternalAbort);
       }
+
+      if (cycleResult === undefined) {
+        throw new evolution.EvolutionError('EVOLUTION_STORE_ERROR', 'child evolution cycle did not execute');
+      }
+
+      const childRunRelPath = `runs/${proposal.individualId}/controller/${activeAttemptRunId}`;
 
       if (noveltyRejectedOutcome !== null) {
         const rejected: { readonly slice: string; readonly decision: DecisionMutationNoveltyResult } = noveltyRejectedOutcome;
@@ -1298,7 +1428,7 @@ export function createCliEvolutionEvaluator(options: {
 
       const extractedCodeSlice = latestCandidateSlice ?? await extractCandidateGuardedCodeSlice(
         runRoot,
-        attemptRunId,
+        activeAttemptRunId,
         childRepoDir,
         guardedFiles,
         proposal.individualId,
@@ -1308,7 +1438,7 @@ export function createCliEvolutionEvaluator(options: {
       let runEvalReport: RunEvalReport | undefined;
       const inspectedRes = await inspectRun({
         runRoot,
-        runId: attemptRunId,
+        runId: activeAttemptRunId,
       }).catch(() => null);
       if (inspectedRes !== null && inspectedRes.ok && inspectedRes.value.runEval !== null) {
         runEvalReport = inspectedRes.value.runEval;
@@ -1328,7 +1458,7 @@ export function createCliEvolutionEvaluator(options: {
       }
 
       const runSucceeded = cycleStatus === 'completed';
-      const artifactsDir = join(runRoot, attemptRunId, 'artifacts');
+      const artifactsDir = join(runRoot, activeAttemptRunId, 'artifacts');
       const collected = await evolution.collectChildBenchmarkArtifacts(
         artifactsDir,
         runSucceeded,
@@ -1407,11 +1537,13 @@ export function createCliEvolutionEvaluator(options: {
 export function createCliEvolutionSupervisorRunner(options: {
   readonly coreScrubber: CoreSecretScrubber;
   readonly taskpackScrubber: TaskpackSecretScrubber;
+  readonly tokenPoolRegistry?: ProviderTokenPoolRegistry | undefined;
   readonly signal?: AbortSignal | undefined;
 }): SupervisorRunnerPort {
   const openPiHostSessionPromise = createLazyHostSessionLoader();
   const coreScrubber = options.coreScrubber;
   const taskpackScrubber = options.taskpackScrubber;
+  const tokenPoolRegistry = options.tokenPoolRegistry ?? new ProviderTokenPoolRegistry({ scrubber: taskpackScrubber });
   const registerSecret = (val: string): void => {
     if (val.length > 0) {
       coreScrubber.register(val);
@@ -1549,10 +1681,16 @@ export function createCliEvolutionSupervisorRunner(options: {
           scrubber: taskpackScrubber,
         });
         const activeCandidate = candidates[0];
+        const { pool: supTokenPool, activeToken: supActiveToken } = syncEvolutionCandidateTokenPool(
+          candidates,
+          activeCandidate,
+          tokenPoolRegistry,
+          registerSecret,
+        );
         const ephemeralEnv: Record<string, string> = {};
-        if (activeCandidate !== undefined && activeCandidate.usesActiveTokenEnv && activeCandidate.token !== undefined) {
-          ephemeralEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = activeCandidate.token;
-          registerSecret(activeCandidate.token);
+        if (activeCandidate !== undefined && activeCandidate.usesActiveTokenEnv && supActiveToken !== undefined) {
+          ephemeralEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = supActiveToken;
+          registerSecret(supActiveToken);
         }
         const activeProviderEnvName = activeCandidate?.providerEnvName ?? providerEnvName;
         const compileBindings = {
@@ -1713,6 +1851,7 @@ export function createCliEvolutionSupervisorRunner(options: {
               effectiveEnv,
               scrubber: taskpackScrubber,
               openPiHostSessionAdapterV2,
+              ...(supTokenPool !== undefined ? { tokenPool: supTokenPool } : {}),
               onAfterCapture: async (artifactsDirectory, sessionArtifactName) => {
                 const rawSession = await readFile(join(artifactsDirectory, sessionArtifactName), 'utf8').catch(() => null);
                 if (rawSession !== null) {

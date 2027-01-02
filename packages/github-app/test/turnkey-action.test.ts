@@ -573,9 +573,11 @@ describe('turnkey Action cycle end-to-end execution', () => {
         assert.equal((outputs['result'] ?? '').includes(secret), false, 'GITHUB_OUTPUT result must never contain raw secret');
       }
 
-      // Attempt 0 directory and rotated -a1 directory both exist independently without OWNER_BUSY.
-      const a1Exists = await lstat(join(fixture.runRoot, 'turnkey-e2e-a1')).then(() => true, () => false);
-      assert.equal(a1Exists, true, 'rotated retry must run in turnkey-e2e-a1');
+      // Attempt 0 directory and hot-failover -t1 directory both exist independently without OWNER_BUSY.
+      const baseExists = await lstat(join(fixture.runRoot, 'turnkey-e2e')).then(() => true, () => false);
+      const t1Exists = await lstat(join(fixture.runRoot, 'turnkey-e2e-t1')).then(() => true, () => false);
+      assert.equal(baseExists, true, 'initial attempt must run in turnkey-e2e');
+      assert.equal(t1Exists, true, 'rotated token hop must run in turnkey-e2e-t1');
       // Verify check denial reason stored on disk is scrubbed and <= 256 chars.
       const verifyDirHandle = await open(join(fixture.repo, '.auto-sync', 'checks', 'verify.sh'), fsConstants.O_RDONLY);
       await verifyDirHandle.close();

@@ -21,13 +21,18 @@ export async function constructAdapterV2(unownedHost: PiHostV2, unownedInput: un
       refuse('INPUT_INVALID', '/host');
     }
     const hasStreamChecker = Object.hasOwn(unownedHost, 'createCandidateStreamChecker');
+    const hasCredentialFailureReporter = Object.hasOwn(unownedHost, 'reportCredentialFailure');
     const hostFields = [
       'store', 'authority', 'directory', 'artifactsDirectory', 'dockerExecutable', 'dockerSocket', 'runtime', 'resolveCredential', 'resolveMcpCredential',
       ...(hasStreamChecker ? ['createCandidateStreamChecker'] : []),
+      ...(hasCredentialFailureReporter ? ['reportCredentialFailure'] : []),
     ];
     const data = object(unownedHost, hostFields, '/host');
     if (typeof data.resolveMcpCredential !== 'function' || typeof data.resolveCredential !== 'function') throw new TypeError('Host callback');
     if (hasStreamChecker && data.createCandidateStreamChecker !== undefined && typeof data.createCandidateStreamChecker !== 'function') {
+      throw new TypeError('Host callback');
+    }
+    if (hasCredentialFailureReporter && data.reportCredentialFailure !== undefined && typeof data.reportCredentialFailure !== 'function') {
       throw new TypeError('Host callback');
     }
     const runtime = validateRuntime(snapshot(data.runtime), '/host/runtime');
@@ -62,6 +67,9 @@ export async function constructAdapterV2(unownedHost: PiHostV2, unownedInput: un
     const rawStreamChecker = typeof data.createCandidateStreamChecker === 'function'
       ? (data.createCandidateStreamChecker as NonNullable<PiHost['createCandidateStreamChecker']>).bind(unownedHost)
       : undefined;
+    const rawReportCredentialFailure = typeof data.reportCredentialFailure === 'function'
+      ? (data.reportCredentialFailure as NonNullable<PiHost['reportCredentialFailure']>).bind(unownedHost)
+      : undefined;
     const host: PiHost = Object.freeze({
       store: data.store as PiHost['store'],
       authority: freeze(snapshot(data.authority)) as unknown as PiHost['authority'],
@@ -71,6 +79,7 @@ export async function constructAdapterV2(unownedHost: PiHostV2, unownedInput: un
       dockerSocket: text(data.dockerSocket, '/host/dockerSocket'),
       runtime: freeze(runtime),
       resolveCredential: wrappedResolveCredential,
+      ...(rawReportCredentialFailure !== undefined ? { reportCredentialFailure: rawReportCredentialFailure } : {}),
       createCandidateStreamChecker: () => composeCandidateStreamCheckers(rawStreamChecker?.(), createBuiltInPiStreamChecker(resolvedSecrets)),
     });
 

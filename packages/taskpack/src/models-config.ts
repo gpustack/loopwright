@@ -1,5 +1,14 @@
 import { resolve } from 'node:path';
 import {
+  ProviderTokenPool,
+  QUOTA_OR_BALANCE_ERROR_CODES,
+  classifyTokenFailoverResponse,
+  isQuotaOrBalanceExhaustedMessage,
+  parseTokenPoolInput,
+  type ProviderTokenPoolOptions,
+  type TokenFailoverSeverity,
+} from '@loopwright/core';
+import {
   PI_OAUTH_ONLY_PROVIDERS, PI_THINKING_LEVELS, PI_WIRE_APIS, STANDARD_PI_PROVIDER_ENV,
   isOAuthOnlyPiProvider, resolveBuiltInPiCatalogModel, resolveProviderAuthHeaderName, resolveProviderDestination,
   validateCustomProviderConfig, validateProviderBaseUrl, validateSelection,
@@ -16,7 +25,6 @@ import {
 
 const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const ENV_NAME_PATTERN = /^[A-Z][A-Z0-9_]*$/;
-const VAULT_TOKEN_PATTERN = /^[A-Za-z0-9._~+/-]+=*$/;
 const ENV_INTERPOLATION_PATTERN = /^(?:\$\{([A-Z][A-Z0-9_]*)\}|\$([A-Z][A-Z0-9_]*)|([A-Z][A-Z0-9_]*))$/;
 const FORBIDDEN_HEADER_NAMES = new Set([
   'authorization', 'x-api-key', 'api-key', 'x-goog-api-key', 'cookie', 'proxy-authorization', 'host', 'content-length',
@@ -583,22 +591,21 @@ export function splitProviderTokens(
   scrubber?: SecretScrubber,
 ): readonly string[] {
   if (rawValue === undefined || rawValue.trim().length === 0) return Object.freeze([]);
-  const seen = new Set<string>();
-  const tokens: string[] = [];
-  for (const part of rawValue.split(',')) {
-    const trimmed = part.trim();
-    if (trimmed.length === 0) continue;
-    if (trimmed.length > 4096 || !VAULT_TOKEN_PATTERN.test(trimmed)) {
-      scrubber?.register(trimmed);
-      bindingInvalid(`provider token in environment variable "${envName}" contains invalid characters or exceeds 4096 bytes`, `/credentials/${envName}`);
-    }
-    scrubber?.register(trimmed);
-    if (!seen.has(trimmed)) {
-      seen.add(trimmed);
-      tokens.push(trimmed);
-    }
+  try {
+    return parseTokenPoolInput(rawValue, {
+      delimiter: 'comma',
+      maxTokens: MAX_EXPANDED_MODEL_CANDIDATES,
+      maxTokenBytes: 4096,
+      strictVaultCharacters: true,
+      scrubber,
+      envName,
+    });
+  } catch (err) {
+    const detail = err instanceof RangeError
+      ? err.message
+      : `provider token in environment variable "${envName}" contains invalid characters or exceeds 4096 bytes`;
+    bindingInvalid(detail, `/credentials/${envName}`);
   }
-  return Object.freeze(tokens);
 }
 
 function resolveSingleModelEntry(
@@ -1199,4 +1206,96 @@ export async function selectHealthyModelCandidate(
 
   const summary = attempts.map(a => `#${a.index} ${a.provider}/${a.model}: ${a.reason}`).join('; ');
   bindingInvalid(scrubber.scrub(`no model candidate passed readiness probe (${summary})`), '/spec/models');
+}
+
+export interface BuildCandidateTokenPoolOptions extends Omit<ProviderTokenPoolOptions, 'provider' | 'scrubber'> {
+  readonly probeAttempts?: readonly ModelCandidateProbeAttempt[] | undefined;
+  readonly scrubber?: SecretScrubber | undefined;
+}
+
+function probeReasonMatchesQuotaCode(reason: string): boolean {
+  const lower = reason.toLowerCase();
+  for (const code of QUOTA_OR_BALANCE_ERROR_CODES) {
+    if (lower === code || lower.startsWith(`${code}_`) || lower.endsWith(`_${code}`) || lower.includes(`_${code}_`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveProbeCooldownSeverity(
+  isQuota: boolean,
+  classifiedSeverity: TokenFailoverSeverity | undefined,
+): TokenFailoverSeverity {
+  if (isQuota) return 'quota_exhausted';
+  if (classifiedSeverity !== undefined && classifiedSeverity !== 'none') return classifiedSeverity;
+  return 'rate_limited';
+}
+
+/**
+ * Construct a runtime `ProviderTokenPool` for the selected model candidate from expanded
+ * `resolveTaskpackModelCandidates` entries, pre-seeding cooldowns for any sibling token slots
+ * that failed startup readiness probing and pinning the selected healthy slot sticky.
+ */
+export function buildCandidateTokenPool(
+  candidates: readonly ResolvedModelCandidate[],
+  selectedIndex: number,
+  options: BuildCandidateTokenPoolOptions = {},
+): ProviderTokenPool | undefined {
+  const selected = candidates[selectedIndex];
+  if (selected === undefined || selected.token === undefined || selected.token.length === 0) {
+    return undefined;
+  }
+  const sourceKey = selected.sourceTokenEnvName ?? selected.providerEnvName;
+  const siblings = candidates.filter(
+    candidate =>
+      candidate.manifestIndex === selected.manifestIndex
+      && candidate.selection.provider === selected.selection.provider
+      && candidate.selection.model === selected.selection.model
+      && (candidate.sourceTokenEnvName ?? candidate.providerEnvName) === sourceKey
+      && typeof candidate.token === 'string'
+      && candidate.token.length > 0,
+  );
+  const scrubber = options.scrubber ?? new SecretScrubber();
+  const siblingTokens = siblings.map(sibling => sibling.token!);
+  const pool = new ProviderTokenPool(siblingTokens, {
+    provider: selected.selection.provider,
+    scrubber,
+    clock: options.clock,
+    exhaustedCooldownMs: options.exhaustedCooldownMs,
+    rateLimitedCooldownMs: options.rateLimitedCooldownMs,
+    authFailedCooldownMs: options.authFailedCooldownMs,
+  });
+
+  const selectedSlot = pool.tokens.indexOf(selected.token);
+  if (selectedSlot >= 0) {
+    pool.selectSlot(selectedSlot);
+  }
+
+  if (options.probeAttempts !== undefined && options.probeAttempts.length > 0) {
+    const attemptByCandidateIndex = new Map<number, ModelCandidateProbeAttempt>();
+    for (const attempt of options.probeAttempts) {
+      attemptByCandidateIndex.set(attempt.index, attempt);
+    }
+    for (const sibling of siblings) {
+      const attempt = attemptByCandidateIndex.get(sibling.index);
+      if (attempt === undefined || attempt.ok) continue;
+      const slot = pool.tokens.indexOf(sibling.token!);
+      if (slot < 0) continue;
+      const classified = attempt.status !== null
+        ? classifyTokenFailoverResponse({ status: attempt.status, bodyText: attempt.reason })
+        : null;
+      const isQuota = classified?.exhausted === true
+        || probeReasonMatchesQuotaCode(attempt.reason)
+        || isQuotaOrBalanceExhaustedMessage(attempt.reason);
+      const severity = resolveProbeCooldownSeverity(isQuota, classified?.severity);
+      pool.markCooldown(slot, {
+        exhausted: isQuota,
+        severity,
+        reason: attempt.reason,
+      });
+    }
+  }
+
+  return pool;
 }

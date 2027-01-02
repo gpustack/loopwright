@@ -4,6 +4,7 @@ import { listBuiltInPiCatalogModels } from '@loopwright/agent-pi/catalog';
 import { TaskpackError } from '../src/types.js';
 import { validateTaskpackV2Manifest, type Json } from '../src/schema.js';
 import {
+  buildCandidateTokenPool,
   parsePiModelsJson,
   resolveTaskpackModelCandidates,
   selectHealthyModelCandidate,
@@ -119,6 +120,38 @@ describe('models-config.ts: validation, token pools, and health selection', () =
     assert.equal(selection.index, 1);
     assert.equal(selection.probed, true);
     assert.equal(selection.attempts.length, 2);
+
+    const now = 50_000;
+    const builtPool = buildCandidateTokenPool(candidates, selection.index, {
+      probeAttempts: selection.attempts,
+      scrubber,
+      clock: () => now,
+    });
+    assert.ok(builtPool, 'buildCandidateTokenPool must return a pre-seeded pool');
+    assert.equal(builtPool.size, 2);
+    assert.equal(builtPool.activeSlot, 1);
+    assert.equal(builtPool.getActiveToken().token, 'tok_good_87654321');
+    const snap = builtPool.getSnapshot();
+    assert.equal(snap.slots[0]?.healthy, false, 'failed startup probe slot must start on cooldown');
+    assert.equal(snap.slots[1]?.healthy, true);
+
+    // Prefix-positioned quota error codes (e.g. 1113_credit_exhausted) must get the 30m exhausted cooldown
+    const prefixQuotaPool = buildCandidateTokenPool(candidates, selection.index, {
+      probeAttempts: [
+        {
+          index: 0,
+          provider: candidates[0]!.selection.provider,
+          model: candidates[0]!.selection.model,
+          api: candidates[0]!.selection.api,
+          ok: false,
+          status: 400,
+          reason: '1113_credit_exhausted',
+        },
+      ],
+      scrubber,
+      clock: () => now,
+    });
+    assert.equal(prefixQuotaPool?.getSnapshot().slots[0]?.cooldownUntilMs, now + 30 * 60_000);
 
     const openaiCatalogModel = listBuiltInPiCatalogModels('openai').find(m => m.reasoning)?.id
       ?? listBuiltInPiCatalogModels('openai')[0]?.id;

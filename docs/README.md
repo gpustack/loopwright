@@ -19,7 +19,7 @@
 - Use for: author task contracts and bind verification evidence
 - Aliases: contracts
 - Guides: [configuration/task-contract.md](configuration/task-contract.md), [contribute/identity.md](contribute/identity.md), [contribute/evidence.md](contribute/evidence.md)
-- Specs: [Specification](../specs/2026-11-05-task-contracts-and-evidence.md), [Multi-Domain Suites, Handoffs, and RunEval](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md)
+- Specs: [Specification](../specs/2026-11-05-task-contracts-and-evidence.md), [Multi-Domain Suites, Handoffs, and RunEval](../specs/2026-11-21-multi-domain-suite-handoff-and-run-eval.md), [Unified Multi-Token Pool and Hot Failover](../specs/2027-01-02-unified-multi-token-pool-hot-failover.md)
 - Code: [core](../packages/core/)
 - Related: [state](#persistent-state-store), [controller](#bounded-controller-and-cli)
 - Skills: [overview](../.agents/skills/loopwright-overview/SKILL.md)
@@ -141,6 +141,7 @@
 | [2026-11-23-evolutionary-campaigns-pareto-archive-and-bundle-export.md](../specs/2026-11-23-evolutionary-campaigns-pareto-archive-and-bundle-export.md) | Evolutionary campaigns (`@loopwright/evolution`), `evolve-block-guard.v1`, plateau `teamEvolution`, `hardwareScope`, and `evolution-bundle.v1` |
 | [2026-11-30-managed-controller-in-process-execution.md](../specs/2026-11-30-managed-controller-in-process-execution.md) | Isolated-host `command.v1` (`direct`), `exec` adapter, portable campaign snapshots, and blocked in-process hardware gate probe |
 | [2026-12-23-general-purpose-pipeline-factory-and-evolution.md](../specs/2026-12-23-general-purpose-pipeline-factory-and-evolution.md) | Decoupled `host-execution` evolution, `git-file`/`http-page` upstreams, `spec.web` tools, composable triggers, handoffs, and bounded `repairChain` |
+| [2027-01-02-unified-multi-token-pool-hot-failover.md](../specs/2027-01-02-unified-multi-token-pool-hot-failover.md) | Unified multi-token credential pool (`@loopwright/core` SDK), startup readiness probing, and mid-run hot failover across Pi, Taskpack, Action, CLI, and Evolution |
 
 ## All pages
 

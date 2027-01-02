@@ -277,6 +277,7 @@ export {
 } from './upstreams.js';
 
 export {
+  buildCandidateTokenPool,
   DEFAULT_PI_MODEL,
   DEFAULT_PI_PROVIDER,
   DEFAULT_PI_THINKING,
@@ -291,6 +292,7 @@ export {
   splitProviderTokens,
   validateTaskpackModelDeclaration,
   validateTaskpackModelsDeclaration,
+  type BuildCandidateTokenPoolOptions,
   type ParsedPiModelEntry,
   type ParsedPiModelsJson,
   type ParsedPiProviderEntry,

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import type { Quantity } from '@loopwright/core';
+import { classifyTokenFailoverResponse, shouldSkipRateLimitRetry, type Quantity } from '@loopwright/core';
 import type { RequestAdmission, TrustedEvidence } from '@loopwright/state';
 import { Admission, stateValue } from './admission.js';
 import { canonical, digest, freeze, object, id, text, snapshot } from './boundary.js';
@@ -116,6 +116,7 @@ export class Sender implements RuntimeBroker {
       if (!assessment.ok) { await this.#context(null, assessment.assessment ?? null, false); refuse('CONTEXT_UNSAFE', '', { phase: 'admission' }); }
       await validateRequestResources(bytes, this.input, turn.kind);
       let previous: string | null = null;
+      const rotatedAwayFrom = new Set<string>();
       for (;;) {
         if (turn.abort.signal.aborted) refuse('CANCELLED', '', { phase: 'admission' });
         const view = stateValue(this.host.store.inspect());
@@ -159,9 +160,60 @@ export class Sender implements RuntimeBroker {
         if (mediaType !== (response.status === 200 ? 'text/event-stream' : 'application/json')) { turn.failure ??= 'PROVIDER_RESPONSE_INVALID'; }
         await publishReceipt(this.host.artifactsDirectory, requestId, 'raw', { version: 1, requestId, operationId, requestDigest, responseDigest: attempt.raw.responseDigest,
           context: attempt.context, status: response.status, rawStop: this.#safeStop(attempt.raw.rawStop), terminationCandidate: attempt.raw.termination, usageCandidate: attempt.raw.usage });
-        const retry = response.status === 429 && attempt.raw.termination === 'confirmed';
+        const failover = attempt.raw.termination === 'confirmed' && response.status !== 200
+          ? classifyTokenFailoverResponse({
+              status: response.status,
+              bodyText: decoded,
+              retryAfterHeader: response.headers.get('retry-after'),
+            })
+          : null;
+        let rotated = false;
+        if (
+          failover !== null
+          && failover.shouldRotate
+          && typeof this.host.reportCredentialFailure === 'function'
+          && !rotatedAwayFrom.has(credential)
+        ) {
+          let retryInPlace = false;
+          try {
+            const decision = await this.host.reportCredentialFailure({
+              provider: this.input.policy.selection.provider,
+              model: this.input.policy.selection.model,
+              destination: this.#destination,
+              failedToken: credential,
+              status: response.status,
+              classification: failover,
+            });
+            rotated = decision?.rotated === true;
+            retryInPlace = rotated && decision?.retryInPlace !== false;
+          } catch {
+            rotated = false;
+            retryInPlace = false;
+            await this.#events('retry_wait', { requestId, operationId, attemptId, code: 'REQUEST_REFUSED', count: 0 }).catch(() => {});
+          }
+          if (retryInPlace) {
+            rotatedAwayFrom.add(credential);
+            await this.#commit(attempt, attempt.raw.usage, attempt.raw.termination, false);
+            const current = stateValue(this.host.store.inspect());
+            const wait = failover.severity === 'rate_limited' && failover.retryAfterMs !== undefined && failover.retryAfterMs > 0
+              ? Math.min(failover.retryAfterMs, 1000)
+              : 0;
+            if (
+              current.ledger.transportRetries < this.input.lock.spec.contract.spec.budgets.maxTransportRetries
+              && current.counts.requests < this.input.policy.limits.requests
+              && (current.clock.remainingTaskMs.safeValue ?? 0) > wait
+            ) {
+              previous = requestId;
+              await this.#events('retry_wait', { requestId, operationId, attemptId, count: wait });
+              if (wait > 0) await this.#delay(wait, turn.abort.signal);
+              continue;
+            }
+          }
+        }
+        const skipSameToken429 = rotated || (failover !== null && shouldSkipRateLimitRetry(response.status, decoded, false));
+        const retry = response.status === 429 && attempt.raw.termination === 'confirmed' && !skipSameToken429;
         if (retry) {
-          await this.#commit(attempt, attempt.raw.usage, attempt.raw.termination, false);
+          if (!attempt.committed) await this.#commit(attempt, attempt.raw.usage, attempt.raw.termination, false);
           const current = stateValue(this.host.store.inspect());
           const wait = response.headers.get('retry-after'), delay = wait === null ? 100 : /^\d+(?:\.\d+)?$/.test(wait) ? Number(wait) * 1000 : Infinity;
           if (Number.isFinite(delay) && delay >= 0 && delay <= 1000 && current.ledger.transportRetries < this.input.lock.spec.contract.spec.budgets.maxTransportRetries && (current.clock.remainingTaskMs.safeValue ?? 0) > delay) {

@@ -179,14 +179,19 @@ export async function constructAdapter(unownedHost: PiHost, input: unknown, port
       refuse('INPUT_INVALID', '/host');
     }
     const hasStreamChecker = Object.hasOwn(unownedHost, 'createCandidateStreamChecker');
+    const hasCredentialFailureReporter = Object.hasOwn(unownedHost, 'reportCredentialFailure');
     const hostFields = [
       'store', 'authority', 'directory', 'artifactsDirectory', 'dockerExecutable', 'dockerSocket', 'runtime', 'resolveCredential',
       ...(hasStreamChecker ? ['createCandidateStreamChecker'] : []),
+      ...(hasCredentialFailureReporter ? ['reportCredentialFailure'] : []),
     ];
     const data = object(unownedHost, hostFields, '/host');
     if (typeof data.resolveCredential !== 'function') refuse('INPUT_INVALID', '/host/resolveCredential');
     if (hasStreamChecker && data.createCandidateStreamChecker !== undefined && typeof data.createCandidateStreamChecker !== 'function') {
       refuse('INPUT_INVALID', '/host/createCandidateStreamChecker');
+    }
+    if (hasCredentialFailureReporter && data.reportCredentialFailure !== undefined && typeof data.reportCredentialFailure !== 'function') {
+      refuse('INPUT_INVALID', '/host/reportCredentialFailure');
     }
     const runtime = validateRuntime(snapshot(data.runtime), '/host/runtime');
     if (!sameIdentity(runtime, prepared.policy.runtime)) refuse('RUNTIME_MISMATCH', '/policy/runtime');
@@ -211,6 +216,9 @@ export async function constructAdapter(unownedHost: PiHost, input: unknown, port
     const rawStreamChecker = typeof data.createCandidateStreamChecker === 'function'
       ? (data.createCandidateStreamChecker as NonNullable<PiHost['createCandidateStreamChecker']>).bind(unownedHost)
       : undefined;
+    const rawReportCredentialFailure = typeof data.reportCredentialFailure === 'function'
+      ? (data.reportCredentialFailure as NonNullable<PiHost['reportCredentialFailure']>).bind(unownedHost)
+      : undefined;
     const host: PiHost = Object.freeze({
       store: data.store as PiHost['store'],
       authority: freeze(snapshot(data.authority)) as unknown as PiHost['authority'],
@@ -220,6 +228,7 @@ export async function constructAdapter(unownedHost: PiHost, input: unknown, port
       dockerSocket: text(data.dockerSocket, '/host/dockerSocket'),
       runtime: freeze(runtime),
       resolveCredential: wrappedResolveCredential,
+      ...(rawReportCredentialFailure !== undefined ? { reportCredentialFailure: rawReportCredentialFailure } : {}),
       createCandidateStreamChecker: () => composeCandidateStreamCheckers(rawStreamChecker?.(), createBuiltInPiStreamChecker(resolvedSecrets)),
     });
     const opened = await constructAdapterFromCaptured(host, prepared, ports);
