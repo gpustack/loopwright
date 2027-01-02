@@ -30,7 +30,7 @@ function inspectOpenAiCompletions(bytes: Uint8Array, source: string, status: num
 
   if (status !== 200) {
     const parsed = parseBoundedJson(source) as { error?: { message?: unknown } };
-    if (parsed && typeof parsed.error === 'object' && parsed.error !== null && [400, 401, 403, 404, 429].includes(status)) {
+    if (parsed && typeof parsed.error === 'object' && parsed.error !== null && [400, 401, 402, 403, 404, 429].includes(status)) {
       termination = 'confirmed';
     }
     return result();
@@ -108,7 +108,7 @@ function inspectOpenAiResponses(bytes: Uint8Array, source: string, status: numbe
 
   if (status !== 200) {
     const parsed = parseBoundedJson(source) as { error?: unknown };
-    if (parsed && typeof parsed.error === 'object' && parsed.error !== null && [400, 401, 403, 404, 429].includes(status)) {
+    if (parsed && typeof parsed.error === 'object' && parsed.error !== null && [400, 401, 402, 403, 404, 429].includes(status)) {
       termination = 'confirmed';
     }
     return result();
@@ -185,6 +185,12 @@ export function inspectRawResponse(
     if (api === 'openai-responses') return inspectOpenAiResponses(bytes, source, status, admission, modelCost);
     if (status !== 200) {
       const error = parseBoundedJson(source) as { type?: unknown; error?: { type?: unknown } };
+      if (status === 402) {
+        if (error?.type === 'error' && typeof error.error === 'object' && error.error !== null && typeof error.error.type === 'string' && error.error.type.length > 0) {
+          termination = 'confirmed';
+        }
+        return result();
+      }
       const expected: Record<number, string> = { 400: 'invalid_request_error', 401: 'authentication_error', 403: 'permission_error', 404: 'not_found_error', 429: 'rate_limit_error' };
       if (error?.type === 'error' && error.error?.type === expected[status] && expected[status]) termination = 'confirmed'; return result();
     }

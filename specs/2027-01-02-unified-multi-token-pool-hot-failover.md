@@ -170,7 +170,7 @@ Environment: local macOS arm64 host (`node v26.15.1`, `npm 11.21.3`).
       Acceptance: `@loopwright/core` exports `parseTokenPoolInput`, `isQuotaOrBalanceExhaustedMessage`, `classifyTokenFailoverResponse`, `classifyTokenFailoverError`, `shouldSkipRateLimitRetry`, `ProviderTokenPool`, `ProviderTokenPoolRegistry`, `executeWithTokenFailover`, and typed constants/interfaces with zero external dependencies, null-prototype validation, immediate `SecretScrubber` registration across all slots, and full unit test coverage for parsing, error classification, non-error echoed-text rejection, sticky rotation, cooldown expiry, earliest-expiry fallback, unknown failed-token guard, startup probing, registry refresh preservation, and wall-budget awareness.
       Verify: `npm run build && npx tsc -p tsconfig.test.json && node scripts/run-tests.mjs --pkg core`
 
-- [ ] **T2 - Pi adapter confirmed HTTP 402 inspection and Sender mid-run hot failover**
+- [x] **T2 - Pi adapter confirmed HTTP 402 inspection and Sender mid-run hot failover**
       Blocked by: T1
       Owns: `packages/agent-pi/src/types.ts`, `packages/agent-pi/src/usage.ts`, `packages/agent-pi/src/adapter.ts`, `packages/agent-pi/src/adapter-v2.ts`, `packages/agent-pi/src/sender.ts`, `packages/agent-pi/src/index.ts`, `packages/agent-pi/test/request-sender.test.ts`, `packages/agent-pi/test/request-usage.test.ts`
       Gate: review

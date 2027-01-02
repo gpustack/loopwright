@@ -27,6 +27,13 @@ test('known context/length failures can settle raw counts while execution still 
 test('terminal HTTP errors never manufacture zero usage or non-execution refunds', () => {
   const bytes = Buffer.from(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }));
   const value = inspectRawResponse(bytes, 429, 'claude-sonnet-5.5'); assert.equal(value.termination, 'confirmed'); assert.equal(value.admission.ok, false); assert.deepEqual(value.usage.inputTokens, { provenance: 'unknown' }); assert.deepEqual(value.usage.outputTokens, { provenance: 'unknown' });
+  const billing402Anthropic = inspectRawResponse(Buffer.from(JSON.stringify({ type: 'error', error: { type: 'billing_error', message: 'Insufficient balance' } })), 402, 'claude-sonnet-5.5', 'anthropic-messages');
+  assert.equal(billing402Anthropic.termination, 'confirmed');
+  assert.equal(billing402Anthropic.admission.ok, false);
+  const billing402OpenAi = inspectRawResponse(Buffer.from(JSON.stringify({ error: { code: 'insufficient_quota', message: 'Payment required' } })), 402, 'gpt-5', 'openai-completions');
+  assert.equal(billing402OpenAi.termination, 'confirmed');
+  const billing402Responses = inspectRawResponse(Buffer.from(JSON.stringify({ error: { code: 'insufficient_quota', message: 'Payment required' } })), 402, 'gpt-5', 'openai-responses');
+  assert.equal(billing402Responses.termination, 'confirmed');
 });
 test('provider event and total response bounds are distinct from private protocol frames', () => {
   const input = wire().toString().replace('"text":""', '"text":' + JSON.stringify('x'.repeat(2_000_000)));

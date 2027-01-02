@@ -1,4 +1,4 @@
-import type { ArtifactManifest, ArtifactRef, Digest, TaskLock } from '@loopwright/core';
+import type { ArtifactManifest, ArtifactRef, Digest, TaskLock, TokenFailoverClassification } from '@loopwright/core';
 import type { Authority, LocalRunStore, Purpose, StateErrorCode } from '@loopwright/state';
 import type { ContextAssessment } from './context.js';
 export type PiContextAssessment = ContextAssessment;
@@ -29,6 +29,17 @@ export interface PiCandidateStreamChecker {
   readonly push: (chunk: Uint8Array) => void;
   readonly finish: () => void;
 }
+export interface PiCredentialFailureReport {
+  readonly provider: string;
+  readonly model: string;
+  readonly destination: string;
+  readonly failedToken: string;
+  readonly status: number;
+  readonly classification: TokenFailoverClassification;
+}
+export interface PiCredentialFailureDecision {
+  readonly rotated: boolean;
+}
 /** Trusted construction only: these functions and paths are never accepted from model policy JSON. */
 export interface PiHost {
   readonly store: LocalRunStore; readonly authority: Authority;
@@ -36,6 +47,7 @@ export interface PiHost {
   readonly dockerExecutable: string; readonly dockerSocket: string;
   readonly runtime: RuntimeIdentity;
   readonly resolveCredential: (binding: { readonly provider: string; readonly model: string; readonly destination: string; readonly purpose: Purpose; readonly runId: string; readonly roleId: string; readonly stepId: string; readonly notAfterMonotonicMs: string; readonly signal: AbortSignal }) => Promise<{ readonly bearerToken: string }>;
+  readonly reportCredentialFailure?: (report: PiCredentialFailureReport) => Promise<PiCredentialFailureDecision> | PiCredentialFailureDecision;
   readonly createCandidateStreamChecker?: () => PiCandidateStreamChecker;
 }
 export interface ResourceIdentity {

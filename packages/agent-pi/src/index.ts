@@ -14,7 +14,8 @@ export type {
 } from './external-mcp.js';
 export type {
   AdapterPolicy, PiAdapter, PiBaselineEntry, PiCandidateArtifactInput, PiCandidateBaseline, PiCandidateBlobArtifact,
-  PiCandidateStreamChecker, PiCapabilities, PiCapture, PiCommand, PiCustomModelCompat, PiCustomProviderConfig,
-  PiError, PiErrorCode, PiEvent, PiContextRecord, PiContextAssessment, PiHost, PiLimits, PiModelCost, PiModelSelection,
-  PiOpenInput, PiOutcome, PiResult, PiSamplingParams, PiThinkingLevel, PiWireApi, ResourceIdentity, RuntimeIdentity,
+  PiCandidateStreamChecker, PiCapabilities, PiCapture, PiCommand, PiCredentialFailureDecision, PiCredentialFailureReport,
+  PiCustomModelCompat, PiCustomProviderConfig, PiError, PiErrorCode, PiEvent, PiContextRecord, PiContextAssessment,
+  PiHost, PiLimits, PiModelCost, PiModelSelection, PiOpenInput, PiOutcome, PiResult, PiSamplingParams,
+  PiThinkingLevel, PiWireApi, ResourceIdentity, RuntimeIdentity,
 } from './types.js';

@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { ProviderTokenPool, admitTask } from '@loopwright/core';
 import { Sender } from '../src/sender.js';
 import { systemPrompt } from '../src/resources.js';
 import { PROVIDER_DESTINATION, validateRequestResources, type FetchIdentity, type ParsedCandidate } from '../src/provider.js';
 import { resolveBuiltInPiCatalogModelName } from '../src/catalog.js';
 import { PiFailure } from '../src/errors.js';
 import { requestFixture, stateGood } from './request-fixtures.js';
+import { sessionInput } from './session-fixtures.js';
 function stream(reason = 'end_turn'): string {
   const events = [{ type: 'message_start', message: { id: 'fixture', role: 'assistant', model: 'claude-sonnet-5.5', content: [], usage: { input_tokens: 4, output_tokens: 0, cache_read_input_tokens: 2, cache_creation_input_tokens: 3 } } },
     { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'OK' } }, { type: 'content_block_stop', index: 0 },
@@ -215,4 +217,166 @@ test('a later accounted turn excludes an earlier retained request with incomplet
     const later = f.sender.finish(); assert.equal(later.status, 'execution_settled'); assert.equal(later.usage, 'complete'); assert.equal(later.requestIds.length, 1); assert.notDeepEqual(later.requestIds, earlier.requestIds);
     const view = stateGood(f.host.store.inspect()); assert.equal(view.ledger.unknownTokenRequests, 1); assert.equal(view.ledger.admittedCalls, 2); assert.equal(f.physical(), 2);
   } finally { await f.cleanup(); }
+});
+
+test('mid-run hot failover rotates sticky token on confirmed 402 and 400-1113 errors, records distinct persistent attempts, and never leaks tokens', async () => {
+  const tokenA = 'SYNTHETIC_POOL_TOKEN_ALPHA_1111';
+  const tokenB = 'SYNTHETIC_POOL_TOKEN_BETA__2222';
+  const tokenC = 'SYNTHETIC_POOL_TOKEN_GAMMA_3333';
+  const pool = new ProviderTokenPool([tokenA, tokenB, tokenC], { provider: 'github-copilot' });
+  const f = await requestFixture(call => {
+    if (call === 1) {
+      return {
+        status: 402,
+        body: JSON.stringify({ type: 'error', error: { type: 'billing_error', message: 'Insufficient balance' } }),
+        headers: { 'content-type': 'application/json' },
+      };
+    }
+    if (call === 2) {
+      return {
+        status: 400,
+        body: JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', code: '1113', message: 'Insufficient balance or no resource package' } }),
+        headers: { 'content-type': 'application/json' },
+      };
+    }
+    return { status: 200, body: stream() };
+  }, () => {
+    const base = sessionInput();
+    const task = structuredClone(base.lock.spec.contract) as { spec: { budgets: { maxTransportRetries: number } } };
+    task.spec.budgets.maxTransportRetries = 3;
+    const admitted = admitTask(task, { admissionId: 'admission-pool-1', runId: base.lock.spec.runId });
+    assert.equal(admitted.ok, true);
+    if (!admitted.ok) throw new Error('admit failed');
+    return { ...base, lock: admitted.value };
+  });
+  try {
+    const hostWithPool = {
+      ...f.host,
+      resolveCredential: async () => ({ bearerToken: pool.getActiveToken().token }),
+      reportCredentialFailure: (report: { readonly failedToken: string; readonly classification: { readonly exhausted: boolean; readonly severity: 'none' | 'rate_limited' | 'auth_failed' | 'quota_exhausted'; readonly reasonCode: string; readonly retryAfterMs?: number | undefined } }) => {
+        const rot = pool.rotate(report.failedToken, {
+          exhausted: report.classification.exhausted,
+          severity: report.classification.severity,
+          reason: report.classification.reasonCode,
+          retryAfterMs: report.classification.retryAfterMs,
+        });
+        return { rotated: rot.rotated };
+      },
+    };
+    const sender = new Sender(hostWithPool, f.input, { fetch: (_url, options) => globalThis.fetch(f.destination, options) });
+    const command = { commandId: 'command-pool-1', text: 'literal owner input', purpose: 'task' as const, repair: 'none' as const };
+    sender.begin('execute', command);
+    const grant = await sender.invoke({ invocation: 1, ...f.input.policy.selection });
+    const identity: FetchIdentity = {
+      invocation: 1,
+      slot: grant.slot,
+      method: 'POST',
+      url: PROVIDER_DESTINATION,
+      headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-initiator': 'user', 'openai-intent': 'conversation-edits' },
+    };
+    const bytes = Buffer.from(JSON.stringify({
+      model: 'claude-sonnet-5.5',
+      system: [{ type: 'text', text: systemPrompt(f.input) + '\n\n<cwd>\n/workspace/candidate\n</cwd>' }],
+      messages: [{ role: 'user', content: command.text }],
+      max_tokens: 1024,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'xhigh' },
+      stream: true,
+    }));
+    const parsed: ParsedCandidate = {
+      invocation: 1,
+      slot: grant.slot,
+      stopReason: 'stop',
+      rawStopReason: 'end_turn',
+      usage: { input: 4, output: 2, cacheRead: 2, cacheWrite: 3 },
+      toolCalls: [],
+    };
+    const reply = await sender.send(identity, bytes);
+    assert.equal(reply.status, 200);
+    await sender.parsed(parsed);
+    const outcome = sender.finish();
+    assert.equal(outcome.status, 'execution_settled');
+    assert.equal(f.physical(), 3);
+    assert.deepEqual(
+      f.captured.map(entry => entry.authorization),
+      [`Bearer ${tokenA}`, `Bearer ${tokenB}`, `Bearer ${tokenC}`],
+    );
+    assert.equal(pool.activeSlot, 2);
+
+    const view = stateGood(f.host.store.inspect());
+    assert.equal(view.ledger.admittedCalls, 3);
+    assert.equal(view.ledger.transportRetries, 2);
+    assert.equal(view.ledger.heldSlots, 0);
+
+    const receiptsDir = join(f.host.artifactsDirectory, 'pi-receipts');
+    for (const file of await readdir(receiptsDir)) {
+      const content = await readFile(join(receiptsDir, file), 'utf8');
+      for (const tok of [tokenA, tokenB, tokenC]) {
+        assert.equal(content.includes(tok), false, `receipt ${file} must not leak ${tok}`);
+      }
+    }
+  } finally { await f.cleanup(); }
+});
+
+test('sender refuses mid-run token rotation on unknown termination and skips pointless 429 retry on quota exhaustion without alternates', async () => {
+  const tokenA = 'SYNTHETIC_POOL_TOKEN_ALPHA_1111';
+  const tokenB = 'SYNTHETIC_POOL_TOKEN_BETA__2222';
+  const pool = new ProviderTokenPool([tokenA, tokenB], { provider: 'github-copilot' });
+  let reportCalls = 0;
+
+  const unknownFix = await requestFixture(() => ({
+    status: 402,
+    body: 'not-valid-json-gateway-html',
+    headers: { 'content-type': 'application/json' },
+  }));
+  try {
+    const sender = new Sender(
+      {
+        ...unknownFix.host,
+        resolveCredential: async () => ({ bearerToken: pool.getActiveToken().token }),
+        reportCredentialFailure: () => {
+          reportCalls += 1;
+          return { rotated: true };
+        },
+      },
+      unknownFix.input,
+      { fetch: (_url, options) => globalThis.fetch(unknownFix.destination, options) },
+    );
+    const command = { commandId: 'command-unknown-402', text: 'literal owner input', purpose: 'task' as const, repair: 'none' as const };
+    sender.begin('execute', command);
+    const grant = await sender.invoke({ invocation: 1, ...unknownFix.input.policy.selection });
+    const identity: FetchIdentity = {
+      invocation: 1,
+      slot: grant.slot,
+      method: 'POST',
+      url: PROVIDER_DESTINATION,
+      headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-initiator': 'user', 'openai-intent': 'conversation-edits' },
+    };
+    const bytes = Buffer.from(JSON.stringify({
+      model: 'claude-sonnet-5.5',
+      system: [{ type: 'text', text: systemPrompt(unknownFix.input) + '\n\n<cwd>\n/workspace/candidate\n</cwd>' }],
+      messages: [{ role: 'user', content: command.text }],
+      max_tokens: 1024,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'xhigh' },
+      stream: true,
+    }));
+    const reply = await sender.send(identity, bytes);
+    assert.equal(reply.status, 402);
+    assert.equal(reportCalls, 0, 'unknown termination must never trigger token rotation');
+    assert.equal(unknownFix.physical(), 1);
+    sender.cancel();
+  } finally { await unknownFix.cleanup(); }
+
+  const quotaFix = await setup(() => ({
+    status: 429,
+    body: JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', code: 'insufficient_quota', message: 'You exceeded your current quota' } }),
+    headers: { 'content-type': 'application/json', 'retry-after': '0' },
+  }));
+  try {
+    const reply = await quotaFix.sender.send(quotaFix.identity, quotaFix.bytes);
+    assert.equal(reply.status, 429);
+    assert.equal(quotaFix.physical(), 1, 'confirmed 429 insufficient_quota without alternate tokens must not retry same token');
+    quotaFix.sender.cancel();
+  } finally { await quotaFix.cleanup(); }
 });
