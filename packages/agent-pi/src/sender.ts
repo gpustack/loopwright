@@ -189,18 +189,23 @@ export class Sender implements RuntimeBroker {
           } catch {
             rotated = false;
             retryInPlace = false;
+            await this.#events('retry_wait', { requestId, operationId, attemptId, code: 'REQUEST_REFUSED', count: 0 }).catch(() => {});
           }
           if (retryInPlace) {
             rotatedAwayFrom.add(credential);
             await this.#commit(attempt, attempt.raw.usage, attempt.raw.termination, false);
             const current = stateValue(this.host.store.inspect());
+            const wait = failover.severity === 'rate_limited' && failover.retryAfterMs !== undefined && failover.retryAfterMs > 0
+              ? Math.min(failover.retryAfterMs, 1000)
+              : 0;
             if (
               current.ledger.transportRetries < this.input.lock.spec.contract.spec.budgets.maxTransportRetries
               && current.counts.requests < this.input.policy.limits.requests
-              && (current.clock.remainingTaskMs.safeValue ?? 0) > 0
+              && (current.clock.remainingTaskMs.safeValue ?? 0) > wait
             ) {
               previous = requestId;
-              await this.#events('retry_wait', { requestId, operationId, attemptId, count: 0 });
+              await this.#events('retry_wait', { requestId, operationId, attemptId, count: wait });
+              if (wait > 0) await this.#delay(wait, turn.abort.signal);
               continue;
             }
           }
