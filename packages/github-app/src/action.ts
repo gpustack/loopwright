@@ -4,6 +4,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile }
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isQuotaOrBalanceExhaustedMessage, type ProviderTokenPool } from '@loopwright/core';
 import { PI_THINKING_LEVELS, PI_WIRE_APIS, STANDARD_PI_PROVIDER_ENV, isOAuthOnlyPiProvider, resolveCatalogModel } from '@loopwright/agent-pi/catalog';
 import { HostMcpRegistry, type ExternalMcpServerConfig, type InProcessMcpServer } from '@loopwright/agent-pi/mcp';
 import { formatDurationMs, formatTokenCount, type AdvisoryDecisionPort, type ReportMcpServerInfo } from '@loopwright/controller';
@@ -64,8 +65,8 @@ import {
   type WorkflowDispatchHandoffReceipt,
 } from './handoff-dispatch.js';
 import {
-  LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV, loadPiModelsJson, resolveDefaultProviderTokenEnv, resolveTaskpackModelCandidates,
-  resolveTaskpackModelSelection, selectHealthyModelCandidate,
+  buildCandidateTokenPool, LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV, loadPiModelsJson, resolveDefaultProviderTokenEnv,
+  resolveTaskpackModelCandidates, resolveTaskpackModelSelection, selectHealthyModelCandidate,
   type ParsedPiModelsJson,
 } from './models-config.js';
 import { resolveActionOutputFormats, writeActionOutputSinks, type RunReportInput } from './output-format.js';
@@ -379,7 +380,8 @@ function shouldRotateModelCandidate(outcome: ActionDelegateOutcome): boolean {
   if (outcome.ok) return false;
   if (/reconcile_required|PUBLICATION_|GATE_/i.test(outcome.detail)) return false;
   if (outcome.retryableProviderFailure !== undefined) return outcome.retryableProviderFailure;
-  return /PROVIDER_RESPONSE_INVALID|PROVIDER_TIMEOUT|MODEL_UNAVAILABLE|insufficient_quota|quota|rate_limit|http_402|http_429|1113/i.test(outcome.detail);
+  return isQuotaOrBalanceExhaustedMessage(outcome.detail)
+    || /PROVIDER_RESPONSE_INVALID|PROVIDER_TIMEOUT|MODEL_UNAVAILABLE|insufficient_quota|quota|rate_limit|http_402|http_429|1113/i.test(outcome.detail);
 }
 
 async function invokeDelegateForCandidate(
@@ -3035,6 +3037,7 @@ export async function runGitHubActionEntrypoint(
     }
 
     let currentPos = 0;
+    let startupProbeAttempts: readonly import('@loopwright/taskpack').ModelCandidateProbeAttempt[] = [];
     if (input.dryRun !== true && candidates.length >= 2) {
       try {
         const selected = await selectHealthyModelCandidate(candidates, {
@@ -3043,6 +3046,7 @@ export async function runGitHubActionEntrypoint(
           scrubber,
         });
         currentPos = selected.index;
+        startupProbeAttempts = selected.attempts;
       } catch (error) {
         if (error instanceof GitHubAppError) {
           return blocked(error.code, error.message);
@@ -3050,6 +3054,10 @@ export async function runGitHubActionEntrypoint(
         throw error;
       }
     }
+    let activeTokenPool: ProviderTokenPool | undefined = buildCandidateTokenPool(candidates, currentPos, {
+      probeAttempts: startupProbeAttempts,
+      scrubber,
+    });
 
     let localGateServer: LocalCommandGateServer | undefined;
     let publisherServer: NativePullRequestPublisherServer | undefined;
@@ -3285,6 +3293,7 @@ export async function runGitHubActionEntrypoint(
           repositoryRoot: realRepositoryRoot,
           runtimeEnv,
           ephemeralEnv,
+          resolveTokenPool: () => activeTokenPool,
           scrubber,
           mcpRegistry,
           mcpServers: stepMcpMetadata,
@@ -3363,6 +3372,10 @@ export async function runGitHubActionEntrypoint(
           }
           currentPos = currentPos + 1 + nextSelected.index;
           activeCandidate = candidates[currentPos]!;
+          activeTokenPool = buildCandidateTokenPool(candidates, currentPos, {
+            probeAttempts: nextSelected.attempts,
+            scrubber,
+          });
           activeContextWindow = resolveCatalogModel(activeCandidate.selection).record.contextWindow;
           attemptSeq += 1;
           emitProgress?.(

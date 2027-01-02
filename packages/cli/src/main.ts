@@ -5,11 +5,11 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from '
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { SecretScrubber as CoreSecretScrubber } from '@loopwright/core';
+import { ProviderTokenPoolRegistry, SecretScrubber as CoreSecretScrubber, type ProviderTokenPool } from '@loopwright/core';
 import { STANDARD_PI_PROVIDER_ENV } from '@loopwright/agent-pi/catalog';
 import { createWebMcpServer, HostMcpRegistry, type InProcessMcpServer } from '@loopwright/agent-pi/mcp';
 import { compilePlan, formatRunReport, inspectRun, loadTrustedConfiguration, parseReportOutputFormats, readStatus, reconcileCycle, resumeCycle, resumeCycleWithPorts, runCycle, runCycleWithPorts, stepCancel, stepNext, stepSubmit, type ControllerDiagnostic, type ControllerPorts, type CycleExecution, type InspectRunValue, type LoadedConfiguration, type ReportCheckItem, type ReportModelInfo, type ReportOutputFormat, type RoleModelOverride, type RunReportInput, type StepTickResult } from '@loopwright/controller';
-import { alignBaselineRevisions, assertCleanArtifact, assertWebSandboxPosture, BASELINE_CONFLICT_REASON, buildDefaultAuthorPrompt, checkTaskpackSuite, collectHostCredentialEnvNames, collectManifestSecretEnvNames, collectMcpReferencedEnvNames, collectWebReferencedEnvNames, compileDeclarativeTaskpack, computeTaskpackDigests, createTaskpackDecisionPort, DEFAULT_HOST_BUDGETS, DEFAULT_LOCAL_COMMAND_GATE_ENV, discoverTaskpackUpstreamsV2, evaluateUpstreamIntakeDisposition, executeTurnkeyCycle, finalizeLocalTurnkeyMemory, formatWorkspaceResourcesManifest, insideRoot, isWebEnabled, loadDeclarativeTaskpack, loadPiModelsJson, LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV, normalizeRelativePath, openStagedTaskpackStepGate, parseActionInputLimits, parseAllowedHostMounts, parseBaselineAlignmentPolicy, parseLoopwrightEnvLimits, readBoundedRegularFile, REPOSITORY_FULL_NAME_PATTERN, resolveDefaultProviderTokenEnv, resolveDigestLockfilePath, resolveExternalMcpConfigs, resolveRepositoryAndRevisions, resolveTaskpackModelCandidates, resolveTaskpackModelSelection, resolveTaskpackSuite, runTaskpackPreflight, SecretScrubber, selectHealthyModelCandidate, serializePrettyYaml, stageCompiledInstructionResources, stageTaskpackForStep, startLocalCommandGateServer, TaskpackError, validateGateToolchainPath, verifyDigestLockfile, writeDigestLockfile, type BaselineAlignmentOverride, type BaselineAlignmentResult, type CompiledTaskpack, type ExecutionHostPolicy, type HostGateEndpointPlan, type HostRoleSelection, type HostTaskpackBindings, type LoadedTaskpackSuite, type LocalCommandGateServer, type ParsedPiModelsJson, type PiThinkingLevel, type ResolvedModelCandidate, type RunTaskpackPreflightResult, type StagedTaskpackStepGateHandle, type SuiteResolutionResult, type TaskpackErrorCode, type TaskpackManifest, type TaskpackUpstreamRecord, type TurnkeyCycleAttemptSummary, type WrittenCompiledTaskpack } from '@loopwright/taskpack';
+import { alignBaselineRevisions, assertCleanArtifact, assertWebSandboxPosture, BASELINE_CONFLICT_REASON, buildCandidateTokenPool, buildDefaultAuthorPrompt, checkTaskpackSuite, collectHostCredentialEnvNames, collectManifestSecretEnvNames, collectMcpReferencedEnvNames, collectWebReferencedEnvNames, compileDeclarativeTaskpack, computeTaskpackDigests, createTaskpackDecisionPort, DEFAULT_HOST_BUDGETS, DEFAULT_LOCAL_COMMAND_GATE_ENV, discoverTaskpackUpstreamsV2, evaluateUpstreamIntakeDisposition, executeTurnkeyCycle, finalizeLocalTurnkeyMemory, formatWorkspaceResourcesManifest, insideRoot, isWebEnabled, loadDeclarativeTaskpack, loadPiModelsJson, LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV, normalizeRelativePath, openStagedTaskpackStepGate, parseActionInputLimits, parseAllowedHostMounts, parseBaselineAlignmentPolicy, parseLoopwrightEnvLimits, readBoundedRegularFile, REPOSITORY_FULL_NAME_PATTERN, resolveDefaultProviderTokenEnv, resolveDigestLockfilePath, resolveExternalMcpConfigs, resolveRepositoryAndRevisions, resolveTaskpackModelCandidates, resolveTaskpackModelSelection, resolveTaskpackSuite, runTaskpackPreflight, SecretScrubber, selectHealthyModelCandidate, serializePrettyYaml, stageCompiledInstructionResources, stageTaskpackForStep, startLocalCommandGateServer, TaskpackError, validateGateToolchainPath, verifyDigestLockfile, writeDigestLockfile, type BaselineAlignmentOverride, type BaselineAlignmentResult, type CompiledTaskpack, type ExecutionHostPolicy, type HostGateEndpointPlan, type HostRoleSelection, type HostTaskpackBindings, type LoadedTaskpackSuite, type LocalCommandGateServer, type ModelCandidateProbeAttempt, type ParsedPiModelsJson, type PiThinkingLevel, type ResolvedModelCandidate, type RunTaskpackPreflightResult, type StagedTaskpackStepGateHandle, type SuiteResolutionResult, type TaskpackErrorCode, type TaskpackManifest, type TaskpackUpstreamRecord, type TurnkeyCycleAttemptSummary, type WrittenCompiledTaskpack } from '@loopwright/taskpack';
 import { EVOLVE_ACTIONS, parseArguments, UsageError, type Arguments } from './arguments.js';
 import { appendStepSummary, initDraft, writeOutput } from './draft.js';
 import { evaluateClosureMatrix, CLOSURE_FALSIFICATION_FORBIDDEN, type ClosureMatrixReport } from './closure.js';
@@ -1382,6 +1382,7 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
     }
 
     let activeCandidate: ResolvedModelCandidate | undefined;
+    let activeTokenPool: ProviderTokenPool | undefined;
     if (isAutoNoChange) {
       try {
         const ncCandidates = resolveTaskpackModelCandidates(manifest, buildBindings(), {
@@ -1390,6 +1391,7 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
           scrubber,
         });
         activeCandidate = ncCandidates[0];
+        activeTokenPool = buildCandidateTokenPool(ncCandidates, 0, { scrubber });
       } catch (err) {
         if (err instanceof TaskpackError && err.code === 'PROVIDER_OAUTH_UNSUPPORTED') throw err;
         activeCandidate = undefined;
@@ -1414,12 +1416,20 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
         env: process.env,
         scrubber,
       });
+      let selectedIdx = 0;
+      let startupProbeAttempts: readonly ModelCandidateProbeAttempt[] = [];
       if (candidates.length >= 2) {
         const selected = await selectHealthyModelCandidate(candidates, { scrubber });
-        activeCandidate = candidates[selected.index];
+        selectedIdx = selected.index;
+        startupProbeAttempts = selected.attempts;
+        activeCandidate = candidates[selectedIdx];
       } else {
         activeCandidate = candidates[0];
       }
+      activeTokenPool = buildCandidateTokenPool(candidates, selectedIdx, {
+        probeAttempts: startupProbeAttempts,
+        scrubber,
+      });
     }
 
     const effectiveMcpDecls = manifest.spec.mcp?.servers ?? [];
@@ -1566,6 +1576,7 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
         taskpack: writtenTaskpack,
         runtimeEnv: process.env,
         ephemeralEnv,
+        ...(activeTokenPool !== undefined ? { tokenPool: activeTokenPool } : {}),
         scrubber,
         ...(mcpRegistry !== undefined ? { mcpRegistry } : {}),
         ...(stepMcpMetadata !== undefined ? { mcpServers: stepMcpMetadata } : {}),
@@ -2055,10 +2066,12 @@ async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> 
           taskpackScrubber: scrubber,
         })
       : undefined;
+    const campaignTokenPoolRegistry = new ProviderTokenPoolRegistry({ scrubber });
     const evaluator = createCliEvolutionEvaluator({
       repositoryRoot,
       coreScrubber,
       taskpackScrubber: scrubber,
+      tokenPoolRegistry: campaignTokenPoolRegistry,
       allowUnisolatedWeb,
       ...(seedContext !== undefined ? { seedContext } : {}),
     });
@@ -2070,6 +2083,7 @@ async function runEvolveCommand(args: Arguments, emit: EmitFn): Promise<number> 
       const supervisorRunner = createCliEvolutionSupervisorRunner({
         coreScrubber,
         taskpackScrubber: scrubber,
+        tokenPoolRegistry: campaignTokenPoolRegistry,
         signal,
       });
       const res = action === 'run'

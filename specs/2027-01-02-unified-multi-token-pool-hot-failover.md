@@ -183,7 +183,7 @@ Environment: local macOS arm64 host (`node v26.15.1`, `npm 11.21.3`).
       Acceptance: `splitProviderTokens` delegates parsing to `parseTokenPoolInput` while preserving `TaskpackError` validation; `buildCandidateTokenPool` seeds a `ProviderTokenPool` from expanded candidates and startup probe attempts; `executeTurnkeyCycle` and `runTurnkeyTaskpack` wire `tokenPool` into `wrappedHost.resolveCredential` and `wrappedHost.reportCredentialFailure` with full `SecretScrubber` registration and secret-free rotation logs.
       Verify: `npm run build && npx tsc -p tsconfig.test.json && node scripts/run-tests.mjs --pkg taskpack`
 
-- [ ] **T4 - GitHub Action, CLI, Evolution wiring, and isolated SDK pack verification**
+- [x] **T4 - GitHub Action, CLI, Evolution wiring, and isolated SDK pack verification**
       Blocked by: T3
       Owns: `packages/github-app/src/action.ts`, `packages/github-app/src/models-config.ts`, `packages/cli/src/main.ts`, `packages/cli/src/evolve.ts`, `packages/github-app/test/control-plane-action.test.ts`, `packages/cli/test/npm-pack.test.ts`, `packages/cli/test/evolve-token-pool.test.ts`
       Acceptance: `action.ts` wires pre-seeded `ProviderTokenPool` into turnkey cycles and aligns `shouldRotateModelCandidate` with `isQuotaOrBalanceExhaustedMessage`; `cli/src/main.ts` wires `ProviderTokenPool` into local taskpack runs; `cli/src/evolve.ts` shares a campaign-persistent `ProviderTokenPoolRegistry` across generations/islands; `npm-pack.test.ts` validates isolated Node 26.x ESM and `NodeNext` `tsc --noEmit` imports of `@gpustack/loopwright/core` token-pool exports.
