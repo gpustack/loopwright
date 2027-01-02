@@ -1,6 +1,6 @@
 # Spec: Unified Multi-Token Pool with Startup Probe and Mid-Run Hot Failover
 
-Status: Building
+Status: Shipped
 Type: Feature
 
 ## Summary
@@ -189,7 +189,7 @@ Environment: local macOS arm64 host (`node v26.15.1`, `npm 11.21.3`).
       Acceptance: `action.ts` wires pre-seeded `ProviderTokenPool` into turnkey cycles and aligns `shouldRotateModelCandidate` with `isQuotaOrBalanceExhaustedMessage`; `cli/src/main.ts` wires `ProviderTokenPool` into local taskpack runs; `cli/src/evolve.ts` shares a campaign-persistent `ProviderTokenPoolRegistry` across generations/islands; `npm-pack.test.ts` validates isolated Node 26.x ESM and `NodeNext` `tsc --noEmit` imports of `@gpustack/loopwright/core` token-pool exports.
       Verify: `npm run build && npx tsc -p tsconfig.test.json && node scripts/run-tests.mjs --pkg github-app && node scripts/run-tests.mjs --pkg cli`
 
-- [ ] **T5 - Documentation index sync and full repository validation**
+- [x] **T5 - Documentation index sync and full repository validation**
       Blocked by: T4
       Owns: `docs/README.md`, `specs/2027-01-02-unified-multi-token-pool-hot-failover.md`
       Acceptance: `docs/README.md` indexes the new spec in `## Specs`; `npm run build`, `npm run typecheck`, `npm run lint`, `npm run lint:docs`, `npm run site`, and `npm test` all pass with zero errors.
