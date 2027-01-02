@@ -381,7 +381,7 @@ function shouldRotateModelCandidate(outcome: ActionDelegateOutcome): boolean {
   if (/reconcile_required|PUBLICATION_|GATE_/i.test(outcome.detail)) return false;
   if (outcome.retryableProviderFailure !== undefined) return outcome.retryableProviderFailure;
   return isQuotaOrBalanceExhaustedMessage(outcome.detail)
-    || /PROVIDER_RESPONSE_INVALID|PROVIDER_TIMEOUT|MODEL_UNAVAILABLE|insufficient_quota|quota|rate_limit|http_402|http_429|1113/i.test(outcome.detail);
+    || /PROVIDER_RESPONSE_INVALID|PROVIDER_TIMEOUT|MODEL_UNAVAILABLE|rate_limit|http_402|http_429/i.test(outcome.detail);
 }
 
 async function invokeDelegateForCandidate(
@@ -3037,7 +3037,7 @@ export async function runGitHubActionEntrypoint(
     }
 
     let currentPos = 0;
-    let startupProbeAttempts: readonly import('@loopwright/taskpack').ModelCandidateProbeAttempt[] = [];
+    const accumulatedProbeAttempts: import('@loopwright/taskpack').ModelCandidateProbeAttempt[] = [];
     if (input.dryRun !== true && candidates.length >= 2) {
       try {
         const selected = await selectHealthyModelCandidate(candidates, {
@@ -3046,7 +3046,7 @@ export async function runGitHubActionEntrypoint(
           scrubber,
         });
         currentPos = selected.index;
-        startupProbeAttempts = selected.attempts;
+        accumulatedProbeAttempts.push(...selected.attempts);
       } catch (error) {
         if (error instanceof GitHubAppError) {
           return blocked(error.code, error.message);
@@ -3055,7 +3055,7 @@ export async function runGitHubActionEntrypoint(
       }
     }
     let activeTokenPool: ProviderTokenPool | undefined = buildCandidateTokenPool(candidates, currentPos, {
-      probeAttempts: startupProbeAttempts,
+      probeAttempts: accumulatedProbeAttempts,
       scrubber,
     });
 
@@ -3370,10 +3370,20 @@ export async function runGitHubActionEntrypoint(
             };
             break;
           }
+          accumulatedProbeAttempts.push({
+            index: activeCandidate.index,
+            provider: activeCandidate.selection.provider,
+            model: activeCandidate.selection.model,
+            api: activeCandidate.selection.api,
+            ok: false,
+            status: null,
+            reason: scrubber.scrub(lastOutcome.detail).slice(0, 160),
+          });
+          accumulatedProbeAttempts.push(...nextSelected.attempts);
           currentPos = currentPos + 1 + nextSelected.index;
           activeCandidate = candidates[currentPos]!;
           activeTokenPool = buildCandidateTokenPool(candidates, currentPos, {
-            probeAttempts: nextSelected.attempts,
+            probeAttempts: accumulatedProbeAttempts,
             scrubber,
           });
           activeContextWindow = resolveCatalogModel(activeCandidate.selection).record.contextWindow;

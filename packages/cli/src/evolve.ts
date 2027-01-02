@@ -682,7 +682,7 @@ function createEvolutionOpenAdapter(options: {
   readonly mcpRegistry?: HostMcpRegistry | undefined;
   readonly tokenPool?: ProviderTokenPool | undefined;
   readonly triedTokens?: ReadonlySet<string> | undefined;
-  readonly onTokenRotated?: (() => void) | undefined;
+  readonly onTokenRotated?: ((nextToken: string) => void) | undefined;
   readonly onAfterExecute?: ((candidateDir: string, stepId: string, roleId: string) => Promise<void> | void) | undefined;
   readonly onAfterCapture?: ((artifactsDirectory: string, sessionArtifactName: string) => Promise<void> | void) | undefined;
 }): NonNullable<ControllerPorts['openAdapter']> {
@@ -766,9 +766,11 @@ function createEvolutionOpenAdapter(options: {
                 excludeTokens: triedTokens,
               });
               if (rot.rotated && rot.nextToken !== null && triedTokens?.has(rot.nextToken) !== true) {
-                effectiveEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = rot.nextToken;
+                if (Object.hasOwn(effectiveEnv, LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV)) {
+                  effectiveEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = rot.nextToken;
+                }
                 scrubber.register(rot.nextToken);
-                onTokenRotated?.();
+                onTokenRotated?.(rot.nextToken);
               }
               return { rotated: rot.rotated, retryInPlace: false };
             },
@@ -1263,19 +1265,25 @@ export function createCliEvolutionEvaluator(options: {
       }));
       const triedTokens = new Set<string>();
       const maxTokenHops = candidateTokenPool !== undefined && candidateTokenPool.size > 1 ? candidateTokenPool.size : 1;
+      let nextHopToken: string | null = candidateTokenPool !== undefined && candidateTokenPool.size > 0
+        ? candidateTokenPool.getActiveToken().token
+        : null;
       let activeAttemptRunId = attemptRunId;
-      let cycleResult!: Awaited<ReturnType<typeof runCycleWithPorts>>;
+      let cycleResult: Awaited<ReturnType<typeof runCycleWithPorts>> | undefined;
 
       try {
         for (let tokenHop = 0; tokenHop < maxTokenHops; tokenHop += 1) {
-          activeAttemptRunId = makeAttemptRunId(runId, tokenHop);
-          if (candidateTokenPool !== undefined && candidateTokenPool.size > 0) {
-            const hopToken = candidateTokenPool.getActiveToken().token;
-            triedTokens.add(hopToken);
+          if (nextHopToken !== null) {
+            if (triedTokens.has(nextHopToken)) {
+              break;
+            }
+            triedTokens.add(nextHopToken);
             if (activeCandidate?.usesActiveTokenEnv) {
-              effectiveEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = hopToken;
+              effectiveEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = nextHopToken;
             }
           }
+          activeAttemptRunId = makeAttemptRunId(runId, tokenHop);
+          // Re-load per hop so CredentialVault binds the rotated effectiveEnv token into the fresh fenced run.
           const loaded = await loadTrustedConfiguration({
             configPath: writtenTaskpack.configPath,
             registryPath: writtenTaskpack.registryPath,
@@ -1290,7 +1298,7 @@ export function createCliEvolutionEvaluator(options: {
             );
           }
 
-          let rotatedToUntriedToken = false;
+          let rotatedNextToken: string | null = null;
           const ports: ControllerPorts = {
             policyProfile: 'local',
             allowWorkflowWrites: false,
@@ -1309,7 +1317,7 @@ export function createCliEvolutionEvaluator(options: {
               mcpRegistry,
               ...(candidateTokenPool !== undefined ? { tokenPool: candidateTokenPool } : {}),
               triedTokens,
-              onTokenRotated: () => { rotatedToUntriedToken = true; },
+              onTokenRotated: token => { rotatedNextToken = token; },
               onAfterExecute: async candidateDir => {
                 latestCandidateSlice = await extractSliceFromWorkspaceDir(
                   candidateDir,
@@ -1381,18 +1389,25 @@ export function createCliEvolutionEvaluator(options: {
             && (cycleResult.value.result.spec.status === 'completed' || cycleResult.value.result.spec.status === 'no_change');
           if (
             succeeded
-            || !rotatedToUntriedToken
+            || rotatedNextToken === null
+            || triedTokens.has(rotatedNextToken)
             || noveltyRejectedOutcome !== null
             || cycleAbort.signal.aborted
             || tokenHop + 1 >= maxTokenHops
           ) {
             break;
           }
+          nextHopToken = rotatedNextToken;
           latestCandidateSlice = undefined;
           noveltyScreened = false;
+          noveltyDecisionOut = undefined;
         }
       } finally {
         proposal.signal?.removeEventListener('abort', onExternalAbort);
+      }
+
+      if (cycleResult === undefined) {
+        throw new evolution.EvolutionError('EVOLUTION_STORE_ERROR', 'child evolution cycle did not execute');
       }
 
       const childRunRelPath = `runs/${proposal.individualId}/controller/${activeAttemptRunId}`;
@@ -1443,7 +1458,7 @@ export function createCliEvolutionEvaluator(options: {
       }
 
       const runSucceeded = cycleStatus === 'completed';
-      const artifactsDir = join(runRoot, attemptRunId, 'artifacts');
+      const artifactsDir = join(runRoot, activeAttemptRunId, 'artifacts');
       const collected = await evolution.collectChildBenchmarkArtifacts(
         artifactsDir,
         runSucceeded,

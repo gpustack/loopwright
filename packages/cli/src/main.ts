@@ -1391,6 +1391,7 @@ async function runTaskpackCommand(args: Arguments, json: boolean, emit: EmitFn):
           scrubber,
         });
         activeCandidate = ncCandidates[0];
+        // Skip startup probing on the auto-no-change fast path; still build pool for mid-run failover.
         activeTokenPool = buildCandidateTokenPool(ncCandidates, 0, { scrubber });
       } catch (err) {
         if (err instanceof TaskpackError && err.code === 'PROVIDER_OAUTH_UNSUPPORTED') throw err;
