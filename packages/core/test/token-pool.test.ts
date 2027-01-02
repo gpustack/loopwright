@@ -294,25 +294,39 @@ describe('token-pool.ts: parsing, error classification, sticky failover, startup
     assert.equal(snap.slots[1]?.healthy, true);
     assert.equal(snap.slots[2]?.healthy, true);
 
-    // Hanging probeFn is bounded by hard slot timeout and receives shorter transient cooldown
-    const hangPool = new ProviderTokenPool([TOK_A, TOK_B], {
-      provider: 'zai',
-      scrubber,
-      clock: () => now,
-    });
-    const hangRes = await hangPool.probeStartup(
-      async token => {
-        if (token === TOK_A) {
-          return await new Promise(() => undefined);
-        }
-        return { ok: true, status: 200, reason: 'ok' };
-      },
-      { perSlotTimeoutMs: 60, totalTimeoutMs: 500 },
-    );
-    assert.equal(hangRes.ok, true);
-    assert.equal(hangRes.slot, 1);
-    assert.equal(hangRes.attempts[0]?.reason, 'probe_slot_timeout');
-    assert.equal(hangPool.getSnapshot().slots[0]?.cooldownUntilMs, now + DEFAULT_TRANSIENT_PROBE_COOLDOWN_MS);
+    // Hanging probeFn is bounded by hard slot timeout and late rejections never cause unhandledRejection
+    let unhandledRejectionSeen = false;
+    const onUnhandled = (): void => { unhandledRejectionSeen = true; };
+    process.once('unhandledRejection', onUnhandled);
+    let rejectLateProbe: ((err: Error) => void) | undefined;
+    try {
+      const hangPool = new ProviderTokenPool([TOK_A, TOK_B], {
+        provider: 'zai',
+        scrubber,
+        clock: () => now,
+      });
+      const hangRes = await hangPool.probeStartup(
+        async token => {
+          if (token === TOK_A) {
+            return await new Promise((_, reject) => {
+              rejectLateProbe = reject;
+            });
+          }
+          return { ok: true, status: 200, reason: 'ok' };
+        },
+        { perSlotTimeoutMs: 60, totalTimeoutMs: 500 },
+      );
+      assert.equal(hangRes.ok, true);
+      assert.equal(hangRes.slot, 1);
+      assert.equal(hangRes.attempts[0]?.reason, 'probe_slot_timeout');
+      assert.equal(hangPool.getSnapshot().slots[0]?.cooldownUntilMs, now + DEFAULT_TRANSIENT_PROBE_COOLDOWN_MS);
+
+      rejectLateProbe?.(new Error('late probe network abort'));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(unhandledRejectionSeen, false);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 
   it('preserves active slot and cooldown state across ProviderTokenPoolRegistry refreshes', () => {
@@ -395,5 +409,20 @@ describe('token-pool.ts: parsing, error classification, sticky failover, startup
     assert.equal(budgetAttempts, 1);
     assert.deepEqual(recordedAttemptErrors, [0]);
     assert.equal(budgetPool.activeSlot, 0);
+
+    // Throwing onAttemptError must never mask the provider error or prevent failover
+    const callbackThrowPool = new ProviderTokenPool([TOK_A, TOK_B], { provider: 'zai', clock: () => now });
+    const cbRes = await executeWithTokenFailover({
+      pool: callbackThrowPool,
+      onAttemptError: () => { throw new Error('telemetry sink exploded'); },
+      executeAttempt: async token => {
+        if (token === TOK_A) {
+          throw Object.assign(new Error('payment required'), { code: 'LLM_HTTP_402', httpStatus: 402 });
+        }
+        return 'recovered-despite-callback-throw';
+      },
+    });
+    assert.equal(cbRes.value, 'recovered-despite-callback-throw');
+    assert.equal(cbRes.slot, 1);
   });
 });

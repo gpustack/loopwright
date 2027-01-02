@@ -523,6 +523,12 @@ interface InternalSlotMeta {
   lastReasonCode: string | null;
 }
 
+const PREVALIDATED_TOKENS = Symbol('loopwright.tokenPool.prevalidated');
+
+interface InternalProviderTokenPoolOptions extends ProviderTokenPoolOptions {
+  readonly [PREVALIDATED_TOKENS]?: boolean | undefined;
+}
+
 /**
  * Unified sticky multi-token credential pool supporting startup readiness probing,
  * severity-tiered cooldowns, cooldown expiry, earliest-expiry fallback, unknown-token guards,
@@ -540,7 +546,8 @@ export class ProviderTokenPool {
   readonly #slotMetaByToken = new Map<string, InternalSlotMeta>();
   #activeSlot = 0;
 
-  constructor(tokens: readonly string[], options: ProviderTokenPoolOptions = {}, prevalidated = false) {
+  constructor(tokens: readonly string[], options: ProviderTokenPoolOptions = {}) {
+    const internalOptions = options as InternalProviderTokenPoolOptions;
     this.#provider = options.provider?.trim() || 'default';
     this.#scrubber = options.scrubber ?? new SecretScrubber();
     this.#clock = options.clock ?? ((): number => Date.now());
@@ -568,7 +575,7 @@ export class ProviderTokenPool {
       1,
       24 * 60 * 60_000,
     );
-    if (prevalidated) {
+    if (internalOptions[PREVALIDATED_TOKENS] === true) {
       this.#tokens = Object.freeze([...tokens]);
       for (const token of this.#tokens) {
         this.#scrubber.register(token);
@@ -598,7 +605,7 @@ export class ProviderTokenPool {
       validateToken: options.validateToken,
       envName: options.envName,
     });
-    return new ProviderTokenPool(tokens, {
+    const internalOptions: InternalProviderTokenPoolOptions = {
       provider: options.provider,
       scrubber,
       clock: options.clock,
@@ -606,7 +613,9 @@ export class ProviderTokenPool {
       rateLimitedCooldownMs: options.rateLimitedCooldownMs,
       authFailedCooldownMs: options.authFailedCooldownMs,
       transientProbeCooldownMs: options.transientProbeCooldownMs,
-    }, true);
+      [PREVALIDATED_TOKENS]: true,
+    };
+    return new ProviderTokenPool(tokens, internalOptions);
   }
 
   get provider(): string {
@@ -895,10 +904,9 @@ export class ProviderTokenPool {
           }, slotTimeoutMs);
           timeoutHandle.unref();
         });
-        outcome = await Promise.race([
-          probeFn(token, { slot, timeoutMs: slotTimeoutMs }),
-          timeoutPromise,
-        ]);
+        const probePromise = probeFn(token, { slot, timeoutMs: slotTimeoutMs });
+        probePromise.catch(() => { /* observe late rejections after timeout wins the race */ });
+        outcome = await Promise.race([probePromise, timeoutPromise]);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'probe_error';
         outcome = { ok: false, status: null, reason: msg };
@@ -1091,14 +1099,16 @@ export class ProviderTokenPoolRegistry {
     ) {
       return existing;
     }
-    const next = new ProviderTokenPool(tokens, {
+    const internalOptions: InternalProviderTokenPoolOptions = {
       provider: providerKey,
       scrubber: effectiveScrubber,
       clock: this.#clock,
       exhaustedCooldownMs: this.#exhaustedCooldownMs,
       rateLimitedCooldownMs: this.#rateLimitedCooldownMs,
       authFailedCooldownMs: this.#authFailedCooldownMs,
-    }, true);
+      [PREVALIDATED_TOKENS]: true,
+    };
+    const next = new ProviderTokenPool(tokens, internalOptions);
     if (existing !== undefined) {
       next._copyStateFrom(existing);
     }
@@ -1229,7 +1239,11 @@ export async function executeWithTokenFailover<T>(
         failovers,
       });
     } catch (err) {
-      options.onAttemptError?.(err, { slot: currentSlot, attempt });
+      try {
+        options.onAttemptError?.(err, { slot: currentSlot, attempt });
+      } catch {
+        // Host telemetry callback failures must never mask the provider error or bypass failover.
+      }
       const classification = classify(err);
       const hasMoreAttempts = attempt + 1 < maxAttempts;
       if (
