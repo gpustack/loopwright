@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import {
   ProviderTokenPool,
+  QUOTA_OR_BALANCE_ERROR_CODES,
   classifyTokenFailoverResponse,
   isQuotaOrBalanceExhaustedMessage,
   parseTokenPoolInput,
@@ -599,11 +600,11 @@ export function splitProviderTokens(
       scrubber,
       envName,
     });
-  } catch {
-    bindingInvalid(
-      `provider token in environment variable "${envName}" contains invalid characters or exceeds 4096 bytes`,
-      `/credentials/${envName}`,
-    );
+  } catch (err) {
+    const detail = err instanceof RangeError
+      ? err.message
+      : `provider token in environment variable "${envName}" contains invalid characters or exceeds 4096 bytes`;
+    bindingInvalid(detail, `/credentials/${envName}`);
   }
 }
 
@@ -1212,8 +1213,24 @@ export interface BuildCandidateTokenPoolOptions extends Omit<ProviderTokenPoolOp
   readonly scrubber?: SecretScrubber | undefined;
 }
 
-const PROBE_QUOTA_REASON_CODE_RE =
-  /(?:^|_)(?:1113|1308|1309|1310|insufficient_quota|insufficient_balance|quota_exceeded|billing_hard_limit_reached)(?:_|$)/i;
+function probeReasonMatchesQuotaCode(reason: string): boolean {
+  const lower = reason.toLowerCase();
+  for (const code of QUOTA_OR_BALANCE_ERROR_CODES) {
+    if (lower === code || lower.endsWith(`_${code}`) || lower.includes(`_${code}_`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveProbeCooldownSeverity(
+  isQuota: boolean,
+  classifiedSeverity: TokenFailoverSeverity | undefined,
+): TokenFailoverSeverity {
+  if (isQuota) return 'quota_exhausted';
+  if (classifiedSeverity !== undefined && classifiedSeverity !== 'none') return classifiedSeverity;
+  return 'rate_limited';
+}
 
 /**
  * Construct a runtime `ProviderTokenPool` for the selected model candidate from expanded
@@ -1239,9 +1256,6 @@ export function buildCandidateTokenPool(
       && typeof candidate.token === 'string'
       && candidate.token.length > 0,
   );
-  if (siblings.length === 0) {
-    return undefined;
-  }
   const scrubber = options.scrubber ?? new SecretScrubber();
   const siblingTokens = siblings.map(sibling => sibling.token!);
   const pool = new ProviderTokenPool(siblingTokens, {
@@ -1272,13 +1286,9 @@ export function buildCandidateTokenPool(
         ? classifyTokenFailoverResponse({ status: attempt.status, bodyText: attempt.reason })
         : null;
       const isQuota = classified?.exhausted === true
-        || PROBE_QUOTA_REASON_CODE_RE.test(attempt.reason)
+        || probeReasonMatchesQuotaCode(attempt.reason)
         || isQuotaOrBalanceExhaustedMessage(attempt.reason);
-      const severity: TokenFailoverSeverity = isQuota
-        ? 'quota_exhausted'
-        : classified?.severity && classified.severity !== 'none'
-          ? classified.severity
-          : 'rate_limited';
+      const severity = resolveProbeCooldownSeverity(isQuota, classified?.severity);
       pool.markCooldown(slot, {
         exhausted: isQuota,
         severity,

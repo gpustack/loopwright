@@ -6315,6 +6315,16 @@ export function makeAttemptRunId(baseRunId: string, attemptSeq: number): string 
   return `${prefix.length > 0 ? prefix : 'run'}${suffix}`;
 }
 
+function makeTokenHopRunId(baseRunId: string, attemptSeq: number, tokenHop: number): string {
+  const attemptRunId = makeAttemptRunId(baseRunId, attemptSeq);
+  if (tokenHop === 0) return attemptRunId;
+  const suffix = `-t${tokenHop}`;
+  const prefix = attemptRunId
+    .slice(0, Math.max(1, 64 - suffix.length))
+    .replace(/[._-]+$/g, '');
+  return `${prefix.length > 0 ? prefix : 'run'}${suffix}`;
+}
+
 function formatPiErrorDetail(
   error: { readonly code: string; readonly phase: string; readonly path?: string | undefined },
   prefix = '',
@@ -6555,23 +6565,29 @@ export async function executeTurnkeyCycle(
 ): Promise<TurnkeyCycleAttemptSummary & { readonly outcome: ActionDelegateOutcome; readonly memory?: TurnkeyMemorySummary | undefined }> {
   const activeTokenPool = options.tokenPool ?? options.resolveTokenPool?.();
   if (activeTokenPool === undefined || activeTokenPool.size <= 1) {
-    return executeSingleTurnkeyCycleAttempt(options, activeTokenPool, new Set<string>(), options.attemptSeq);
+    return executeSingleTurnkeyCycleAttempt(
+      options,
+      activeTokenPool,
+      new Set<string>(),
+      makeAttemptRunId(options.runId, options.attemptSeq),
+    );
   }
 
   const cycleStartedMs = performance.now();
   const taskWallTimeMs = options.taskpack.config.spec.task.spec.budgets.wallTimeMs;
   const triedTokens = new Set<string>();
   const maxHops = activeTokenPool.size;
+  let nextHopToken: string | null = activeTokenPool.getActiveToken().token;
   let lastResult: (TurnkeyCycleAttemptSummary & { readonly outcome: ActionDelegateOutcome; readonly memory?: TurnkeyMemorySummary | undefined }) | undefined;
 
-  for (let hop = 0; hop < maxHops; hop += 1) {
-    const hopAttemptSeq = hop === 0
-      ? options.attemptSeq
-      : (options.attemptSeq === 0 ? hop : options.attemptSeq * 100 + hop);
-    const currentToken = activeTokenPool.getActiveToken().token;
+  for (let hop = 0; hop < maxHops && nextHopToken !== null; hop += 1) {
+    const currentToken = nextHopToken;
+    if (triedTokens.has(currentToken)) {
+      break;
+    }
     triedTokens.add(currentToken);
 
-    let rotatedToUntriedToken = false;
+    let rotatedNextToken: string | null = null;
     const hopResult = await executeSingleTurnkeyCycleAttempt(
       {
         ...options,
@@ -6582,14 +6598,15 @@ export async function executeTurnkeyCycle(
       },
       activeTokenPool,
       triedTokens,
-      hopAttemptSeq,
-      () => { rotatedToUntriedToken = true; },
+      makeTokenHopRunId(options.runId, options.attemptSeq, hop),
+      token => { rotatedNextToken = token; },
     );
     lastResult = hopResult;
 
     const remainingWallMs = taskWallTimeMs - (performance.now() - cycleStartedMs);
     const canFailoverHop = !hopResult.ok
-      && rotatedToUntriedToken
+      && rotatedNextToken !== null
+      && !triedTokens.has(rotatedNextToken)
       && hopResult.retryableProviderFailure
       && hop + 1 < maxHops
       && options.signal?.aborted !== true
@@ -6597,6 +6614,7 @@ export async function executeTurnkeyCycle(
     if (!canFailoverHop) {
       return hopResult;
     }
+    nextHopToken = rotatedNextToken;
   }
 
   return lastResult!;
@@ -6606,12 +6624,11 @@ async function executeSingleTurnkeyCycleAttempt(
   options: ExecuteTurnkeyCycleOptions,
   activeTokenPool: ProviderTokenPool | undefined,
   triedTokens: ReadonlySet<string>,
-  effectiveAttemptSeq: number,
-  onRotatedToUntriedToken?: (() => void) | undefined,
+  attemptRunId: string,
+  onRotatedToUntriedToken?: ((nextToken: string) => void) | undefined,
 ): Promise<TurnkeyCycleAttemptSummary & { readonly outcome: ActionDelegateOutcome; readonly memory?: TurnkeyMemorySummary | undefined }> {
   const startedMs = performance.now();
   const scrubber = options.scrubber ?? new SecretScrubber();
-  const attemptRunId = makeAttemptRunId(options.runId, effectiveAttemptSeq);
   const effectiveEnv: Record<string, string | undefined> = Object.create(null) as Record<string, string | undefined>;
   // Intentional isolation: when a caller supplies runtimeEnv it is authoritative over ambient
   // process.env (preventing ambient secret leakage and concurrent process.env races), with an
@@ -6777,7 +6794,7 @@ async function executeSingleTurnkeyCycleAttempt(
                   });
                   if (rot.rotated && rot.nextToken !== null && !triedTokens.has(rot.nextToken)) {
                     observedTokenRotationFailover = true;
-                    onRotatedToUntriedToken?.();
+                    onRotatedToUntriedToken?.(rot.nextToken);
                     effectiveEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = rot.nextToken;
                     scrubber.register(rot.nextToken);
                     options.onLog?.(
