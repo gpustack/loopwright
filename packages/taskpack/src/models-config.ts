@@ -1216,7 +1216,7 @@ export interface BuildCandidateTokenPoolOptions extends Omit<ProviderTokenPoolOp
 function probeReasonMatchesQuotaCode(reason: string): boolean {
   const lower = reason.toLowerCase();
   for (const code of QUOTA_OR_BALANCE_ERROR_CODES) {
-    if (lower === code || lower.endsWith(`_${code}`) || lower.includes(`_${code}_`)) {
+    if (lower === code || lower.startsWith(`${code}_`) || lower.endsWith(`_${code}`) || lower.includes(`_${code}_`)) {
       return true;
     }
   }

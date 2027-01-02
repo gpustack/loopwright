@@ -6305,24 +6305,23 @@ export function normalizeControllerRunId(rawRunId: string): string {
   return CONTROLLER_ID_PATTERN.test(collapsed) ? collapsed : 'run-local';
 }
 
-export function makeAttemptRunId(baseRunId: string, attemptSeq: number): string {
-  const normalized = normalizeControllerRunId(baseRunId);
-  if (attemptSeq === 0) return normalized;
-  const suffix = `-a${attemptSeq}`;
-  const prefix = normalized
+function appendRunIdSuffix(base: string, suffix: string): string {
+  const prefix = base
     .slice(0, Math.max(1, 64 - suffix.length))
     .replace(/[._-]+$/g, '');
   return `${prefix.length > 0 ? prefix : 'run'}${suffix}`;
 }
 
+export function makeAttemptRunId(baseRunId: string, attemptSeq: number): string {
+  const normalized = normalizeControllerRunId(baseRunId);
+  if (attemptSeq === 0) return normalized;
+  return appendRunIdSuffix(normalized, `-a${attemptSeq}`);
+}
+
 function makeTokenHopRunId(baseRunId: string, attemptSeq: number, tokenHop: number): string {
   const attemptRunId = makeAttemptRunId(baseRunId, attemptSeq);
   if (tokenHop === 0) return attemptRunId;
-  const suffix = `-t${tokenHop}`;
-  const prefix = attemptRunId
-    .slice(0, Math.max(1, 64 - suffix.length))
-    .replace(/[._-]+$/g, '');
-  return `${prefix.length > 0 ? prefix : 'run'}${suffix}`;
+  return appendRunIdSuffix(attemptRunId, `-t${tokenHop}`);
 }
 
 function formatPiErrorDetail(
