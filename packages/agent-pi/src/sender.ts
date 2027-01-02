@@ -167,13 +167,14 @@ export class Sender implements RuntimeBroker {
               retryAfterHeader: response.headers.get('retry-after'),
             })
           : null;
+        let rotated = false;
         if (
           failover !== null
           && failover.shouldRotate
           && typeof this.host.reportCredentialFailure === 'function'
           && !rotatedAwayFrom.has(credential)
         ) {
-          let rotated = false;
+          let retryInPlace = false;
           try {
             const decision = await this.host.reportCredentialFailure({
               provider: this.input.policy.selection.provider,
@@ -184,10 +185,12 @@ export class Sender implements RuntimeBroker {
               classification: failover,
             });
             rotated = decision?.rotated === true;
+            retryInPlace = rotated && decision?.retryInPlace !== false;
           } catch {
             rotated = false;
+            retryInPlace = false;
           }
-          if (rotated) {
+          if (retryInPlace) {
             rotatedAwayFrom.add(credential);
             await this.#commit(attempt, attempt.raw.usage, attempt.raw.termination, false);
             const current = stateValue(this.host.store.inspect());
@@ -202,7 +205,7 @@ export class Sender implements RuntimeBroker {
             }
           }
         }
-        const skipSameToken429 = failover !== null && shouldSkipRateLimitRetry(response.status, decoded, false);
+        const skipSameToken429 = rotated || (failover !== null && shouldSkipRateLimitRetry(response.status, decoded, false));
         const retry = response.status === 429 && attempt.raw.termination === 'confirmed' && !skipSameToken429;
         if (retry) {
           if (!attempt.committed) await this.#commit(attempt, attempt.raw.usage, attempt.raw.termination, false);

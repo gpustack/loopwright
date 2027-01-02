@@ -177,7 +177,7 @@ Environment: local macOS arm64 host (`node v26.15.1`, `npm 11.21.3`).
       Acceptance: `inspectRawResponse` confirms HTTP `402` structured error JSON across all 3 wire APIs; `PiHost` exposes optional `reportCredentialFailure` whitelisted in `adapter.ts` and `adapter-v2.ts`; `@loopwright/agent-pi` runtime export keys remain unchanged; `Sender.send()` performs mid-run hot rotation strictly on confirmed non-200 classified failures within `maxTransportRetries` and `remainingTaskMs`, commits every failed attempt in SQLite `StateStore`, prevents same-token loops, skips pointless 429 retry sleeps on quota exhaustion, and keeps all rotated tokens scrubbed.
       Verify: `npm run build && npx tsc -p tsconfig.test.json && node scripts/run-tests.mjs --pkg agent-pi --concurrency 1`
 
-- [ ] **T3 - Taskpack startup-to-runtime token pool unification and turnkey integration**
+- [x] **T3 - Taskpack startup-to-runtime token pool unification and turnkey integration**
       Blocked by: T1, T2
       Owns: `packages/taskpack/src/models-config.ts`, `packages/taskpack/src/turnkey.ts`, `packages/taskpack/src/index.ts`, `packages/taskpack/test/models-config.test.ts`, `packages/taskpack/test/turnkey-token-pool.test.ts`
       Acceptance: `splitProviderTokens` delegates parsing to `parseTokenPoolInput` while preserving `TaskpackError` validation; `buildCandidateTokenPool` seeds a `ProviderTokenPool` from expanded candidates and startup probe attempts; `executeTurnkeyCycle` and `runTurnkeyTaskpack` wire `tokenPool` into `wrappedHost.resolveCredential` and `wrappedHost.reportCredentialFailure` with full `SecretScrubber` registration and secret-free rotation logs.

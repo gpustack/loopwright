@@ -33,14 +33,17 @@ import {
 } from '@loopwright/controller';
 import {
   bindSubject,
+  DEFAULT_TOKEN_FAILOVER_WALL_BUDGET_MARGIN_MS,
   digestArtifact,
   LIMITS,
+  MIN_TOKEN_FAILOVER_USABLE_BUDGET_MS,
   OVERLAY_LIMITS,
   validateDocument,
   validateRelativePath,
   type BaseTreeAnchor,
   type MetricsMap,
   type MetricValue,
+  type ProviderTokenPool,
   type StructuredFinding,
   type UsageSummary,
 } from '@loopwright/core';
@@ -64,6 +67,7 @@ import {
 } from './baseline-align.js';
 import { computeDirectoryTreeDigest } from './digests.js';
 import {
+  buildCandidateTokenPool,
   loadPiModelsJson,
   LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV,
   resolveTaskpackModelCandidates,
@@ -6207,6 +6211,8 @@ export interface TurnkeyCycleDelegateOptions {
   readonly repositoryRoot: string;
   readonly runtimeEnv?: NodeJS.ProcessEnv | undefined;
   readonly ephemeralEnv?: Readonly<Record<string, string>> | undefined;
+  readonly tokenPool?: ProviderTokenPool | undefined;
+  readonly resolveTokenPool?: (() => ProviderTokenPool | undefined) | undefined;
   readonly scrubber?: SecretScrubber | undefined;
   readonly mcpRegistry?: HostMcpRegistry | undefined;
   readonly mcpServers?: readonly StepMcpServerMetadata[] | undefined;
@@ -6540,13 +6546,72 @@ async function inspectRunChecksAndExternalWrites(
 /**
  * Execute one Controller cycle attempt against a compiled and written Taskpack
  * using `openPiHostSessionAdapterV2` and `runCycleWithPorts`.
+ * When a multi-slot `tokenPool` is bound and a confirmed token failure occurs before any
+ * external write is dispatched, transparently rotates to the next untried healthy slot in a
+ * fresh fenced run store while preserving S02/S03 unknown-usage audit trails on failed attempts.
  */
 export async function executeTurnkeyCycle(
   options: ExecuteTurnkeyCycleOptions,
 ): Promise<TurnkeyCycleAttemptSummary & { readonly outcome: ActionDelegateOutcome; readonly memory?: TurnkeyMemorySummary | undefined }> {
+  const activeTokenPool = options.tokenPool ?? options.resolveTokenPool?.();
+  if (activeTokenPool === undefined || activeTokenPool.size <= 1) {
+    return executeSingleTurnkeyCycleAttempt(options, activeTokenPool, new Set<string>(), options.attemptSeq);
+  }
+
+  const cycleStartedMs = performance.now();
+  const taskWallTimeMs = options.taskpack.config.spec.task.spec.budgets.wallTimeMs;
+  const triedTokens = new Set<string>();
+  const maxHops = activeTokenPool.size;
+  let lastResult: (TurnkeyCycleAttemptSummary & { readonly outcome: ActionDelegateOutcome; readonly memory?: TurnkeyMemorySummary | undefined }) | undefined;
+
+  for (let hop = 0; hop < maxHops; hop += 1) {
+    const hopAttemptSeq = hop === 0
+      ? options.attemptSeq
+      : (options.attemptSeq === 0 ? hop : options.attemptSeq * 100 + hop);
+    const currentToken = activeTokenPool.getActiveToken().token;
+    triedTokens.add(currentToken);
+
+    let rotatedToUntriedToken = false;
+    const hopResult = await executeSingleTurnkeyCycleAttempt(
+      {
+        ...options,
+        ephemeralEnv: {
+          ...(options.ephemeralEnv ?? {}),
+          [LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV]: currentToken,
+        },
+      },
+      activeTokenPool,
+      triedTokens,
+      hopAttemptSeq,
+      () => { rotatedToUntriedToken = true; },
+    );
+    lastResult = hopResult;
+
+    const remainingWallMs = taskWallTimeMs - (performance.now() - cycleStartedMs);
+    const canFailoverHop = !hopResult.ok
+      && rotatedToUntriedToken
+      && hopResult.retryableProviderFailure
+      && hop + 1 < maxHops
+      && options.signal?.aborted !== true
+      && remainingWallMs > DEFAULT_TOKEN_FAILOVER_WALL_BUDGET_MARGIN_MS + MIN_TOKEN_FAILOVER_USABLE_BUDGET_MS;
+    if (!canFailoverHop) {
+      return hopResult;
+    }
+  }
+
+  return lastResult!;
+}
+
+async function executeSingleTurnkeyCycleAttempt(
+  options: ExecuteTurnkeyCycleOptions,
+  activeTokenPool: ProviderTokenPool | undefined,
+  triedTokens: ReadonlySet<string>,
+  effectiveAttemptSeq: number,
+  onRotatedToUntriedToken?: (() => void) | undefined,
+): Promise<TurnkeyCycleAttemptSummary & { readonly outcome: ActionDelegateOutcome; readonly memory?: TurnkeyMemorySummary | undefined }> {
   const startedMs = performance.now();
   const scrubber = options.scrubber ?? new SecretScrubber();
-  const attemptRunId = makeAttemptRunId(options.runId, options.attemptSeq);
+  const attemptRunId = makeAttemptRunId(options.runId, effectiveAttemptSeq);
   const effectiveEnv: Record<string, string | undefined> = Object.create(null) as Record<string, string | undefined>;
   // Intentional isolation: when a caller supplies runtimeEnv it is authoritative over ambient
   // process.env (preventing ambient secret leakage and concurrent process.env races), with an
@@ -6584,12 +6649,20 @@ export async function executeTurnkeyCycle(
         effectiveEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = inheritedActiveToken;
       }
     }
+    if (activeTokenPool !== undefined && activeTokenPool.size > 0) {
+      for (const token of activeTokenPool.tokens) {
+        scrubber.register(token);
+      }
+      const initialActive = activeTokenPool.getActiveToken().token;
+      effectiveEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = initialActive;
+    }
     const activeToken = effectiveEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV];
     if (typeof activeToken === 'string' && activeToken.length > 0) {
       scrubber.register(activeToken);
     }
 
     let observedRetryablePiFailure = false;
+    let observedTokenRotationFailover = false;
     let observedPiErrorDetail: string | null = null;
     let roleAttemptSeq = 0;
     let formatRepairDispatches = 0;
@@ -6635,7 +6708,17 @@ export async function executeTurnkeyCycle(
           resolveCredential: async binding => {
             try {
               const bound = await host.resolveCredential(binding);
-              if (bound.bearerToken.length > 0) return bound;
+              if (bound.bearerToken.length > 0) {
+                if (
+                  activeTokenPool !== undefined
+                  && activeTokenPool.size > 0
+                  && binding.provider === activeTokenPool.provider
+                  && activeTokenPool.tokens.includes(bound.bearerToken)
+                ) {
+                  return { bearerToken: activeTokenPool.getActiveToken().token };
+                }
+                return bound;
+              }
             } catch {
               // Fall through to active candidate token only for taskpack provider bindings.
             }
@@ -6668,6 +6751,13 @@ export async function executeTurnkeyCycle(
               && (entry.id === 'taskpack-provider-token' || entry.environmentNames.includes(LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV)),
             );
             if ((hasExplicitMeta && matchesExplicitMeta) || (!hasExplicitMeta && matchesRegistryProviderBinding)) {
+              if (
+                activeTokenPool !== undefined
+                && activeTokenPool.size > 0
+                && binding.provider === activeTokenPool.provider
+              ) {
+                return { bearerToken: activeTokenPool.getActiveToken().token };
+              }
               const active = effectiveEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV];
               if (typeof active === 'string' && active.length > 0) {
                 return { bearerToken: active };
@@ -6675,6 +6765,31 @@ export async function executeTurnkeyCycle(
             }
             throw new TaskpackError('ACTION_INPUT_INVALID', 'missing provider credential for active candidate');
           },
+          ...(activeTokenPool !== undefined && activeTokenPool.size > 1
+            ? {
+                reportCredentialFailure: (report: Parameters<NonNullable<OpenAdapterHost['reportCredentialFailure']>>[0]) => {
+                  const rot = activeTokenPool.rotate(report.failedToken, {
+                    exhausted: report.classification.exhausted,
+                    severity: report.classification.severity,
+                    reason: report.classification.reasonCode,
+                    retryAfterMs: report.classification.retryAfterMs,
+                    excludeTokens: triedTokens,
+                  });
+                  if (rot.rotated && rot.nextToken !== null && !triedTokens.has(rot.nextToken)) {
+                    observedTokenRotationFailover = true;
+                    onRotatedToUntriedToken?.();
+                    effectiveEnv[LOOPWRIGHT_ACTIVE_PROVIDER_TOKEN_ENV] = rot.nextToken;
+                    scrubber.register(rot.nextToken);
+                    options.onLog?.(
+                      scrubber.scrub(
+                        `token-pool: rotated ${activeTokenPool.provider} slot #${rot.fromSlot} -> #${rot.toSlot} (${rot.poolSize} slots, reason=${rot.reasonCode || report.classification.reasonCode})`,
+                      ),
+                    );
+                  }
+                  return { rotated: rot.rotated, retryInPlace: false };
+                },
+              }
+            : {}),
         };
 
         const progressHandler = options.onLog === undefined
@@ -7039,7 +7154,7 @@ export async function executeTurnkeyCycle(
     });
 
     const retryableProviderFailure = !cycleOutcome.ok
-      && (observedRetryablePiFailure || retryableTimeout)
+      && (observedRetryablePiFailure || observedTokenRotationFailover || retryableTimeout)
       && !extraInfo.externalWriteDispatched;
 
     const report = buildTurnkeyRunReportInput({
@@ -8883,7 +8998,7 @@ export async function runTurnkeyTaskpack(
       limits: actionInputLimits,
       envLimits,
       modelsJsonPath: options.modelsJsonPath,
-      candidateIndex: selectedModel.selected.index,
+      candidateIndex: selectedModel.selected.manifestIndex,
       ...(externalMcpTools !== undefined ? { externalMcpTools } : {}),
       ...(externalMcpToolSchemas !== undefined ? { externalMcpToolSchemas } : {}),
       credentialEnvMap,
@@ -8963,6 +9078,11 @@ export async function runTurnkeyTaskpack(
       toolNames: srv.toolNames,
     }));
 
+    const candidateTokenPool = buildCandidateTokenPool(modelCandidates, selectedModel.index, {
+      probeAttempts: selectedModel.attempts,
+      scrubber,
+    });
+
     const cycleSummary = await executeTurnkeyCycle({
       runId: normalizedRunId,
       attemptSeq: 0,
@@ -8970,6 +9090,7 @@ export async function runTurnkeyTaskpack(
       taskpack: written,
       runtimeEnv,
       ephemeralEnv,
+      ...(candidateTokenPool !== undefined ? { tokenPool: candidateTokenPool } : {}),
       scrubber,
       ...(activeMcpRegistry !== undefined ? { mcpRegistry: activeMcpRegistry } : {}),
       ...(stepMcpMetadata !== undefined ? { mcpServers: stepMcpMetadata } : {}),

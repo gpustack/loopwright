@@ -39,6 +39,8 @@ export interface PiCredentialFailureReport {
 }
 export interface PiCredentialFailureDecision {
   readonly rotated: boolean;
+  /** When `true` (default), `Sender.send()` retries in-place; set `false` under Controller runs that isolate unknown-usage retries in a fresh fenced run store. */
+  readonly retryInPlace?: boolean | undefined;
 }
 /** Trusted construction only: these functions and paths are never accepted from model policy JSON. */
 export interface PiHost {
