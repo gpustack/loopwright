@@ -4,6 +4,7 @@ import {
   DEFAULT_AUTH_FAILED_TOKEN_COOLDOWN_MS,
   DEFAULT_EXHAUSTED_TOKEN_COOLDOWN_MS,
   DEFAULT_RATE_LIMITED_TOKEN_COOLDOWN_MS,
+  DEFAULT_TRANSIENT_PROBE_COOLDOWN_MS,
   ProviderTokenPool,
   ProviderTokenPoolRegistry,
   SecretScrubber,
@@ -222,12 +223,14 @@ describe('token-pool.ts: parsing, error classification, sticky failover, startup
     assert.equal(fallback.token, TOK_B);
     assert.equal(fallback.earliestExpiryMs, 161_000);
 
-    // Cooldown expiry restores slot 1 to healthy automatically
+    // Cooldown expiry restores slot 1 to healthy automatically; markHealthy resets failureCount
     now = 161_000;
     const recovered = pool.getActiveToken();
     assert.equal(recovered.allCoolingDown, false);
     assert.equal(recovered.slot, 1);
     assert.equal(recovered.token, TOK_B);
+    assert.equal(pool.markHealthy(1), true);
+    assert.equal(pool.getSnapshot().slots[1]?.failureCount, 0);
 
     // Snapshots and JSON.stringify(pool) NEVER contain raw tokens!
     const serialized = JSON.stringify(pool);
@@ -290,6 +293,26 @@ describe('token-pool.ts: parsing, error classification, sticky failover, startup
     assert.equal(snap.slots[0]?.cooldownUntilMs, now + DEFAULT_EXHAUSTED_TOKEN_COOLDOWN_MS);
     assert.equal(snap.slots[1]?.healthy, true);
     assert.equal(snap.slots[2]?.healthy, true);
+
+    // Hanging probeFn is bounded by hard slot timeout and receives shorter transient cooldown
+    const hangPool = new ProviderTokenPool([TOK_A, TOK_B], {
+      provider: 'zai',
+      scrubber,
+      clock: () => now,
+    });
+    const hangRes = await hangPool.probeStartup(
+      async token => {
+        if (token === TOK_A) {
+          return await new Promise(() => undefined);
+        }
+        return { ok: true, status: 200, reason: 'ok' };
+      },
+      { perSlotTimeoutMs: 60, totalTimeoutMs: 500 },
+    );
+    assert.equal(hangRes.ok, true);
+    assert.equal(hangRes.slot, 1);
+    assert.equal(hangRes.attempts[0]?.reason, 'probe_slot_timeout');
+    assert.equal(hangPool.getSnapshot().slots[0]?.cooldownUntilMs, now + DEFAULT_TRANSIENT_PROBE_COOLDOWN_MS);
   });
 
   it('preserves active slot and cooldown state across ProviderTokenPoolRegistry refreshes', () => {
@@ -353,12 +376,15 @@ describe('token-pool.ts: parsing, error classification, sticky failover, startup
     assert.equal(pool.getActiveToken().token, TOK_C);
 
     // Wall-budget exhausted guard prevents rotation when remaining budget is within safety margin
+    // and still invokes onAttemptError on the terminal failure!
     const budgetPool = new ProviderTokenPool([TOK_A, TOK_B], { provider: 'zai', clock: () => now });
     let budgetAttempts = 0;
+    const recordedAttemptErrors: number[] = [];
     await assert.rejects(
       executeWithTokenFailover({
         pool: budgetPool,
         remainingWallBudgetMs: 1_500, // <= 2000ms default margin -> fail fast without rotating!
+        onAttemptError: (_err, ctx) => recordedAttemptErrors.push(ctx.slot),
         executeAttempt: async () => {
           budgetAttempts += 1;
           throw Object.assign(new Error('payment required'), { code: 'LLM_HTTP_402', httpStatus: 402 });
@@ -367,6 +393,7 @@ describe('token-pool.ts: parsing, error classification, sticky failover, startup
       /payment required/,
     );
     assert.equal(budgetAttempts, 1);
+    assert.deepEqual(recordedAttemptErrors, [0]);
     assert.equal(budgetPool.activeSlot, 0);
   });
 });

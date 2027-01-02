@@ -5,6 +5,7 @@ export const MAX_TOKEN_BYTES = 4096 as const;
 export const DEFAULT_EXHAUSTED_TOKEN_COOLDOWN_MS = 30 * 60_000;
 export const DEFAULT_RATE_LIMITED_TOKEN_COOLDOWN_MS = 60_000;
 export const DEFAULT_AUTH_FAILED_TOKEN_COOLDOWN_MS = 60_000;
+export const DEFAULT_TRANSIENT_PROBE_COOLDOWN_MS = 10_000;
 export const DEFAULT_TOKEN_PROBE_TOTAL_TIMEOUT_MS = 30_000;
 export const DEFAULT_TOKEN_PROBE_SLOT_TIMEOUT_MS = 15_000;
 export const DEFAULT_TOKEN_FAILOVER_WALL_BUDGET_MARGIN_MS = 2_000;
@@ -98,6 +99,7 @@ export interface ProviderTokenPoolOptions {
   readonly exhaustedCooldownMs?: number | undefined;
   readonly rateLimitedCooldownMs?: number | undefined;
   readonly authFailedCooldownMs?: number | undefined;
+  readonly transientProbeCooldownMs?: number | undefined;
 }
 
 export interface TokenSlotProbeOutcome {
@@ -534,10 +536,11 @@ export class ProviderTokenPool {
   readonly #exhaustedCooldownMs: number;
   readonly #rateLimitedCooldownMs: number;
   readonly #authFailedCooldownMs: number;
+  readonly #transientProbeCooldownMs: number;
   readonly #slotMetaByToken = new Map<string, InternalSlotMeta>();
   #activeSlot = 0;
 
-  constructor(tokens: readonly string[], options: ProviderTokenPoolOptions = {}) {
+  constructor(tokens: readonly string[], options: ProviderTokenPoolOptions = {}, prevalidated = false) {
     this.#provider = options.provider?.trim() || 'default';
     this.#scrubber = options.scrubber ?? new SecretScrubber();
     this.#clock = options.clock ?? ((): number => Date.now());
@@ -559,10 +562,23 @@ export class ProviderTokenPool {
       1,
       24 * 60 * 60_000,
     );
-    this.#tokens = parseTokenPoolInput(tokens, {
-      scrubber: this.#scrubber,
-      maxTokens: MAX_TOKEN_POOL_SIZE,
-    });
+    this.#transientProbeCooldownMs = positiveIntOr(
+      options.transientProbeCooldownMs,
+      DEFAULT_TRANSIENT_PROBE_COOLDOWN_MS,
+      1,
+      24 * 60 * 60_000,
+    );
+    if (prevalidated) {
+      this.#tokens = Object.freeze([...tokens]);
+      for (const token of this.#tokens) {
+        this.#scrubber.register(token);
+      }
+    } else {
+      this.#tokens = parseTokenPoolInput(tokens, {
+        scrubber: this.#scrubber,
+        maxTokens: MAX_TOKEN_POOL_SIZE,
+      });
+    }
     for (const token of this.#tokens) {
       this.#slotMetaByToken.set(token, { cooldownUntilMs: 0, failureCount: 0, lastReasonCode: null });
     }
@@ -589,7 +605,8 @@ export class ProviderTokenPool {
       exhaustedCooldownMs: options.exhaustedCooldownMs,
       rateLimitedCooldownMs: options.rateLimitedCooldownMs,
       authFailedCooldownMs: options.authFailedCooldownMs,
-    });
+      transientProbeCooldownMs: options.transientProbeCooldownMs,
+    }, true);
   }
 
   get provider(): string {
@@ -647,7 +664,7 @@ export class ProviderTokenPool {
     return true;
   }
 
-  /** Clear cooldown state for a token or slot index after a healthy probe or request. */
+  /** Clear cooldown state and consecutive failure count for a token or slot index after recovery. */
   markHealthy(tokenOrSlot: string | number): boolean {
     const idx = this.#resolveSlotIndex(tokenOrSlot);
     if (idx < 0) return false;
@@ -655,6 +672,7 @@ export class ProviderTokenPool {
     const meta = this.#slotMetaByToken.get(token);
     if (meta !== undefined) {
       meta.cooldownUntilMs = 0;
+      meta.failureCount = 0;
       meta.lastReasonCode = null;
     }
     return true;
@@ -867,12 +885,27 @@ export class ProviderTokenPool {
       }
 
       const token = this.#tokens[slot]!;
+      const slotTimeoutMs = Math.min(perSlotMs, remainingMs);
       let outcome: TokenSlotProbeOutcome;
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
       try {
-        outcome = await probeFn(token, { slot, timeoutMs: Math.min(perSlotMs, remainingMs) });
+        const timeoutPromise = new Promise<TokenSlotProbeOutcome>(resolveTimeout => {
+          timeoutHandle = setTimeout(() => {
+            resolveTimeout({ ok: false, status: null, reason: 'probe_slot_timeout' });
+          }, slotTimeoutMs);
+          timeoutHandle.unref();
+        });
+        outcome = await Promise.race([
+          probeFn(token, { slot, timeoutMs: slotTimeoutMs }),
+          timeoutPromise,
+        ]);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'probe_error';
         outcome = { ok: false, status: null, reason: msg };
+      } finally {
+        if (timeoutHandle !== undefined) {
+          clearTimeout(timeoutHandle);
+        }
       }
 
       if (outcome.ok) {
@@ -912,7 +945,9 @@ export class ProviderTokenPool {
 
       this.markCooldown(slot, {
         exhausted: classification.exhausted,
-        severity: classification.severity === 'none' ? 'rate_limited' : classification.severity,
+        ...(classification.severity === 'none'
+          ? { cooldownMs: this.#transientProbeCooldownMs }
+          : { severity: classification.severity }),
         reason: scrubbedReason,
         retryAfterMs: classification.retryAfterMs,
         nowMs: this.#clock(),
@@ -1028,18 +1063,26 @@ export class ProviderTokenPoolRegistry {
 
   /**
    * Register or synchronize a provider's token pool.
-   * When the token list is unchanged, returns the existing pool instance; when changed,
-   * constructs a refreshed pool while preserving cooldowns and active slot for retained tokens.
+   * Registers parsed tokens into `options.scrubber` (or the registry scrubber) on every call.
+   * When the token list is unchanged, returns the existing pool instance (retaining its initial
+   * cooldown configuration); when changed, constructs a refreshed pool while preserving cooldowns
+   * and active slot for retained tokens.
    */
   sync(
     providerKey: string,
     rawOrTokens: string | readonly string[],
     options: ParseTokenPoolOptions = {},
   ): ProviderTokenPool {
+    const effectiveScrubber = options.scrubber ?? this.#scrubber;
     const tokens = parseTokenPoolInput(rawOrTokens, {
       ...options,
-      scrubber: options.scrubber ?? this.#scrubber,
+      scrubber: effectiveScrubber,
     });
+    if (effectiveScrubber !== this.#scrubber) {
+      for (const token of tokens) {
+        this.#scrubber.register(token);
+      }
+    }
     const existing = this.#pools.get(providerKey);
     if (
       existing !== undefined
@@ -1050,12 +1093,12 @@ export class ProviderTokenPoolRegistry {
     }
     const next = new ProviderTokenPool(tokens, {
       provider: providerKey,
-      scrubber: options.scrubber ?? this.#scrubber,
+      scrubber: effectiveScrubber,
       clock: this.#clock,
       exhaustedCooldownMs: this.#exhaustedCooldownMs,
       rateLimitedCooldownMs: this.#rateLimitedCooldownMs,
       authFailedCooldownMs: this.#authFailedCooldownMs,
-    });
+    }, true);
     if (existing !== undefined) {
       next._copyStateFrom(existing);
     }
@@ -1186,6 +1229,7 @@ export async function executeWithTokenFailover<T>(
         failovers,
       });
     } catch (err) {
+      options.onAttemptError?.(err, { slot: currentSlot, attempt });
       const classification = classify(err);
       const hasMoreAttempts = attempt + 1 < maxAttempts;
       if (
@@ -1201,7 +1245,6 @@ export async function executeWithTokenFailover<T>(
           excludeTokens: triedTokens,
         });
         if (rot.rotated && rot.nextToken !== null && !triedTokens.has(rot.nextToken)) {
-          options.onAttemptError?.(err, { slot: currentSlot, attempt });
           failovers += 1;
           options.onFailover?.(Object.freeze({
             provider: pool.provider,
